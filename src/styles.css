@@ -1240,7 +1240,7 @@ h2.section-title {
 
 .health-provider-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
   gap: 8px;
 }
 
@@ -1253,8 +1253,9 @@ h2.section-title {
   background: linear-gradient(145deg, color-mix(in srgb, var(--provider-health-color) 6%, var(--surface-inset)), var(--surface-inset));
 }
 
-.health-provider-card[data-provider="claude"] { --provider-health-color: var(--violet); }
+.health-provider-card[data-provider="claude"] { --provider-health-color: var(--amber); }
 .health-provider-card[data-provider="opencode"] { --provider-health-color: var(--cyan); }
+.health-provider-card[data-provider="antigravity"] { --provider-health-color: var(--violet); }
 
 .health-provider-head {
   display: flex;
@@ -1359,8 +1360,9 @@ h2.section-title {
   flex: 0 0 auto;
 }
 
-.health-source-logo.provider-claude { --provider-health-color: var(--violet); }
+.health-source-logo.provider-claude { --provider-health-color: var(--amber); }
 .health-source-logo.provider-opencode { --provider-health-color: var(--cyan); }
+.health-source-logo.provider-antigravity { --provider-health-color: var(--violet); }
 
 .health-source-provider-logo {
   width: 15px;
@@ -1501,6 +1503,10 @@ h2.section-title {
   color: var(--cyan);
   font-size: 10px;
   text-transform: uppercase;
+}
+
+.request-provider.provider-antigravity {
+  color: color-mix(in srgb, var(--violet) 85%, var(--chalk));
 }
 
 .request-values {
@@ -1846,6 +1852,7 @@ h2.section-title {
 
 .settings-source-group h3 {
   margin: 0;
+  font-size: 12px;
 }
 
 .settings-source-list {
@@ -1911,7 +1918,7 @@ h2.section-title {
 
 .settings-model-groups {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 10px;
   margin-top: 12px;
 }
@@ -1932,6 +1939,10 @@ h2.section-title {
 
 .settings-model-group-claude {
   border-top-color: color-mix(in srgb, var(--coral) 52%, var(--border-soft));
+}
+
+.settings-model-group-gemini {
+  border-top-color: color-mix(in srgb, var(--violet) 52%, var(--border-soft));
 }
 
 .settings-model-group-others {
@@ -2394,12 +2405,13 @@ tfoot td {
 
 .provider-switch {
   width: max-content;
+  max-width: 100%;
+  flex-wrap: nowrap;
   border-color: color-mix(in srgb, var(--green) 22%, var(--line-soft));
 }
 
 .provider-option {
   display: inline-flex;
-  min-width: 96px;
   align-items: center;
   justify-content: center;
   gap: 7px;
@@ -2451,6 +2463,19 @@ tfoot td {
 :root[data-provider="all"] .provider-option.active .provider-option-logo,
 :root[data-provider="opencode"] .provider-option.active .provider-option-logo {
   color: var(--cyan);
+}
+
+:root[data-provider="antigravity"] .provider-switch {
+  border-color: color-mix(in srgb, var(--violet) 24%, var(--line-soft));
+}
+
+:root[data-provider="antigravity"] .provider-option.active {
+  background: color-mix(in srgb, var(--violet) 14%, var(--graphite-raised));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--violet) 26%, transparent), 0 4px 12px rgba(0, 0, 0, 0.24);
+}
+
+:root[data-provider="antigravity"] .provider-option.active .provider-option-logo {
+  color: var(--violet);
 }
 
 .brand-pill {
@@ -3025,6 +3050,10 @@ tbody tr:hover td {
 }
 
 @media (max-width: 980px) {
+  .settings-model-groups {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .header-tools {
     width: 100%;
     justify-items: stretch;
@@ -3131,12 +3160,23 @@ tbody tr:hover td {
     grid-template-columns: 1fr;
   }
 
-  .settings-model-groups {
-    grid-template-columns: 1fr;
-  }
-
   .unibase-settings {
     display: grid;
+  }
+}
+
+@media (max-width: 560px) {
+  .provider-switch {
+    width: 100%;
+  }
+
+  .provider-option {
+    flex: 1 0 auto;
+    flex-direction: column;
+    gap: 3px;
+    padding-inline: 3px;
+    font-size: clamp(9px, 2.3vw, 11px);
+    letter-spacing: 0;
   }
 }
 
@@ -3154,13 +3194,12 @@ tbody tr:hover td {
 
   .brand-block,
   .header-filter-row,
-  .provider-switch,
   .range-switch {
     width: 100%;
   }
 
-  .provider-option {
-    flex: 1;
+  .settings-model-groups {
+    grid-template-columns: 1fr;
   }
 
   .brand-identity {
@@ -3297,10 +3336,6 @@ tbody tr:hover td {
     padding-top: 9px;
     border-top: 1px solid var(--border-soft);
     text-align: left;
-  }
-
-  .health-provider-grid {
-    grid-template-columns: 1fr;
   }
 
   .health-source-row > .health-status {

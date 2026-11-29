@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.4.0 - 2026-11-29
+
+- Added a dedicated Antigravity tab with its own logo, All scope integration, a Gemini group in Settings Sources and Models, and Antigravity coverage in Data Health and Requests.
+- Added automatic read-only transcript discovery for Antigravity Desktop/IDE (`~/.gemini/antigravity`), CLI (`~/.gemini/antigravity-cli`), and T3 Code ACP (`~/.t3/userdata/providers/antigravity/*/antigravity-acp`), with `ANTIGRAVITY_DATA_DIR` and `--antigravity-dir` overrides, `add_stat/` backups, and a Unibase schema v12 migration.
+- Added API-equivalent pricing lookup for Gemini/Antigravity and GPT-6.x, recognizing LiteLLM's `gemini/`, `google/`, and `vertex_ai/` prefixes, normalizing effort suffixes, and updating offline fallback rates.
+- Added support for OpenCode 2.0 (`session_message` and `session_v2`) and hybrid 1.x/2.0 databases, detecting WAL-only updates, skipping unchanged databases, and using LiteLLM estimates when recorded costs are zero.
+- Fixed automatic refresh after idle periods with atomic Settings and Usage snapshot reads, mid-sync Usage updates that preserve Requests pagination, stale cache invalidation, and a launcher readiness wait in `dev.mjs` with transient startup retries.
+- Batched checkpoint lookups and moved active-event counts to SQL for Codex, Claude, and OpenCode, and made compressed Codex rollout parsing and grouped Requests loading single-pass.
+- Made Antigravity discovery work without creating directories on uninstalled hosts or non-root Docker runs, and closed SQLite handles to eliminate resource warnings.
+
 ## 2.3.0 - 2026-11-01
 
 - Added streaming imports for Codex `.jsonl.zst` histories, including archived sessions, additional profiles, and compressed backup discovery.

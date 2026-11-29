@@ -16,9 +16,10 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
-PROVIDERS = ("codex", "claude", "opencode")
+PROVIDERS = ("codex", "claude", "opencode", "antigravity")
+ANTIGRAVITY_TRANSCRIPT_GLOB = "brain/*/.system_generated/logs/transcript.jsonl"
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
 MAX_SAFE_ERROR_LENGTH = 240
@@ -131,6 +132,12 @@ def default_opencode_data_dir(environ: dict[str, str] | None = None) -> Path:
     return (Path(xdg_data_home).expanduser() if xdg_data_home else Path.home() / ".local" / "share") / "opencode"
 
 
+def default_antigravity_data_dir(environ: dict[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    configured = env.get("ANTIGRAVITY_DATA_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".gemini" / "antigravity"
+
+
 def sanitize_error(error: BaseException | str | None) -> str | None:
     if error is None:
         return None
@@ -170,7 +177,35 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
-MIGRATION_1 = """
+SOURCES_SCHEMA = """
+create table {table_name} (
+    source_id text primary key,
+    provider text not null check (provider in ('codex', 'claude', 'opencode', 'antigravity')),
+    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
+    root_path text not null,
+    relative_name text not null,
+    label text not null,
+    enabled integer not null,
+    priority integer not null,
+    snapshot_id text,
+    snapshot_date text,
+    discovery_status text not null default 'not_indexed',
+    stale integer not null default 0,
+    last_successful_generation integer,
+    file_count integer not null default 0,
+    event_count integer not null default 0,
+    last_successful_scan text,
+    error text,
+    inventory_signature text,
+    stable_inventory_count integer not null default 0,
+    created_at text not null,
+    updated_at text not null,
+    unique(provider, kind, relative_name)
+)
+"""
+
+
+MIGRATION_1 = f"""
 create table app_settings (
     id integer primary key check (id = 1),
     revision integer not null default 1,
@@ -198,30 +233,7 @@ create table known_models (
     color_slot integer
 );
 
-create table sources (
-    source_id text primary key,
-    provider text not null check (provider in ('codex', 'claude', 'opencode')),
-    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
-    root_path text not null,
-    relative_name text not null,
-    label text not null,
-    enabled integer not null,
-    priority integer not null,
-    snapshot_id text,
-    snapshot_date text,
-    discovery_status text not null default 'not_indexed',
-    stale integer not null default 0,
-    last_successful_generation integer,
-    file_count integer not null default 0,
-    event_count integer not null default 0,
-    last_successful_scan text,
-    error text,
-    inventory_signature text,
-    stable_inventory_count integer not null default 0,
-    created_at text not null,
-    updated_at text not null,
-    unique(provider, kind, relative_name)
-);
+{SOURCES_SCHEMA.format(table_name="sources").strip()};
 
 create table source_files (
     source_file_id integer primary key,
@@ -638,6 +650,36 @@ class Unibase:
                     conn.execute("update known_models set color_slot = null")
                     conn.execute("pragma user_version = 11")
                     conn.commit()
+                    version = 11
+                if version == 11:
+                    # Dropping sources with foreign keys enabled cascades into
+                    # source_files and event_occurrences. Set this before BEGIN.
+                    try:
+                        conn.execute("pragma foreign_keys = off")
+                        if conn.execute("pragma foreign_keys").fetchone()[0] != 0:
+                            raise RuntimeError("Cannot disable foreign keys for Unibase schema migration")
+                        conn.execute("begin immediate")
+                        conn.execute(SOURCES_SCHEMA.format(table_name="sources_new"))
+                        columns = """
+                            source_id, provider, kind, root_path, relative_name, label, enabled, priority,
+                            snapshot_id, snapshot_date, discovery_status, stale, last_successful_generation,
+                            file_count, event_count, last_successful_scan, error, inventory_signature,
+                            stable_inventory_count, created_at, updated_at
+                        """
+                        conn.execute(f"insert into sources_new({columns}) select {columns} from sources")
+                        conn.execute("drop table sources")
+                        conn.execute("alter table sources_new rename to sources")
+                        conn.execute("pragma user_version = 12")
+                        if conn.execute("pragma foreign_key_check").fetchone() is not None:
+                            raise RuntimeError("Unibase schema migration left invalid foreign keys")
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.execute("pragma foreign_keys = on")
+                    if conn.execute("pragma foreign_key_check").fetchall():
+                        raise RuntimeError("Unibase schema migration left invalid foreign keys")
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:
@@ -914,6 +956,11 @@ class Unibase:
                 (source_id, relative_path),
             ).fetchone()
         return dict(row) if row else None
+
+    def file_checkpoints(self, source_id: str) -> dict[str, dict]:
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute("select * from source_files where source_id = ?", (source_id,))
+            return {row["relative_path"]: dict(row) for row in rows}
 
     def source_file_keys(self, source_id: str, *, file_kind: str | None = None) -> set[str]:
         sql = "select relative_path from source_files where source_id = ?"
@@ -1337,6 +1384,12 @@ class Unibase:
             rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
+    def active_event_count(self, provider: str = "all") -> int:
+        with self.connect(readonly=True) as conn:
+            if provider == "all":
+                return int(conn.execute("select count(*) from active_events").fetchone()[0])
+            return int(conn.execute("select count(*) from active_events where provider = ?", (provider,)).fetchone()[0])
+
     def source_event_keys(self, source_id: str, provider: str) -> set[str]:
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
@@ -1462,6 +1515,8 @@ def _eligible_paths(provider: str, root: Path) -> list[Path]:
             path for path in projects.glob("**/*.jsonl")
             if path.is_file() and not excluded.intersection(path.relative_to(projects).parts)
         )
+    if provider == "antigravity":
+        return sorted(path for path in root.glob(ANTIGRAVITY_TRANSCRIPT_GLOB) if path.is_file())
     db = root / "opencode.db"
     return [db] if db.is_file() else []
 
@@ -1483,23 +1538,26 @@ def _legacy_roots(provider: str, child: Path) -> list[Path]:
         candidates.append(child / ".codex")
     elif provider == "claude":
         candidates.append(child / ".claude")
+    elif provider == "antigravity":
+        for name in ("antigravity", "antigravity-cli"):
+            candidates.extend((child / name, child / ".gemini" / name))
     else:
         candidates.extend((child / "opencode", child / ".local" / "share" / "opencode"))
     return [candidate for candidate in candidates if _eligible_paths(provider, candidate)]
 
 
 def discover_backup_sources(provider: str, add_stat_dir: Path) -> list[DiscoveredSource]:
-    try:
-        add_stat_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        if exc.errno != errno.EROFS:
-            raise
-        # A read-only source root cannot gain an add_stat/ directory: mkdir
-        # reports EROFS rather than EEXIST, so exist_ok never engages. Nothing
-        # can have been snapshotted there either, so there is simply nothing to
-        # discover. Read-only roots are normal (a `:ro` container mount, backups
-        # on read-only media) and must not stop the live source registering.
-        return []
+    if provider == "antigravity":
+        if not add_stat_dir.is_dir():
+            return []
+    else:
+        try:
+            add_stat_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if exc.errno != errno.EROFS:
+                raise
+            # A read-only source without an add_stat directory has no backups.
+            return []
     discovered: list[DiscoveredSource] = []
     for child in sorted(path for path in add_stat_dir.iterdir() if path.is_dir()):
         manifest_path = child / "snapshot.json"
@@ -1554,22 +1612,21 @@ def register_default_sources(
     codex_root: Path | None = None,
     claude_root: Path | None = None,
     opencode_root: Path | None = None,
+    antigravity_root: Path | None = None,
 ) -> list[dict]:
     roots = {
         "codex": (codex_root or Path.home() / ".codex").expanduser(),
         "claude": (claude_root or Path.home() / ".claude").expanduser(),
         "opencode": (opencode_root or default_opencode_data_dir()).expanduser(),
+        "antigravity": (antigravity_root or default_antigravity_data_dir()).expanduser(),
     }
     for provider, root in roots.items():
-        try:
-            root.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            if exc.errno != errno.EROFS:
-                raise
-            # Already-present read-only roots answer mkdir with EEXIST, which
-            # exist_ok absorbs; only a genuinely missing root on read-only media
-            # reaches here, and registration below still reports it accurately.
-            pass
+        if provider != "antigravity":
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                if exc.errno != errno.EROFS:
+                    raise
         add_stat = root / "add_stat"
         live_root = root
         source = DiscoveredSource(

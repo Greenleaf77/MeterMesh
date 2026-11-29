@@ -1,8 +1,10 @@
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import opencode_usage
 import unibase
@@ -81,13 +83,52 @@ class OpenCodeUsageTests(unittest.TestCase):
         except sqlite3.Error:
             pass
 
-    def import_source(self):
-        return opencode_usage.import_opencode_source(self.unibase, self.unibase.sources("opencode")[0])
+    def import_source(self, **options):
+        return opencode_usage.import_opencode_source(self.unibase, self.unibase.sources("opencode")[0], **options)
 
     def add_message(self, message_id, data, *, session_id="private-session", updated=1784203200000):
         self.source_conn.execute(
             "insert or replace into message(id, session_id, time_created, time_updated, data) values (?, ?, ?, ?, ?)",
             (message_id, session_id, updated - 1000, updated, json.dumps(data)),
+        )
+        self.source_conn.commit()
+
+    def create_v2_schema(self):
+        self.source_conn.executescript(
+            """
+            create table session_message(
+                id text primary key,
+                session_id text not null,
+                type text not null,
+                seq integer not null,
+                time_created integer not null,
+                time_updated integer not null,
+                data text not null
+            );
+            create table session_v2(
+                id text primary key,
+                title text,
+                tokens_input integer,
+                tokens_output integer,
+                tokens_reasoning integer,
+                tokens_cache_read integer,
+                tokens_cache_write integer,
+                cost real
+            );
+            """
+        )
+
+    def add_v2_message(self, message_id, data, *, message_type="assistant", updated=1784203200000, nested_model=True):
+        data = dict(data)
+        data.pop("role")
+        if nested_model:
+            data["model"] = {"providerID": data.pop("providerID"), "id": data.pop("modelID")}
+        self.source_conn.execute(
+            """
+            insert into session_message(id, session_id, type, seq, time_created, time_updated, data)
+            values (?, 'v2-private-session', ?, 1, ?, ?, ?)
+            """,
+            (message_id, message_type, updated - 1000, updated, json.dumps(data)),
         )
         self.source_conn.commit()
 
@@ -118,6 +159,89 @@ class OpenCodeUsageTests(unittest.TestCase):
         for secret in ("private response text", "/private/project", "private@example.test", "secret-token", "private tool output", "Private title", "private-session", "message-1"):
             self.assertNotIn(secret, dump)
 
+    def test_v2_only_imports_assistant_and_compaction_without_private_data(self):
+        self.create_v2_schema()
+        self.source_conn.executescript("drop table message; drop table session;")
+        self.add_v2_message("v2-private-assistant", message_data(model="v2-assistant", input_tokens=10, output=4, reasoning=2, cost=0.42))
+        self.add_v2_message(
+            "v2-private-compaction",
+            message_data(provider="different-provider", model="v2-compaction", cache_read=3, cache_write=5),
+            message_type="compaction",
+            nested_model=False,
+        )
+        self.add_v2_message("v2-private-user", message_data(input_tokens=99), message_type="user")
+        self.source_conn.execute(
+            "insert into session_v2 values ('v2-private-session', 'v2 private title', 10, 4, 2, 3, 5, 0.42)"
+        )
+        self.source_conn.execute("insert into credential values ('v2-private-credential', 'v2-secret-token')")
+        self.source_conn.commit()
+
+        result = self.import_source()
+        events = {row["model"]: row for row in self.unibase.active_event_rows("opencode")}
+
+        self.assertEqual(result["events"], 2)
+        self.assertFalse(result["session_aggregate_mismatch"])
+        self.assertEqual(events["v2-assistant"]["native_provider_id"], "openai")
+        self.assertEqual(events["v2-assistant"]["input_tokens"], 10)
+        self.assertEqual(events["v2-assistant"]["cost_usd"], 0.42)
+        self.assertEqual(events["v2-compaction"]["native_provider_id"], "different-provider")
+        self.assertEqual(events["v2-compaction"]["cache_write_tokens"], 5)
+        with self.unibase.connect(readonly=True) as conn:
+            dump = "\n".join(conn.iterdump())
+        for secret in (
+            "v2-private-session", "v2-private-assistant", "v2-private-compaction", "v2-private-user",
+            "private response text", "/private/project", "v2 private title", "v2-secret-token",
+        ):
+            self.assertNotIn(secret, dump)
+
+    def test_hybrid_import_preserves_v1_only_ids_and_prefers_v2(self):
+        old = 1784202800000
+        latest = 1784203200000
+        self.add_message(
+            "shared-id", message_data(model="shared-v1", input_tokens=5),
+            session_id="v2-private-session", updated=old,
+        )
+        self.add_message("legacy-only-id", message_data(model="legacy-only", input_tokens=6), updated=old)
+        self.import_source()
+        original = next(row for row in self.unibase.active_event_rows("opencode") if row["model"] == "shared-v1")
+        self.create_v2_schema()
+        self.add_v2_message(
+            "shared-id", message_data(model="shared-v2", input_tokens=7),
+            updated=old,
+        )
+        self.add_v2_message("new-id", message_data(model="new-v2", input_tokens=8), updated=latest)
+        self.source_conn.execute("insert into session_v2 values ('v2-private-session', null, 21, 0, 0, 0, 0, 0)")
+        self.source_conn.commit()
+
+        result = self.import_source()
+        events = {row["model"]: row for row in self.unibase.active_event_rows("opencode")}
+
+        self.assertEqual(result["events"], 3)
+        self.assertFalse(result["session_aggregate_mismatch"])
+        self.assertEqual({model: row["input_tokens"] for model, row in events.items()}, {
+            "shared-v2": 7, "legacy-only": 6, "new-v2": 8,
+        })
+        self.assertEqual(events["shared-v2"]["event_key"], original["event_key"])
+        self.assertEqual(events["shared-v2"]["stream_key"], original["stream_key"])
+
+        self.source_conn.execute("delete from session_message where id = 'shared-id'")
+        self.source_conn.commit()
+        self.import_source()
+
+        events = {row["model"]: row["input_tokens"] for row in self.unibase.active_event_rows("opencode")}
+        self.assertEqual(events, {"shared-v1": 5, "legacy-only": 6, "new-v2": 8})
+
+    def test_nonpositive_cost_is_unavailable(self):
+        for cost in (None, 0, -1, 0.42):
+            with self.subTest(cost=cost):
+                self.add_message("message", message_data(input_tokens=10, cost=cost))
+                self.import_source()
+
+                event = self.unibase.active_event_rows("opencode")[0]
+                recorded = cost is not None and cost > 0
+                self.assertEqual(event["cost_usd"], cost if recorded else None)
+                self.assertEqual(event["cost_kind"], "recorded" if recorded else "unavailable")
+
     def test_committed_wal_row_is_visible_read_only(self):
         self.source_conn.execute("pragma wal_autocheckpoint = 0")
         self.add_message("wal-message", message_data(input_tokens=7))
@@ -127,6 +251,65 @@ class OpenCodeUsageTests(unittest.TestCase):
         self.assertEqual(self.unibase.active_event_rows("opencode")[0]["input_tokens"], 7)
         with unibase.open_source_sqlite_readonly(self.db_path) as conn:
             self.assertEqual(conn.execute("pragma query_only").fetchone()[0], 1)
+
+    def test_incremental_wal_commit_updates_active_events_and_generation(self):
+        self.source_conn.execute("pragma wal_autocheckpoint = 0")
+        self.add_message("first", message_data(input_tokens=7))
+        self.import_source()
+        before = self.db_path.stat()
+        generation = self.unibase.settings()["generation"]
+
+        self.add_message("second", message_data(input_tokens=8), updated=1784203210000)
+        after = self.db_path.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        self.import_source()
+
+        self.assertEqual(sorted(event["input_tokens"] for event in self.unibase.active_event_rows("opencode")), [7, 8])
+        self.assertGreater(self.unibase.settings()["generation"], generation)
+
+    def test_same_size_wal_reuse_with_preserved_mtime_imports_update(self):
+        self.source_conn.execute("pragma wal_autocheckpoint = 0")
+        self.add_message("message-1", message_data(input_tokens=5))
+        self.source_conn.execute("pragma wal_checkpoint(restart)").fetchone()
+        self.import_source()
+        wal_path = self.db_path.with_name("opencode.db-wal")
+        before = wal_path.stat()
+
+        self.add_message("message-1", message_data(input_tokens=9))
+        os.utime(wal_path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = wal_path.stat()
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        self.import_source()
+
+        self.assertEqual(self.unibase.active_event_rows("opencode")[0]["input_tokens"], 9)
+
+    def test_unchanged_source_skips_import_and_forced_scan_reprocesses(self):
+        self.add_message("message-1", message_data(input_tokens=5))
+        self.import_source()
+        generation = self.unibase.settings()["generation"]
+
+        unchanged = self.import_source()
+
+        self.assertEqual(unchanged["processed_records"], 0)
+        self.assertEqual(unchanged["events"], 1)
+        self.assertEqual(self.unibase.settings()["generation"], generation)
+        self.assertEqual(self.import_source(force_full_scan=True)["processed_records"], 1)
+
+    def test_old_parser_checkpoint_reimports_history_outside_overlap(self):
+        self.add_message("older", message_data(input_tokens=5), updated=1784202800000)
+        self.add_message("newer", message_data(input_tokens=6))
+        self.import_source()
+        with self.unibase.connect() as conn:
+            conn.execute(
+                "update source_files set parser_version = 2, change_cursor = ?",
+                (json.dumps([1784203200000, "cursor:legacy-hashed-id"]),),
+            )
+
+        result = self.import_source()
+
+        self.assertEqual(result["processed_records"], 2)
+        with self.unibase.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("select parser_version from source_files").fetchone()[0], 3)
 
     def test_late_update_and_deletion_reconciliation(self):
         self.add_message("message-1", message_data(input_tokens=5), updated=1784203200000)
@@ -151,6 +334,22 @@ class OpenCodeUsageTests(unittest.TestCase):
         ineligible = message_data(input_tokens=0)
         ineligible["role"] = "user"
         self.add_message("message-1", ineligible, updated=1784203220000)
+        self.import_source()
+
+        self.assertEqual(self.unibase.active_event_rows("opencode"), [])
+
+    def test_failed_reconciliation_can_retry_source_deletion(self):
+        self.add_message("message-1", message_data(input_tokens=5))
+        self.import_source()
+        self.source_conn.execute("delete from message")
+        self.source_conn.commit()
+
+        with patch.object(self.unibase, "reconcile_source_files", side_effect=RuntimeError("projection failed")):
+            with self.assertRaisesRegex(RuntimeError, "projection failed"):
+                self.import_source()
+        self.assertEqual(len(self.unibase.active_event_rows("opencode")), 1)
+        self.assertTrue(self.unibase.sources("opencode")[0]["stale"])
+
         self.import_source()
 
         self.assertEqual(self.unibase.active_event_rows("opencode"), [])

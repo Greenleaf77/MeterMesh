@@ -8,12 +8,15 @@ import hashlib
 import json
 import re
 import subprocess
+from collections.abc import Iterable
+from itertools import chain, islice
 from pathlib import Path
 
 from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
 PARSER_VERSION = 4
+METADATA_LINES = 80
 DEDUP_USAGE_FIELDS = (
     "input_tokens",
     "cached_input_tokens",
@@ -105,7 +108,9 @@ def usage_event(
     }
 
 
-def scan_rollout_deduplicated_usage(rollout_path: Path, stream_key: str, model: str) -> dict:
+def scan_rollout_deduplicated_usage(
+    rollout_path: Path, stream_key: str, model: str, *, lines: Iterable[str] | None = None,
+) -> dict:
     usage_events = []
     diagnostics = {
         "processed_lines": 0,
@@ -114,7 +119,7 @@ def scan_rollout_deduplicated_usage(rollout_path: Path, stream_key: str, model: 
         "minimum_timestamp": None,
         "maximum_timestamp": None,
     }
-    with open_rollout_text(rollout_path) as handle:
+    with (open_rollout_text(rollout_path) if lines is None else contextlib.nullcontext(lines)) as handle:
         for line_number, line in enumerate(handle, 1):
             diagnostics["processed_lines"] += 1
             try:
@@ -184,30 +189,30 @@ def _file_hash(path: Path) -> str:
 
 
 def rollout_metadata(path: Path, content_hash: str) -> tuple[str, str]:
+    with open_rollout_text(path, validate=False) as handle:
+        return _rollout_metadata_from_lines(path, content_hash, islice(handle, METADATA_LINES))
+
+
+def _rollout_metadata_from_lines(path: Path, content_hash: str, lines: Iterable[str]) -> tuple[str, str]:
     session_id = None
     model = None
-    with open_rollout_text(path, validate=False) as handle:
-        for _ in range(80):
-            line = handle.readline()
-            if not line:
-                break
-            if "session_meta" not in line and '"model"' not in line:
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            payload = item.get("payload") or {}
-            if not isinstance(payload, dict):
-                continue
-            if payload.get("type") == "session_meta" or item.get("type") == "session_meta":
-                session_id = payload.get("id") or payload.get("session_id")
-                model = payload.get("model") or model
-            model = payload.get("model") or model
-            if session_id and model:
-                break
+    for line in lines:
+        if "session_meta" not in line and '"model"' not in line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        payload = item.get("payload") or {}
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("type") == "session_meta" or item.get("type") == "session_meta":
+            session_id = payload.get("id") or payload.get("session_id")
+        model = payload.get("model") or model
+        if session_id and model:
+            break
     if not session_id:
         match = ROLLOUT_UUID.search(str(path).replace("\\", "/"))
         session_id = match.group(0) if match else content_hash
@@ -324,10 +329,11 @@ def import_codex_source(
     maximum_timestamp = None
     dirty_event_keys: set[tuple[str, str]] = set()
     try:
+        checkpoints = unibase.file_checkpoints(source_id)
         for path, file_key in inventory:
             seen_paths.append(file_key)
             stat = path.stat()
-            previous = unibase.file_checkpoint(source_id, file_key)
+            previous = checkpoints.get(file_key)
             if (
                 previous
                 and not force_full_scan
@@ -356,10 +362,12 @@ def import_codex_source(
                 source_id, file_key, "codex_rollout", size=0, mtime_ns=0, content_hash=None,
                 scan_generation=scan_generation, parser_version=parser_version,
             )
-            stream_key, metadata_model = rollout_metadata(path, content_hash)
             logical = logical_rollout_path(path.resolve())
-            model = state_rollouts.get(logical, backup_models.get(logical.name, metadata_model))
-            telemetry = scan_rollout_deduplicated_usage(path, stream_key, model)
+            with open_rollout_text(path) as handle:
+                header = list(islice(handle, METADATA_LINES))
+                stream_key, metadata_model = _rollout_metadata_from_lines(path, content_hash, header)
+                model = state_rollouts.get(logical, backup_models.get(logical.name, metadata_model))
+                telemetry = scan_rollout_deduplicated_usage(path, stream_key, model, lines=chain(header, handle))
             diagnostics = telemetry["diagnostics"]
             processed_lines += int(diagnostics["processed_lines"])
             malformed_lines += int(diagnostics["malformed_lines"])
@@ -424,8 +432,7 @@ def import_codex_source(
         )
         if is_live and not state_inventory_complete:
             unibase.mark_source_error(source_id, "Codex state inventory is incomplete; retained committed data")
-        active_events = unibase.active_event_rows("codex")
-        unique_usage_records = len(active_events)
+        unique_usage_records = unibase.active_event_count("codex")
         return {
             "files": len(set(seen_paths)),
             "scanned_files": parsed_files,
@@ -439,7 +446,7 @@ def import_codex_source(
             "maximum_timestamp": maximum_timestamp,
             "processed_records": imported,
             "new_events": imported,
-            "events": len(active_events),
+            "events": unique_usage_records,
         }
     except Exception as exc:
         unibase.mark_source_error(source_id, sanitize_error(exc) or "Codex import failed")

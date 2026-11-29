@@ -52,7 +52,7 @@ def write_rows(path, rows):
 
 def write_state(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with sqlite3.connect(path, factory=unibase.ClosingConnection) as conn:
         conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         conn.executemany("insert into threads values (?, ?, ?)", rows)
 
@@ -81,6 +81,34 @@ class CodexUsageAdapterTests(unittest.TestCase):
         with compressed.open("wb") as handle:
             subprocess.run(["zstd", "-q", "-c", str(path)], stdout=handle, check=True)
         return compressed
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd CLI required")
+    def test_compressed_rollout_replays_metadata_header_in_one_pass(self):
+        path = self.codex_root / "sessions" / "rollout-test.jsonl"
+        rows = [
+            token("2026-07-16T12:00:00Z", usage(7)),
+            *([{}] * 78),
+            session_meta("selected-session", "gpt-header"),
+            session_meta("later-session", "gpt-later"),
+            token("2026-07-16T12:01:00Z", usage(11)),
+        ]
+        write_rows(path, rows)
+        compressed = self.compress(path)
+        path.unlink()
+        write_state(self.codex_root / "state_5.sqlite", [("test", str(path), "gpt-state")])
+
+        with patch.object(codex_usage, "open_rollout_text", wraps=codex_usage.open_rollout_text) as opened:
+            result = self.import_source()
+
+        self.assertEqual(result["processed_lines"], 82)
+        self.assertEqual(result["events"], 2)
+        events = self.unibase.active_event_rows("codex")
+        self.assertEqual([event["model"] for event in events], ["gpt-state", "gpt-later"])
+        self.assertEqual(
+            {event["stream_key"] for event in events},
+            {unibase.stable_id("codex", "stream", "selected-session")},
+        )
+        opened.assert_called_once_with(compressed)
 
     @unittest.skipUnless(shutil.which("zstd"), "zstd CLI required")
     def test_compression_migration_preserves_checkpoint_and_events(self):
@@ -360,7 +388,7 @@ class CodexUsageAdapterTests(unittest.TestCase):
         self.import_source()
         self.assertEqual(len(self.unibase.active_event_rows("codex")), 1)
 
-        with sqlite3.connect(state_path) as conn:
+        with sqlite3.connect(state_path, factory=unibase.ClosingConnection) as conn:
             conn.execute("delete from threads")
         self.import_source()
         self.assertEqual(self.unibase.active_event_rows("codex"), [])
@@ -391,7 +419,7 @@ class CodexUsageAdapterTests(unittest.TestCase):
         self.assertEqual(sum(row["input_tokens"] for row in self.unibase.active_event_rows("codex")), 18)
         self.assertTrue(self.unibase.sources("codex")[0]["stale"])
         # Once the authoritative inventory is complete, normal removal still works.
-        with sqlite3.connect(state_path) as conn:
+        with sqlite3.connect(state_path, factory=unibase.ClosingConnection) as conn:
             conn.execute("delete from threads")
         self.import_source()
         self.assertEqual(sum(row["input_tokens"] for row in self.unibase.active_event_rows("codex")), 11)

@@ -18,6 +18,7 @@ services:
       CODEX_USAGE_DB: ${HOME}/.codex/state_5.sqlite
       CLAUDE_PROJECTS_DIR: ${HOME}/.claude/projects
       OPENCODE_USAGE_DB: ${HOME}/.local/share/opencode/opencode.db
+      ANTIGRAVITY_DATA_DIR: ${HOME}/.gemini/antigravity
     volumes:
       - metermesh-unibase:/data/unibase
       - type: bind
@@ -38,6 +39,13 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # Uncomment to index an existing Antigravity installation.
+      # - type: bind
+      #   source: ${HOME:?HOME must be set}/.gemini/antigravity
+      #   target: ${HOME:?HOME must be set}/.gemini/antigravity
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true

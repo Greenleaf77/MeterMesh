@@ -21,6 +21,13 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from antigravity_usage import PARSER_VERSION as ANTIGRAVITY_PARSER_VERSION
+from antigravity_usage import (
+    default_antigravity_extra_roots,
+    import_antigravity_source,
+    normalize_antigravity_model,
+    resolve_antigravity_dir,
+)
 from claude_usage import DEFAULT_CLAUDE_DB, DEFAULT_CLAUDE_PROJECTS, PARSER_VERSION as CLAUDE_PARSER_VERSION
 from claude_usage import index_claude_usage, load_claude_events
 from claude_usage import import_claude_source
@@ -31,6 +38,7 @@ from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
 from unibase import (
     OPERATION_LOCKS,
+    PROVIDERS as SOURCE_PROVIDERS,
     ClosingConnection,
     OperationConflict,
     RevisionConflict,
@@ -44,7 +52,7 @@ from unibase import (
 
 
 DEFAULT_DB = Path.home() / ".codex" / "state_5.sqlite"
-PROVIDERS = {"all", "codex", "claude", "opencode"}
+PROVIDERS = {"all", *SOURCE_PROVIDERS}
 RANGES = {"all", "30d", "7d", "1d", "custom"}
 CHART_RANGES = {"all", "1y", "6m", "90d", "30d", "21d", "14d", "7d", "3d", "1d", "custom"}
 REQUEST_GROUPS = {"none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"}
@@ -52,6 +60,7 @@ REQUEST_PAGE_SIZES = {10, 25, 50, 100}
 ACTIVITY_IDLE_TIMEOUT_SECONDS = 10 * 60
 AUTO_REVIEW_MODEL = "codex-auto-review"
 PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+PRICING_PROVIDER_PREFIXES = ("openai/", "anthropic/", "gemini/", "google/", "vertex_ai/")
 PRICING_CACHE_SECONDS = 600
 PRICING_CACHE: dict[str, object] = {"loaded_at": 0.0, "pricing": None}
 USAGE_RESPONSE_CACHE_SECONDS = 30.0
@@ -68,6 +77,33 @@ SOURCE_REFRESH_ERROR: str | None = None
 SOURCE_REFRESH_SCHEDULER_POLL_SECONDS = 30.0
 SOURCE_REFRESH_SCHEDULER_COOLDOWN_SECONDS = 60.0
 FALLBACK_PRICING = {
+    "gpt-6.2-astra": {
+        "input_cost_per_token": 8e-06,
+        "cache_creation_input_token_cost": 1e-05,
+        "cache_read_input_token_cost": 4e-07,
+        "output_cost_per_token": 4e-05,
+    },
+    "gpt-6-astra": {
+        "input_cost_per_token": 1e-05,
+        "cache_creation_input_token_cost": 1.25e-05,
+        "cache_read_input_token_cost": 1e-06,
+        "output_cost_per_token": 5e-05,
+    },
+    **{
+        model: {
+            "input_cost_per_token": 2e-06,
+            "cache_creation_input_token_cost": 2.5e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "output_cost_per_token": 1e-05,
+        }
+        for model in ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol")
+    },
+    "gpt-5.6-luna": {
+        "input_cost_per_token": 2e-07,
+        "cache_creation_input_token_cost": 2.5e-07,
+        "cache_read_input_token_cost": 2e-08,
+        "output_cost_per_token": 1.2e-06,
+    },
     "gpt-5.5": {
         "input_cost_per_token": 0.000005,
         "cache_read_input_token_cost": 0.0000005,
@@ -117,6 +153,31 @@ FALLBACK_PRICING = {
         "cache_creation_input_token_cost": 0.00000375,
         "cache_read_input_token_cost": 0.0000003,
         "output_cost_per_token": 0.000015,
+    },
+    "gemini-4-neon": {
+        "input_cost_per_token": 3e-06,
+        "cache_read_input_token_cost": 1.5e-07,
+        "output_cost_per_token": 1.5e-05,
+    },
+    "gemini-4-hydrogen": {
+        "input_cost_per_token": 1.5e-06,
+        "cache_read_input_token_cost": 7.5e-08,
+        "output_cost_per_token": 7.5e-06,
+    },
+    "gemini-4-carbon": {
+        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 1e-05,
+    },
+    "gemini-4-argon": {
+        "input_cost_per_token": 2e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 1e-05,
+    },
+    "gemini-3.8-flash": {
+        "input_cost_per_token": 7.5e-07,
+        "cache_read_input_token_cost": 7.5e-08,
+        "output_cost_per_token": 3.75e-06,
     },
 }
 
@@ -244,15 +305,19 @@ def load_pricing() -> dict:
 
 
 def model_price_key(model: str, pricing_models: dict) -> str | None:
+    if model in pricing_models:
+        return model
     base_model = model
-    for prefix in ("openai/", "anthropic/"):
+    for prefix in PRICING_PROVIDER_PREFIXES:
         if base_model.startswith(prefix):
             base_model = base_model.removeprefix(prefix)
             break
-    candidates = [model, base_model, f"openai/{base_model}", f"anthropic/{base_model}"]
-    for candidate in candidates:
-        if candidate in pricing_models:
-            return candidate
+    stripped_model = normalize_antigravity_model(base_model)
+    for name in dict.fromkeys((base_model, stripped_model)):
+        for prefix in ("", *PRICING_PROVIDER_PREFIXES):
+            candidate = f"{prefix}{name}"
+            if candidate in pricing_models:
+                return candidate
     return None
 
 
@@ -1030,7 +1095,9 @@ def load_usage(
     return result
 
 
-PROVIDER_LABELS = {"all": "All", "codex": "Codex", "claude": "Claude", "opencode": "OpenCode"}
+PROVIDER_LABELS = {
+    "all": "All", "codex": "Codex", "claude": "Claude", "opencode": "OpenCode", "antigravity": "Antigravity",
+}
 AGGREGATE_KEYS = (
     "input_tokens",
     "cache_creation_input_tokens",
@@ -1087,6 +1154,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
             "cumulative_fallback": "Cumulative fallback",
             "claude_metadata": "Claude metadata",
             "opencode_recorded": "Recorded by OpenCode",
+            "antigravity_transcript": "Antigravity transcript",
         }.get(row["semantics"], str(row["semantics"])),
     }
     missing_model = None
@@ -1461,7 +1529,7 @@ def _chart_days_from_aggregate_rows(rows: list[dict], filters: dict[str, str | i
 
 
 def _diagnostics_from_unibase(unibase: Unibase, provider: str, groups: list[dict]) -> dict:
-    providers = ("codex", "claude", "opencode") if provider == "all" else (provider,)
+    providers = SOURCE_PROVIDERS if provider == "all" else (provider,)
     source_rows = [row for row in unibase.sources() if row["provider"] in providers]
     provider_breakdown = {}
     for name in providers:
@@ -1536,12 +1604,14 @@ def load_unibase_usage(
     provider: str = "all",
     timezone_name: str = "UTC",
     workdays_only: bool = False,
+    *,
+    pricing: dict | None = None,
 ) -> dict:
     started_at = time.perf_counter()
+    if pricing is None:
+        pricing = load_pricing()
     provider = normalize_provider(provider)
     unibase = Unibase(unibase_path, migrate=False)
-    settings = unibase.settings()
-    merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     timezone = resolve_timezone(timezone_name)
     today = dt.datetime.now(timezone).date()
     filters = resolve_range(range_name, start_day, end_day, bool(ignore_auto_review), today=today)
@@ -1550,7 +1620,6 @@ def load_unibase_usage(
     )
     usage_start_ts, usage_end_ts = _local_range_timestamps(filters, timezone)
     chart_start_ts, chart_end_ts = _local_range_timestamps(chart_filters, timezone)
-    pricing = load_pricing()
     sql_started_at = time.perf_counter()
     envelope_start_ts = (
         None if usage_start_ts is None or chart_start_ts is None else min(usage_start_ts, chart_start_ts)
@@ -1558,6 +1627,9 @@ def load_unibase_usage(
     envelope_end_ts = None if usage_end_ts is None or chart_end_ts is None else max(usage_end_ts, chart_end_ts)
     with unibase.connect(readonly=True) as conn:
         conn.execute("begin")
+        settings = conn.execute(
+            "select generation, merge_models_across_providers, non_working_weekdays from app_settings where id = 1"
+        ).fetchone()
         _register_local_day(conn, timezone)
         actual_start_ts, actual_end_ts = _usage_time_bounds(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review)
@@ -1580,6 +1652,7 @@ def load_unibase_usage(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review)
         )
         conn.commit()
+    merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
     print(
         f"[MeterMesh timing] usage SQL aggregates: {(time.perf_counter() - sql_started_at) * 1000:.0f} ms; "
@@ -1591,7 +1664,7 @@ def load_unibase_usage(
     daily_sessions: dict[str, set[tuple[str, str]]] = {}
     model_sessions: dict[str, set[tuple[str, str]]] = {}
     model_day_sessions: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    provider_sessions: dict[str, set[str]] = {name: set() for name in ("codex", "claude", "opencode")}
+    provider_sessions: dict[str, set[str]] = {name: set() for name in SOURCE_PROVIDERS}
     for row in session_rows:
         name = str(row["provider"])
         session = (name, str(row["stream_key"]))
@@ -1613,7 +1686,7 @@ def load_unibase_usage(
             "total_with_cached_tokens": 0,
             "cost": {"recorded": 0.0, "estimated": 0.0, "unavailable": 0},
         }
-        for name in ("codex", "claude", "opencode")
+        for name in SOURCE_PROVIDERS
     }
     missing_models = set()
     for model in repriced_models:
@@ -1892,10 +1965,6 @@ def load_requests(
             params.append(AUTO_REVIEW_MODEL)
         clauses.append("model not in (select model from disabled_models)")
         base_where = " where " + " and ".join(clauses) if clauses else ""
-        max_event_id = int(conn.execute(
-            "select coalesce(max(canonical_event_id), 0) from active_events" + base_where,
-            params,
-        ).fetchone()[0])
         if snapshot:
             try:
                 snapshot_generation_text, max_event_text, expected_digest = snapshot.split(":", 2)
@@ -1903,6 +1972,11 @@ def load_requests(
                 max_event_id = int(max_event_text)
             except (ValueError, AttributeError) as exc:
                 raise ValueError("Invalid snapshot") from exc
+        else:
+            max_event_id = int(conn.execute(
+                "select coalesce(max(canonical_event_id), 0) from active_events" + base_where,
+                params,
+            ).fetchone()[0])
         snapshot_clauses = [*clauses, "canonical_event_id <= ?"]
         snapshot_params = [*params, max_event_id]
         snapshot_where = " where " + " and ".join(snapshot_clauses)
@@ -1944,60 +2018,54 @@ def load_requests(
                 + " order by occurred_at desc, canonical_event_id desc limit ? offset ?",
                 [*snapshot_params, page_size, (page - 1) * page_size],
             )]
-            ordered_keys = []
-            page_keys = []
-            branch_data = {}
         else:
-            ordered_keys = []
-            seen_keys = set()
-            bucket_rows = conn.execute(
-                "select timestamp_utc from active_events" + snapshot_where
-                + " order by occurred_at desc, canonical_event_id desc",
-                snapshot_params,
-            )
-            for row in bucket_rows:
-                key = _bucket_start(row["timestamp_utc"], group, timezone).isoformat()
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    ordered_keys.append(key)
-            total_rows = len(ordered_keys)
-            total_pages = max((total_rows + page_size - 1) // page_size, 1)
-            start = (page - 1) * page_size
-            page_keys = [bucket_start] if bucket_start in seen_keys else []
-            if not bucket_start:
-                page_keys = ordered_keys[start : start + page_size]
-            selected_keys = set(page_keys)
-            branch_data = {
-                key: {
-                    "count": 0,
-                    "input": 0,
-                    "output": 0,
-                    "reasoning": 0,
-                    "cache_read": 0,
-                    "cache_write": 0,
-                    "children_rows": [],
-                }
-                for key in page_keys
-            }
+            seen_keys: set[str] = set()
+            branch_data: dict[str, dict[str, int]] = {}
+            top_offset = (page - 1) * page_size
             child_offset = (child_page - 1) * page_size
+            child_ids: list[int] = []
             event_rows = conn.execute(
-                "select * from active_events" + snapshot_where
-                + " order by occurred_at desc, canonical_event_id desc",
+                """
+                select timestamp_utc, canonical_event_id, input_tokens, output_tokens,
+                       reasoning_tokens, cache_read_tokens, cache_write_tokens
+                from active_events
+                """ + snapshot_where + " order by occurred_at desc, canonical_event_id desc",
                 snapshot_params,
             )
             for row in event_rows:
                 key = _bucket_start(row["timestamp_utc"], group, timezone).isoformat()
-                if key in selected_keys:
-                    branch = branch_data[key]
+                if key not in seen_keys:
+                    position = len(seen_keys)
+                    seen_keys.add(key)
+                    selected = key == bucket_start if bucket_start else top_offset <= position < top_offset + page_size
+                    if selected:
+                        branch_data[key] = {
+                            "count": 0, "input": 0, "output": 0, "reasoning": 0,
+                            "cache_read": 0, "cache_write": 0,
+                        }
+                branch = branch_data.get(key)
+                if branch is not None:
                     child_index = branch["count"]
                     branch["count"] += 1
-                    branch["input"] += int(row["input_tokens"] or 0)
-                    branch["output"] += int(row["output_tokens"] or 0)
-                    branch["reasoning"] += int(row["reasoning_tokens"] or 0)
-                    branch["cache_read"] += int(row["cache_read_tokens"] or 0)
-                    branch["cache_write"] += int(row["cache_write_tokens"] or 0)
+                    branch["input"] += row["input_tokens"]
+                    branch["output"] += row["output_tokens"]
+                    branch["reasoning"] += row["reasoning_tokens"]
+                    branch["cache_read"] += row["cache_read_tokens"]
+                    branch["cache_write"] += row["cache_write_tokens"]
                     if bucket_start and child_offset <= child_index < child_offset + page_size:
-                        branch["children_rows"].append(dict(row))
+                        child_ids.append(row["canonical_event_id"])
+            total_rows = len(seen_keys)
+            total_pages = max((total_rows + page_size - 1) // page_size, 1)
+            children_rows = []
+            if child_ids:
+                # Fetch just the selected page by primary key. Local buckets can
+                # span an offset change, so their displayed bounds are not a SQL filter.
+                placeholders = ", ".join("?" for _ in child_ids)
+                children_rows = [dict(row) for row in conn.execute(
+                    f"select * from active_events where canonical_event_id in ({placeholders})"
+                    " order by occurred_at desc, canonical_event_id desc",
+                    child_ids,
+                )]
         conn.commit()
 
     snapshot_value = f"{snapshot_generation}:{max_event_id}:{snapshot_digest}"
@@ -2009,11 +2077,10 @@ def load_requests(
         ]
     else:
         page_items = []
-        for key in page_keys:
-            branch = branch_data[key]
+        for key, branch in branch_data.items():
             children = [
                 _public_request_item(_request_item(row, timezone, provider == "all", pricing))
-                for row in branch["children_rows"]
+                for row in children_rows
             ]
             child_total_pages = max((branch["count"] + page_size - 1) // page_size, 1)
             page_items.append({
@@ -2093,6 +2160,7 @@ def source_parser_outdated(database: Unibase, source: dict) -> bool:
         "codex": CODEX_PARSER_VERSION,
         "claude": CLAUDE_PARSER_VERSION,
         "opencode": OPENCODE_PARSER_VERSION,
+        "antigravity": ANTIGRAVITY_PARSER_VERSION,
     }[source["provider"]]
     with database.connect(readonly=True) as conn:
         return conn.execute(
@@ -2104,8 +2172,8 @@ def source_parser_outdated(database: Unibase, source: dict) -> bool:
 def settings_payload(unibase_path: Path) -> dict:
     database = Unibase(unibase_path, migrate=False)
     settings = database.settings()
-    groups = {provider: [] for provider in ("codex", "claude", "opencode")}
-    model_groups = {group: [] for group in ("gpt", "claude", "others")}
+    groups = {provider: [] for provider in SOURCE_PROVIDERS}
+    model_groups = {group: [] for group in ("gpt", "claude", "gemini", "others")}
     with database.connect(readonly=True) as conn:
         rows = conn.execute(
             """
@@ -2146,7 +2214,7 @@ def settings_payload(unibase_path: Path) -> dict:
     for row in model_rows:
         model = str(row["model"])
         normalized = model.upper()
-        group = "gpt" if "GPT" in normalized else "claude" if "CLAUDE" in normalized else "others"
+        group = next((family for family in ("gpt", "claude", "gemini") if family.upper() in normalized), "others")
         model_groups[group].append({"model": model, "enabled": bool(row["enabled"])})
     with database.connect(readonly=True) as conn:
         counts = {
@@ -2202,6 +2270,13 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
+                elif source["provider"] == "antigravity":
+                    import_antigravity_source(
+                        database,
+                        source,
+                        force_full_scan=force_full_scan,
+                        non_destructive=non_destructive,
+                    )
                 else:
                     override = opencode_live_db if source["kind"] == "live" else None
                     import_opencode_source(
@@ -2231,6 +2306,8 @@ def enabled_sources_for_import(
                 markers = [codex_state_db or root / "state_5.sqlite", root / "sessions", root / "archived_sessions"]
             elif source["provider"] == "claude":
                 markers = [root if root.name == "projects" else root / "projects"]
+            elif source["provider"] == "antigravity":
+                markers = [root / "brain", root / "conversations", *default_antigravity_extra_roots(root)]
             else:
                 markers = [opencode_live_db or root / "opencode.db"]
             # An absent installation is optional; a disappearing indexed source
@@ -2258,70 +2335,76 @@ def refresh_enabled_sources(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    antigravity_root: Path | None = None,
     force_full_scan: bool = False,
 ) -> None:
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
     errors = []
-    with OPERATION_LOCKS.acquire("maintenance"):
-        if database.settings()["state"] == "reset_empty":
-            raise OperationConflict("Unibase is empty; use Reset to rebuild it")
-        if database.active_operation():
-            raise OperationConflict("A Unibase operation is already running")
-        discovery_started_at = time.perf_counter()
-        register_default_sources(
-            database,
-            codex_root=codex_root,
-            claude_root=claude_root,
-            opencode_root=opencode_live_db.parent if opencode_live_db else None,
-        )
-        sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db)
-        print(
-            f"[MeterMesh timing] source discovery: {(time.perf_counter() - discovery_started_at) * 1000:.0f} ms; "
-            f"registered={len(sources)}",
-            flush=True,
-        )
-        for source in sources:
-            if not source["enabled"] or source["discovery_status"] in {"incomplete", "ambiguous", "unavailable"}:
-                continue
-            if (
-                not force_full_scan
-                and not source["stale"]
-                and source["kind"] != "live"
-                and source["discovery_status"] == "ready"
-                and source["last_successful_scan"]
-                and not source_parser_outdated(database, source)
-            ):
-                continue
-            # Live Codex can stay stale because old rollout paths are missing.
-            # Its per-file size/mtime/parser checkpoints remain valid in that
-            # state; only an explicit full scan should bypass them.
-            incremental_codex = source["provider"] == "codex" and source["kind"] == "live"
-            source_force_full_scan = force_full_scan or (bool(source["stale"]) and not incremental_codex)
-            source_started_at = time.perf_counter()
-            source_name = f'{source["provider"]}/{source["relative_name"]}'
-            try:
-                import_registered_source(
-                    database,
-                    source,
-                    opencode_live_db,
-                    codex_state_db,
-                    force_full_scan=source_force_full_scan,
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[MeterMesh timing] source import {source_name}: "
-                    f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; "
-                    f"error={exc.__class__.__name__}: {exc}",
-                    flush=True,
-                )
-                errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
-                continue
+    try:
+        with OPERATION_LOCKS.acquire("maintenance"):
+            if database.settings()["state"] == "reset_empty":
+                raise OperationConflict("Unibase is empty; use Reset to rebuild it")
+            if database.active_operation():
+                raise OperationConflict("A Unibase operation is already running")
+            discovery_started_at = time.perf_counter()
+            register_default_sources(
+                database,
+                codex_root=codex_root,
+                claude_root=claude_root,
+                opencode_root=opencode_live_db.parent if opencode_live_db else None,
+                antigravity_root=antigravity_root,
+            )
+            sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db)
             print(
-                f"[MeterMesh timing] source import {source_name}: "
-                f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; status=ok",
+                f"[MeterMesh timing] source discovery: {(time.perf_counter() - discovery_started_at) * 1000:.0f} ms; "
+                f"registered={len(sources)}",
                 flush=True,
             )
+            for source in sources:
+                if not source["enabled"] or source["discovery_status"] in {"incomplete", "ambiguous", "unavailable"}:
+                    continue
+                if (
+                    not force_full_scan
+                    and not source["stale"]
+                    and source["kind"] != "live"
+                    and source["discovery_status"] == "ready"
+                    and source["last_successful_scan"]
+                    and not source_parser_outdated(database, source)
+                ):
+                    continue
+                # Live Codex can stay stale because old rollout paths are missing.
+                # Its per-file size/mtime/parser checkpoints remain valid in that
+                # state; only an explicit full scan should bypass them.
+                incremental_codex = source["provider"] == "codex" and source["kind"] == "live"
+                source_force_full_scan = force_full_scan or (bool(source["stale"]) and not incremental_codex)
+                source_started_at = time.perf_counter()
+                source_name = f'{source["provider"]}/{source["relative_name"]}'
+                try:
+                    import_registered_source(
+                        database,
+                        source,
+                        opencode_live_db,
+                        codex_state_db,
+                        force_full_scan=source_force_full_scan,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f"[MeterMesh timing] source import {source_name}: "
+                        f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; "
+                        f"error={exc.__class__.__name__}: {exc}",
+                        flush=True,
+                    )
+                    errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
+                    continue
+                print(
+                    f"[MeterMesh timing] source import {source_name}: "
+                    f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; status=ok",
+                    flush=True,
+                )
+    finally:
+        with USAGE_RESPONSE_CACHE_LOCK:
+            USAGE_RESPONSE_CACHE.clear()
     print(
         f"[MeterMesh timing] source refresh total: {(time.perf_counter() - started_at) * 1000:.0f} ms",
         flush=True,
@@ -2379,6 +2462,7 @@ def schedule_enabled_sources_refresh(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    antigravity_root: Path | None = None,
     reason: str,
     force_full_scan: bool = False,
     respect_cooldown: bool = False,
@@ -2414,6 +2498,7 @@ def schedule_enabled_sources_refresh(
                 codex_root=codex_root,
                 codex_state_db=codex_state_db,
                 claude_root=claude_root,
+                antigravity_root=antigravity_root,
                 force_full_scan=force_full_scan,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2443,6 +2528,7 @@ def start_source_refresh_scheduler(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    antigravity_root: Path | None = None,
 ) -> None:
     def worker() -> None:
         time.sleep(SOURCE_REFRESH_SCHEDULER_POLL_SECONDS)
@@ -2455,6 +2541,7 @@ def start_source_refresh_scheduler(
                     codex_root=codex_root,
                     codex_state_db=codex_state_db,
                     claude_root=claude_root,
+                    antigravity_root=antigravity_root,
                     reason="periodic",
                     respect_cooldown=True,
                 )
@@ -2512,6 +2599,9 @@ def resync_worker(
         )
     except Exception as exc:  # noqa: BLE001
         database.update_operation(operation_id, state="failed", error=exc)
+    finally:
+        with USAGE_RESPONSE_CACHE_LOCK:
+            USAGE_RESPONSE_CACHE.clear()
 
 
 def reset_worker(
@@ -2528,12 +2618,11 @@ def reset_worker(
         enabled_sources = enabled_sources_for_import(main, opencode_live_db, codex_state_db)
         if staging_path.exists():
             staging_path.unlink()
-        with main.connect(readonly=True) as source_conn:
-            destination = sqlite3.connect(staging_path)
-            try:
-                source_conn.backup(destination)
-            finally:
-                destination.close()
+        with (
+            main.connect(readonly=True) as source_conn,
+            sqlite3.connect(staging_path, factory=ClosingConnection) as destination,
+        ):
+            source_conn.backup(destination)
         staging = Unibase(staging_path)
         staging.reset(allow_active_operation=True)
         with staging.connect() as conn:
@@ -2558,7 +2647,10 @@ def reset_worker(
         )
         _checkpoint_database(staging_path)
         with OPERATION_LOCKS.acquire("maintenance"):
-            with sqlite3.connect(staging_path) as source_conn, sqlite3.connect(main_path) as destination:
+            with (
+                sqlite3.connect(staging_path, factory=ClosingConnection) as source_conn,
+                sqlite3.connect(main_path, factory=ClosingConnection) as destination,
+            ):
                 source_conn.backup(destination)
         staging_path.unlink(missing_ok=True)
         for suffix in ("-wal", "-shm"):
@@ -2569,6 +2661,9 @@ def reset_worker(
         finally:
             if staging_path.exists():
                 staging_path.unlink()
+    finally:
+        with USAGE_RESPONSE_CACHE_LOCK:
+            USAGE_RESPONSE_CACHE.clear()
 
 
 def heatmap_days(
@@ -3008,6 +3103,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     claude_projects_path: Path = DEFAULT_CLAUDE_PROJECTS
     claude_db_path: Path = DEFAULT_CLAUDE_DB
     opencode_db_path: Path = resolve_opencode_db()
+    antigravity_dir_path: Path = resolve_antigravity_dir()
     unibase_path: Path | None = None
 
     def do_GET(self) -> None:
@@ -3102,13 +3198,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def usage_payload(self, filters: dict) -> dict:
         if self.unibase_path:
-            settings = Unibase(self.unibase_path, migrate=False).settings()
+            sync_before = source_refresh_status()
+            pricing = load_pricing()
+            database = Unibase(self.unibase_path, migrate=False)
+            settings = database.settings()
             generation = int(settings["generation"])
             settings_revision = int(settings["revision"])
+            timezone_name = str(filters["timezone"])
+            today = dt.datetime.now(resolve_timezone(timezone_name)).date()
             cache_key = (
-                str(self.unibase_path), generation, settings_revision, filters["range"], filters["start_day"], filters["end_day"],
+                str(self.unibase_path), generation, settings_revision, today.isoformat(), pricing["loaded_at"],
+                filters["range"], filters["start_day"], filters["end_day"],
                 bool(filters["ignore_auto_review"]), filters["chart_range"], filters["chart_start_day"],
-                filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], filters["timezone"],
+                filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], timezone_name,
                 bool(filters["workdays_only"]),
             )
             now = time.monotonic()
@@ -3121,28 +3223,49 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if cached:
                         del USAGE_RESPONSE_CACHE[cache_key]
                     payload = None
-            if payload is None:
-                payload = load_unibase_usage(
-                    self.unibase_path,
-                    str(filters["range"]),
-                    filters["start_day"],
-                    filters["end_day"],
-                    bool(filters["ignore_auto_review"]),
-                    str(filters["chart_range"]),
-                    filters["chart_start_day"],
-                    filters["chart_end_day"],
-                    bool(filters["include_diagnostics"]),
-                    provider=str(filters["provider"]),
-                    timezone_name=str(filters["timezone"]),
-                    workdays_only=bool(filters["workdays_only"]),
-                )
+            cache_miss = payload is None
+            provider = str(filters["provider"])
+            for attempt in range(2):
+                if attempt or payload is None:
+                    payload = load_unibase_usage(
+                        self.unibase_path,
+                        str(filters["range"]),
+                        filters["start_day"],
+                        filters["end_day"],
+                        bool(filters["ignore_auto_review"]),
+                        str(filters["chart_range"]),
+                        filters["chart_start_day"],
+                        filters["chart_end_day"],
+                        bool(filters["include_diagnostics"]),
+                        provider=provider,
+                        timezone_name=timezone_name,
+                        workdays_only=bool(filters["workdays_only"]),
+                        pricing=pricing,
+                    )
+                # Sample sync before checking generation: a refresh observed as
+                # idle has already published any committed generation.
+                sync = source_refresh_status()
+                fresh_at = unibase_freshness(database, provider)
+                current_settings = database.settings()
+                if int(current_settings["generation"]) == int(payload["generation"]):
+                    break
+            else:
+                if sync["state"] == "idle":
+                    raise RuntimeError("Usage changed while refreshing the dashboard")
+            if (
+                cache_miss
+                and generation == int(payload["generation"]) == int(current_settings["generation"])
+                and settings_revision == int(current_settings["revision"])
+                and sync_before == sync
+                and sync["state"] == "idle"
+            ):
                 with USAGE_RESPONSE_CACHE_LOCK:
                     USAGE_RESPONSE_CACHE[cache_key] = (now, dict(payload))
                     USAGE_RESPONSE_CACHE.move_to_end(cache_key)
                     while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
                         USAGE_RESPONSE_CACHE.popitem(last=False)
-            payload["sync"] = source_refresh_status()
-            payload["fresh_at"] = unibase_freshness(Unibase(self.unibase_path, migrate=False), str(filters["provider"]))
+            payload["sync"] = sync
+            payload["fresh_at"] = fresh_at
             return payload
         return load_usage(
             self.db_path,
@@ -3270,6 +3393,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     claude_root=self.claude_projects_path.parent
                     if self.claude_projects_path.name == "projects" else self.claude_projects_path,
                     opencode_root=self.opencode_db_path.parent,
+                    antigravity_root=self.antigravity_dir_path,
                 )
                 print(
                     f"[MeterMesh timing] settings source discovery: "
@@ -3332,6 +3456,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     codex_state_db=self.db_path,
                     claude_root=self.claude_projects_path.parent
                     if self.claude_projects_path.name == "projects" else self.claude_projects_path,
+                    antigravity_root=self.antigravity_dir_path,
                     reason="settings update",
                 )
             self.send_json(200, settings_payload(self.unibase_path))
@@ -3362,6 +3487,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 codex_state_db=self.db_path,
                 claude_root=self.claude_projects_path.parent
                 if self.claude_projects_path.name == "projects" else self.claude_projects_path,
+                antigravity_root=self.antigravity_dir_path,
                 reason="manual incremental refresh",
             )
             if not scheduled:
@@ -3523,6 +3649,7 @@ def bootstrap_unibase(
     codex_db_path: Path,
     claude_projects_path: Path,
     opencode_db_path: Path,
+    antigravity_root: Path | None = None,
 ) -> Unibase:
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
@@ -3533,6 +3660,7 @@ def bootstrap_unibase(
         codex_root=codex_db_path.parent,
         claude_root=claude_root,
         opencode_root=opencode_db_path.parent,
+        antigravity_root=antigravity_root,
     )
     if database.settings()["state"] == "reset_empty":
         print(
@@ -3563,6 +3691,7 @@ def main() -> None:
         default=Path(os.environ.get("CLAUDE_USAGE_DB", DEFAULT_CLAUDE_DB)),
     )
     parser.add_argument("--opencode-db", type=Path, default=resolve_opencode_db())
+    parser.add_argument("--antigravity-dir", type=Path, default=resolve_antigravity_dir())
     parser.add_argument("--unibase-db", type=Path, default=resolve_unibase_path())
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -3579,6 +3708,7 @@ def main() -> None:
     DashboardHandler.claude_projects_path = args.claude_projects.expanduser()
     DashboardHandler.claude_db_path = args.claude_db.expanduser()
     DashboardHandler.opencode_db_path = args.opencode_db.expanduser()
+    DashboardHandler.antigravity_dir_path = args.antigravity_dir.expanduser()
     DashboardHandler.unibase_path = args.unibase_db.expanduser()
     if "--claude-db" in os.sys.argv or os.environ.get("CLAUDE_USAGE_DB"):
         warnings.warn("--claude-db is retained for compatibility but MeterMesh stores Claude usage in Unibase", stacklevel=1)
@@ -3591,6 +3721,7 @@ def main() -> None:
         DashboardHandler.db_path,
         DashboardHandler.claude_projects_path,
         DashboardHandler.opencode_db_path,
+        antigravity_root=DashboardHandler.antigravity_dir_path,
     )
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     print(f"MeterMesh: http://{args.host}:{args.port}")
@@ -3598,6 +3729,7 @@ def main() -> None:
     print(f"Codex source: {DashboardHandler.db_path}")
     print(f"Claude source: {DashboardHandler.claude_projects_path}")
     print(f"OpenCode source: {DashboardHandler.opencode_db_path}")
+    print(f"Antigravity source: {DashboardHandler.antigravity_dir_path}")
     schedule_enabled_sources_refresh(
         DashboardHandler.unibase_path,
         DashboardHandler.opencode_db_path,
@@ -3608,6 +3740,7 @@ def main() -> None:
             if DashboardHandler.claude_projects_path.name == "projects"
             else DashboardHandler.claude_projects_path
         ),
+        antigravity_root=DashboardHandler.antigravity_dir_path,
         reason="startup",
     )
     start_source_refresh_scheduler(
@@ -3620,6 +3753,7 @@ def main() -> None:
             if DashboardHandler.claude_projects_path.name == "projects"
             else DashboardHandler.claude_projects_path
         ),
+        antigravity_root=DashboardHandler.antigravity_dir_path,
     )
     try:
         server.serve_forever()

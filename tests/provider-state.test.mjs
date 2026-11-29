@@ -3,8 +3,9 @@ import test from "node:test";
 
 import { normalizeProvider, providerOptions } from "../src/provider-state.js";
 
-test("provider selector order is All, Codex, Claude, OpenCode", () => {
-  assert.deepEqual(providerOptions.map((provider) => provider.value), ["all", "codex", "claude", "opencode"]);
+test("provider selector order is All, Codex, Claude, OpenCode, Antigravity", () => {
+  assert.deepEqual(providerOptions.map((provider) => provider.value), ["all", "codex", "claude", "opencode", "antigravity"]);
+  assert.equal(normalizeProvider("antigravity"), "antigravity");
 });
 
 test("missing and invalid providers normalize to All", () => {

@@ -39,12 +39,14 @@ test("Settings uses General and Models tabs", () => {
   assert.match(source, /data-settings-tab="general"[^>]*>General</);
   assert.match(source, /data-settings-tab="models"[^>]*>Models</);
   assert.match(source, /settingsActiveTab === "general"/);
-  assert.match(source, /\["gpt", "claude", "others"\]/);
+  assert.match(source, /\["gpt", "claude", "gemini", "others"\]\.map\(\(group\) => renderModelGroup/);
+  assert.match(source, /gemini: \{ label: "Gemini", description: "Google and Antigravity", provider: "antigravity" \}/);
 });
 
 test("General exposes All-provider model merging", () => {
   assert.match(source, /id="settings-merge-models"/);
   assert.match(source, /Merge matching models in "All" mode/);
+  assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, and Antigravity/);
   assert.match(source, /merge_models_across_providers/);
 });
 
@@ -61,6 +63,10 @@ test("source choices are compact wrapping rows without horizontal scrolling", ()
   assert.match(styles, /\.settings-source-groups\s*\{[^}]*grid-template-columns:\s*1fr/s);
   assert.match(styles, /\.settings-source-group\s*\{[^}]*grid-template-columns:\s*92px minmax\(0, 1fr\)/s);
   assert.match(styles, /\.settings-source-list\s*\{[^}]*flex-wrap:\s*wrap/s);
+});
+
+test("General includes Antigravity in Sources", () => {
+  assert.match(source, /\["codex", "claude", "opencode", "antigravity"\]\.map\(\(provider\) => renderSourceGroup/);
 });
 
 test("legacy CODEX preferences are removed from Settings", () => {

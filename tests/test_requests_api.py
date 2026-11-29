@@ -15,7 +15,7 @@ class RequestsApiTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.path = Path(self.temp_dir.name) / "unibase.sqlite3"
         self.db = unibase.Unibase(self.path)
-        for provider in ("codex", "claude", "opencode"):
+        for provider in ("codex", "claude", "opencode", "antigravity"):
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/private/source"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -37,7 +37,10 @@ class RequestsApiTests(unittest.TestCase):
             "occurred_at": int(parsed.timestamp()),
             "model": model,
             "native_provider_id": "openai",
-            "semantics": "exact" if provider == "codex" else "claude_metadata" if provider == "claude" else "opencode_recorded",
+            "semantics": {
+                "codex": "exact", "claude": "claude_metadata", "opencode": "opencode_recorded",
+                "antigravity": "antigravity_transcript",
+            }[provider],
             "classification": "usage_update",
             "input_tokens": index + 1,
             "cache_read_tokens": 2,
@@ -75,8 +78,18 @@ class RequestsApiTests(unittest.TestCase):
             self.add_event(minute * 2 + 1, f"2026-07-16T12:{minute:02d}:40Z", provider="claude")
         self.db.rebuild_active_events()
 
-        payload = self.load(group="1m", page=1, page_size=10)
+        original_bucket_start = dashboard_api._bucket_start
+        grouped_events = []
 
+        def group_event(timestamp, group, timezone):
+            if timestamp.endswith("Z"):
+                grouped_events.append(timestamp)
+            return original_bucket_start(timestamp, group, timezone)
+
+        with patch.object(dashboard_api, "_bucket_start", side_effect=group_event):
+            payload = self.load(group="1m", page=1, page_size=10)
+
+        self.assertEqual(len(grouped_events), 24)
         self.assertEqual(payload["total_top_level_rows"], 12)
         self.assertEqual(len(payload["items"]), 10)
         self.assertTrue(all(branch["count"] == 2 for branch in payload["items"]))
@@ -85,9 +98,12 @@ class RequestsApiTests(unittest.TestCase):
     def test_grouped_children_use_page_size_and_snapshot(self):
         for index in range(25):
             self.add_event(index, f"2026-07-16T12:{index:02d}:00Z")
+        self.add_event(25, "2026-07-16T11:59:59Z")
+        self.add_event(26, "2026-07-16T13:00:00Z")
         self.db.rebuild_active_events()
         initial = self.load(group="1h", page_size=10)
-        bucket = initial["items"][0]["bucket_start"]
+        selected = initial["items"][1]
+        bucket = selected["bucket_start"]
         original = dashboard_api._request_item
 
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing), patch.object(
@@ -109,8 +125,12 @@ class RequestsApiTests(unittest.TestCase):
             child_page=3,
         )
 
-        self.assertEqual(initial["items"][0]["count"], 25)
-        self.assertEqual(initial["items"][0]["child_total_pages"], 3)
+        self.assertEqual(initial["total_top_level_rows"], 3)
+        self.assertEqual(second["total_top_level_rows"], 3)
+        self.assertEqual(selected["count"], 25)
+        self.assertEqual(selected["input"], 325)
+        self.assertEqual(second["items"][0]["input"], 325)
+        self.assertEqual(selected["child_total_pages"], 3)
         self.assertEqual(len(second["items"][0]["children"]), 10)
         self.assertEqual(second["items"][0]["child_page"], 2)
         self.assertTrue(second["items"][0]["child_has_previous"])
@@ -151,17 +171,29 @@ class RequestsApiTests(unittest.TestCase):
             {item["bucket_end"] for item in payload["items"]},
             {"2026-11-01T01:00:00-05:00", "2026-11-01T02:00:00-05:00"},
         )
+        for item, expected in zip(payload["items"], (3, 2), strict=True):
+            expanded = self.load(
+                group="1h", page_size=10, timezone_name="America/New_York",
+                snapshot=payload["snapshot"], bucket_start=item["bucket_start"],
+            )
+            self.assertEqual([child["input"] for child in expanded["items"][0]["children"]], [expected])
 
     def test_all_provider_fields_and_privacy(self):
         self.add_event(1, "2026-07-16T12:00:00Z", provider="codex")
         self.add_event(2, "2026-07-16T12:01:00Z", provider="claude")
         self.add_event(3, "2026-07-16T12:02:00Z", provider="opencode")
+        self.add_event(4, "2026-07-16T12:03:00Z", provider="antigravity", model="gemini-4-neon-high")
         self.db.rebuild_active_events()
 
         payload = self.load(provider="all")
         encoded = json.dumps(payload)
 
-        self.assertEqual({item["provider"] for item in payload["items"]}, {"codex", "claude", "opencode"})
+        self.assertEqual({item["provider"] for item in payload["items"]}, {"codex", "claude", "opencode", "antigravity"})
+        antigravity = self.load(provider="antigravity")
+        self.assertEqual(antigravity["provider"], "antigravity")
+        self.assertEqual(len(antigravity["items"]), 1)
+        self.assertEqual(antigravity["items"][0]["event_label"], "Antigravity transcript")
+        self.assertEqual(antigravity["items"][0]["cost_kind"], "estimated")
         self.assertTrue(all("cache_read" in item and "cache_write" in item and "cached" in item for item in payload["items"]))
         for forbidden in ("private-event", "private-session", "/private/source", "response_id", "event_key", "stream_key"):
             self.assertNotIn(forbidden, encoded)
