@@ -27,8 +27,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma busy_timeout").fetchone()[0], 30000)
 
-    def test_schema_eleven_defaults_to_merged_models(self):
-        self.assertEqual(unibase.SCHEMA_VERSION, 11)
+    def test_current_schema_defaults_to_merged_models(self):
         self.assertEqual(json.loads(self.db.settings()["non_working_weekdays"]), [5, 6])
         self.assertEqual(self.db.settings()["merge_models_across_providers"], 1)
         with self.db.connect(readonly=True) as conn:
@@ -111,6 +110,57 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.assertEqual(settings["revision"], before_revision + 1)
         with reopened.connect(readonly=True) as conn:
             self.assertIsNone(conn.execute("select color_slot from known_models where model = 'model-a'").fetchone()[0])
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 12)
+
+    def test_version_eleven_preserves_source_provenance_and_allows_antigravity(self):
+        database = unibase.Unibase(self.root / "v11.sqlite3", migrate=False)
+        codex = unibase.DiscoveredSource(
+            "codex-live", "codex", "live", self.root, "live", "Live Codex",
+            True, 1000, "snapshot", "2026-07-16", "ready",
+        )
+        antigravity = unibase.DiscoveredSource(
+            "agy-live", "antigravity", "live", self.root, "live", "Live Antigravity",
+            True, 1000, None, None, "not_indexed",
+        )
+        with database.connect() as conn:
+            conn.executescript(unibase.MIGRATION_1.replace(", 'antigravity'", ""))
+            conn.execute("insert into app_settings(id, created_at, updated_at) values (1, 'now', 'now')")
+            conn.execute("pragma user_version = 11")
+        with self.assertRaises(sqlite3.IntegrityError):
+            database.register_source(antigravity)
+        database.register_source(codex)
+        file_id = database.upsert_source_file(
+            codex.source_id, "file:rollout", "codex_rollout", size=42, mtime_ns=12, complete_offset=41,
+            content_hash="prefix", scan_generation=1, parser_version=4,
+        )
+        database.add_event(codex.source_id, file_id, {
+            "provider": "codex", "event_key": "event", "stream_key": "stream",
+            "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
+            "model": "gpt-test", "native_provider_id": "openai", "semantics": "codex_global_dedup",
+            "classification": "usage_update", "input_tokens": 7, "output_tokens": 11,
+        }, 1)
+        database.reconcile_source_files(codex.source_id, 1, ["file:rollout"])
+        tables = ("sources", "source_files", "event_variants", "event_occurrences", "canonical_events", "active_events")
+        with database.connect(readonly=True) as conn:
+            before = {table: list(conn.execute(f"select * from {table}")) for table in tables}
+        self.assertTrue(all(before.values()))
+
+        migrated = unibase.Unibase(database.path)
+
+        with migrated.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
+            self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
+            self.assertEqual({table: list(conn.execute(f"select * from {table}")) for table in tables}, before)
+        migrated.register_source(antigravity)
+        self.assertEqual(migrated.sources("antigravity")[0]["source_id"], antigravity.source_id)
+        self.assertEqual(migrated.file_checkpoints(codex.source_id), {
+            "file:rollout": migrated.file_checkpoint(codex.source_id, "file:rollout"),
+        })
+        self.assertEqual(migrated.file_checkpoints(antigravity.source_id), {})
+        self.assertEqual(migrated.active_event_count(), 1)
+        self.assertEqual(migrated.active_event_count("codex"), 1)
+        self.assertEqual(migrated.active_event_count("antigravity"), 0)
 
     def test_existing_database_can_skip_migration_for_read_paths(self):
         with patch.object(unibase.Unibase, "migrate") as migrate:
@@ -158,7 +208,8 @@ class UnibaseFoundationTests(unittest.TestCase):
         codex = self.root / ".codex"
         claude = self.root / ".claude"
         opencode = self.root / "opencode"
-        unibase.register_default_sources(self.db, codex_root=codex, claude_root=claude, opencode_root=opencode)
+        with patch.object(unibase, "default_antigravity_data_dir", return_value=self.root / "antigravity"):
+            unibase.register_default_sources(self.db, codex_root=codex, claude_root=claude, opencode_root=opencode)
         settings = self.db.update_settings(1, True)
         self.assertEqual(settings["revision"], 2)
         with self.assertRaises(unibase.RevisionConflict):
@@ -175,7 +226,9 @@ class UnibaseFoundationTests(unittest.TestCase):
         # Discovery must degrade to "no backups" instead of taking the live
         # source down with it.
         codex = self.root / "ro" / ".codex"
+        antigravity = self.root / "ro" / "antigravity"
         (codex / "sessions").mkdir(parents=True)
+        (antigravity / "brain").mkdir(parents=True)
         original_mkdir = Path.mkdir
 
         def mkdir_unless_add_stat(path, *args, **kwargs):
@@ -190,12 +243,71 @@ class UnibaseFoundationTests(unittest.TestCase):
                 codex_root=codex,
                 claude_root=self.root / ".claude",
                 opencode_root=self.root / "opencode",
+                antigravity_root=antigravity,
             )
         codex_live = [
             row for row in self.db.sources()
             if row["provider"] == "codex" and row["kind"] == "live"
         ]
         self.assertEqual(len(codex_live), 1)
+        antigravity_live = self.db.sources("antigravity")
+        self.assertEqual(len(antigravity_live), 1)
+        self.assertEqual(antigravity_live[0]["root_path"], str(antigravity))
+        self.assertEqual(antigravity_live[0]["label"], "Live Antigravity")
+
+    def test_discovers_antigravity_legacy_backup_layouts(self):
+        add_stat = self.root / "add_stat"
+        layouts = ("", "antigravity", ".gemini/antigravity", "antigravity-cli", ".gemini/antigravity-cli")
+        roots = []
+        for index, layout in enumerate(layouts):
+            root = add_stat / f"snapshot-{index}" / layout
+            transcript = root / "brain" / "conversation" / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text("{}\n", encoding="utf-8")
+            roots.append(root)
+        (add_stat / "unrelated").mkdir()
+
+        sources = unibase.discover_backup_sources("antigravity", add_stat)
+
+        self.assertEqual([source.root_path for source in sources if source.status == "ready"], roots)
+        self.assertEqual(sources[-1].status, "incomplete")
+
+    def test_default_antigravity_registration_does_not_need_a_writable_root(self):
+        root = self.root / "optional" / "antigravity"
+        add_stat = root / "add_stat"
+        options = {
+            "codex_root": self.root / "codex",
+            "claude_root": self.root / "claude",
+            "opencode_root": self.root / "opencode",
+            "antigravity_root": root,
+        }
+        original_mkdir = Path.mkdir
+
+        def mkdir_writable_only(path, *args, **kwargs):
+            if path == root or root in path.parents:
+                raise PermissionError(errno.EACCES, "permission denied")
+            return original_mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir_writable_only):
+            unibase.register_default_sources(self.db, **options)
+        self.assertFalse(root.exists())
+        live, = self.db.sources("antigravity")
+        self.assertEqual((live["root_path"], live["kind"]), (str(root), "live"))
+
+        root.mkdir(parents=True)
+        with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir_writable_only):
+            unibase.register_default_sources(self.db, **options)
+        self.assertFalse(add_stat.exists())
+
+        backup = add_stat / "backup"
+        transcript = backup / "brain" / "conversation" / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("{}\n", encoding="utf-8")
+        with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir_writable_only):
+            unibase.register_default_sources(self.db, **options)
+            unibase.register_default_sources(self.db, **options)
+        registered_backup, = [source for source in self.db.sources("antigravity") if source["kind"] == "legacy_backup"]
+        self.assertEqual((registered_backup["root_path"], registered_backup["discovery_status"]), (str(backup), "ready"))
 
     def test_backup_discovery_does_not_hide_unexpected_filesystem_errors(self):
         with patch.object(Path, "mkdir", side_effect=OSError(errno.EIO, "input/output error")):

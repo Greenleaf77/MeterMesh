@@ -237,12 +237,13 @@ def import_claude_source(
     dirty_event_keys: set[tuple[str, str]] = set()
     base = root if root.name == "projects" else root / "projects"
     try:
+        checkpoints = unibase.file_checkpoints(source_id)
         for path in files:
             relative_path = path.relative_to(base).as_posix()
             file_key = f'file:{stable_id("claude", "source-file", relative_path)}'
             seen_paths.append(file_key)
             stat = path.stat()
-            previous = unibase.file_checkpoint(source_id, file_key)
+            previous = checkpoints.get(file_key)
             offset = int(previous["complete_offset"]) if previous else 0
             replaced = bool(
                 previous
@@ -261,6 +262,13 @@ def import_claude_source(
             )
             if replaced:
                 offset = 0
+            elif (
+                previous is not None
+                and offset == stat.st_size
+                and stat.st_mtime_ns == int(previous["mtime_ns"])
+                and stat.st_size == int(previous["size"])
+            ):
+                continue
             source_file_id = int(previous["source_file_id"]) if previous else unibase.upsert_source_file(
                 source_id, file_key, "claude_transcript", size=0, mtime_ns=0,
                 complete_offset=0, scan_generation=scan_generation, parser_version=PARSER_VERSION,
@@ -329,7 +337,7 @@ def import_claude_source(
     except Exception as exc:
         unibase.mark_source_error(source_id, sanitize_error(exc) or "Claude import failed")
         raise
-    active_count = len([row for row in unibase.active_event_rows("claude")])
+    active_count = unibase.active_event_count("claude")
     return {
         "files": len(files),
         "scanned_files": scanned_files,
