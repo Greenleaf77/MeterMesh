@@ -1,12 +1,12 @@
 # MeterMesh
 
-MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, and OpenCode. It incrementally imports usage metadata into one app-owned SQLite index named **Unibase**, deduplicates overlapping live and backup sources, and serves Usage, Requests, and Data Health from committed SQL projections.
+MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, OpenCode, and Antigravity. It incrementally imports usage metadata into one app-owned SQLite index named **Unibase**, deduplicates overlapping live and backup sources, and serves Usage, Requests, and Data Health from committed SQL projections.
 
 ![MeterMesh 2.2.0 dashboard showing the All provider scope and Data Health](docs/screenshot-v2.2.0.png)
 
 ## Highlights
 
-- Provider selector: All, Codex, Claude, OpenCode.
+- Provider selector: All, Codex, Claude, OpenCode, Antigravity.
 - Usage charts and provider-qualified model totals, with matching model names merged by default in the All scope.
 - Dynamic chart colors that assign the strongest base colors to the current leading models before tonal variants.
 - Independent visualization ranges with daily, weekly, and monthly token buckets.
@@ -34,34 +34,45 @@ MeterMesh never resets or migrates `~/.codex/state_5.sqlite` or OpenCode's `open
 Defaults:
 
 ```text
-Codex:    ~/.codex/sessions/**/rollout-*.jsonl
-          ~/.codex/sessions/**/rollout-*.jsonl.zst
-Claude:   ~/.claude/projects/**/*.jsonl
-OpenCode: $XDG_DATA_HOME/opencode/opencode.db
-          or ~/.local/share/opencode/opencode.db
+Codex:       ~/.codex/sessions/**/rollout-*.jsonl
+             ~/.codex/sessions/**/rollout-*.jsonl.zst
+Claude:      ~/.claude/projects/**/*.jsonl
+OpenCode:    $XDG_DATA_HOME/opencode/opencode.db
+             or ~/.local/share/opencode/opencode.db
+Antigravity: ~/.gemini/antigravity                           (Desktop/IDE)
+             ~/.gemini/antigravity-cli                       (CLI)
+             ~/.t3/userdata/providers/antigravity/*/antigravity-acp (T3 Code ACP)
 ```
 
 For the live Codex source, MeterMesh also imports valid absolute rollout paths registered in `state_5.sqlite`. Direct runs automatically include additional Codex profiles such as `~/.codex-work/sessions` without storing their raw paths in Unibase. Docker runs must mount each additional profile at the same absolute path, as described below.
 
-Compatibility overrides:
+MeterMesh supports OpenCode 1.x, OpenCode 2.0, and databases that contain both schemas.
+
+Antigravity discovery reads only `brain/*/.system_generated/logs/transcript.jsonl` under its source roots. It extracts usage metadata such as timestamps, model names, and token counts without retaining transcript text or reading credentials or account configuration.
+
+Source path overrides:
 
 ```text
 CODEX_USAGE_DB / --db
 CLAUDE_PROJECTS_DIR / --claude-projects
 OPENCODE_USAGE_DB / --opencode-db
+ANTIGRAVITY_DATA_DIR / --antigravity-dir
 ```
 
 `--claude-db` remains accepted for one transition release but does not select the Unibase path.
 
 ## Backup Snapshots
 
-MeterMesh creates an `add_stat` directory for every provider:
+MeterMesh discovers backups in each provider's `add_stat/` directory:
 
 ```text
 ~/.codex/add_stat/
 ~/.claude/add_stat/
 <opencode-data-dir>/add_stat/
+<antigravity-data-dir>/add_stat/
 ```
+
+Create the Antigravity `add_stat/` directory yourself if you want to add backups. MeterMesh does not create it during discovery.
 
 Recommended immutable snapshot layout:
 
@@ -139,7 +150,7 @@ python3 dashboard_api.py --host 127.0.0.1 --port 8766
 
 Requires Docker 24+ (or Docker Desktop) with Compose v2. The supplied Compose file supports Linux and macOS paths. On Windows, run it from WSL2 with provider data under the WSL home directory; native `C:\...` paths cannot be preserved inside the Linux container.
 
-The default Compose file expects all three source directories to exist. Create empty user-owned directories for providers that are not installed; fail-fast bind mounts prevent Docker from silently creating them as `root`:
+The default Compose file expects the Codex, Claude, and OpenCode source directories to exist. Create empty user-owned directories for those providers if they are not installed; fail-fast bind mounts prevent Docker from silently creating them as `root`:
 
 ```bash
 mkdir -p "$HOME/.codex" "$HOME/.claude" "$HOME/.local/share/opencode"
@@ -163,11 +174,14 @@ Provider sources are bind-mounted **read-only** at the *same absolute path* they
 | `~/.codex` | identical | `CODEX_USAGE_DB=$HOME/.codex/state_5.sqlite` | Codex live source + `add_stat/` backups |
 | `~/.claude` | identical | `CLAUDE_PROJECTS_DIR=$HOME/.claude/projects` | Claude `projects/**/*.jsonl` + `add_stat/` backups |
 | `~/.local/share/opencode` | identical | `OPENCODE_USAGE_DB=$HOME/.local/share/opencode/opencode.db` | OpenCode live source + `add_stat/` backups |
+| `~/.gemini/antigravity` (optional) | identical | `ANTIGRAVITY_DATA_DIR=$HOME/.gemini/antigravity` | Antigravity Desktop/IDE transcripts + `add_stat/` backups |
 | — (named volume) | `/data/unibase` | `METERMESH_UNIBASE_DB=/data/unibase/unibase.sqlite3` | Rebuildable index and only persistent app data |
 
 Mounting at identical paths is deliberate. Codex's `state_5.sqlite` records each session's rollout file as an **absolute** host path (`/home/you/.codex/sessions/…`). Mounted anywhere else, those paths would not resolve inside the container. Compose therefore reads `$HOME` from your shell and refuses to start if it is unset.
 
-If a read-only source has no `add_stat/` directory, backup discovery receives `EROFS` and continues with the live source only. Existing snapshots remain visible through the read-only bind; MeterMesh never creates or writes `add_stat/` inside the container.
+To index Antigravity Desktop/IDE, uncomment the optional read-only bind mount in `docker-compose.yml` if the host directory exists. For CLI or T3 Code ACP history, add same-path read-only bind mounts for the existing CLI source or individual ACP directories you want to index. No Antigravity directory is required to start the container.
+
+If a read-only source has no `add_stat/` directory, backup discovery continues with the live source only. Existing snapshots remain visible through the read-only bind; MeterMesh never creates or writes `add_stat/` inside the container.
 
 #### Linux: run as yourself
 
@@ -258,7 +272,7 @@ docker compose build                               # rebuild image
 docker compose up -d                               # recreate container
 ```
 
-Unibase and the source bind mounts survive the rebuild. If a new version changes the schema, trigger **Full reindex** in Settings, or `docker compose down -v` to start fresh.
+Unibase and the source bind mounts survive the rebuild. MeterMesh 2.4.0 migrates existing Unibase indexes to schema v12 automatically. Use **Full reindex** in Settings if you need to rebuild the index from its sources.
 
 - Run `docker compose build --pull` periodically to refresh the pinned base images against security patches, independent of MeterMesh releases.
 
@@ -292,7 +306,7 @@ POST /api/unibase/reindex
 GET  /api/unibase/status
 ```
 
-The default provider scope is `all`. Explicit `provider=codex`, `provider=claude`, and `provider=opencode` links remain supported.
+The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, or `provider=antigravity` to select a single provider.
 
 Active time accepts `workdays=1`. When enabled, configured non-working weekdays are excluded from totals and averages but remain visible as dimmed chart activity. The persistent **Workdays only** toggle switches the visualization back to all calendar days.
 
