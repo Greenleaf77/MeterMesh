@@ -1,3 +1,4 @@
+import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +17,7 @@ class AllProviderTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         with self.db.connect() as conn:
             conn.execute("update app_settings set merge_models_across_providers = 0")
-        for provider in ("codex", "claude", "opencode"):
+        for provider in ("codex", "claude", "opencode", "antigravity"):
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/unused"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -43,6 +44,8 @@ class AllProviderTests(unittest.TestCase):
         cost_kind,
         *,
         event_key="same-native-id",
+        model="gpt-5.5",
+        semantics="exact",
     ):
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
@@ -50,9 +53,9 @@ class AllProviderTests(unittest.TestCase):
             "stream_key": "same-session-id",
             "timestamp_utc": "2026-07-16T12:00:00Z",
             "occurred_at": 1784203200,
-            "model": "gpt-5.5",
+            "model": model,
             "native_provider_id": "same-provider-id",
-            "semantics": "opencode_recorded" if provider == "opencode" else "claude_metadata" if provider == "claude" else "exact",
+            "semantics": {"opencode": "opencode_recorded", "claude": "claude_metadata"}.get(provider, semantics),
             "classification": "usage_update",
             "input_tokens": input_tokens,
             "cache_read_tokens": cache_read,
@@ -97,6 +100,32 @@ class AllProviderTests(unittest.TestCase):
         self.assertEqual(model["total_tokens"], data["totals"]["total_tokens"])
         self.assertEqual([row["model"] for row in data["chart"]["models"]], ["gpt-5.5"])
         self.assertEqual([row["model"] for row in data["chart"]["days"][0]["models"]], ["gpt-5.5"])
+
+    def test_antigravity_usage_includes_provider_sessions_cost_and_diagnostics(self):
+        self.add_event(
+            "antigravity", 100, 20, 0, 10, None, "unavailable",
+            model="gemini-4-neon", semantics="antigravity_transcript",
+        )
+        self.db.rebuild_active_events()
+
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            all_data = dashboard_api.load_unibase_usage(self.path, chart_range="all", include_diagnostics=True)
+            scoped = dashboard_api.load_unibase_usage(
+                self.path, provider="antigravity", chart_range="all", include_diagnostics=True,
+            )
+
+        self.assertEqual(scoped["provider_label"], "Antigravity")
+        self.assertEqual(scoped["totals"]["total_tokens"], 110)
+        self.assertEqual(scoped["totals"]["sessions"], 1)
+        self.assertEqual(all_data["totals"]["sessions"], 4)
+        self.assertIn("Antigravity · gemini-4-neon", {row["model"] for row in all_data["models"]})
+        summary = all_data["provider_breakdown"]["antigravity"]
+        self.assertEqual(summary["events"], 1)
+        self.assertEqual(summary["total_with_cached_tokens"], 130)
+        self.assertAlmostEqual(summary["cost"]["estimated"], 0.000453)
+        diagnostic = {"events": 1, "sources": 1, "stale_sources": 0, "error_sources": 0}
+        self.assertEqual(all_data["diagnostics"]["provider_breakdown"]["antigravity"], diagnostic)
+        self.assertEqual(scoped["diagnostics"]["provider_breakdown"], {"antigravity": diagnostic})
 
     def test_chart_models_do_not_expose_persisted_color_slots(self):
         data = self.load("all")
@@ -277,6 +306,155 @@ class AllProviderTests(unittest.TestCase):
 
         self.assertEqual(first["generation"], second["generation"])
         self.assertEqual(load_usage.call_count, 1)
+
+    def test_usage_settings_and_events_share_a_snapshot_after_pricing_refresh(self):
+        def refresh_during_pricing():
+            with self.db.connect() as conn:
+                conn.execute("update active_events set input_tokens = input_tokens + 100 where provider = 'codex'")
+                conn.execute(
+                    "update app_settings set generation = generation + 1, merge_models_across_providers = 1"
+                )
+            return self.pricing
+
+        with patch.object(dashboard_api, "load_pricing", side_effect=refresh_during_pricing):
+            payload = dashboard_api.load_unibase_usage(self.path, chart_range="all")
+
+        self.assertEqual(payload["generation"], self.db.settings()["generation"])
+        self.assertEqual(payload["totals"]["input_tokens"], 160)
+        self.assertTrue(payload["merge_models_across_providers"])
+        self.assertEqual(len(payload["models"]), 1)
+
+    def test_usage_payload_reloads_if_refresh_finishes_while_loading_usage(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        original_load = dashboard_api.load_unibase_usage
+        original_status = dashboard_api.source_refresh_status
+        snapshot_loaded = False
+
+        def load_snapshot(*args, **kwargs):
+            nonlocal snapshot_loaded
+            payload = original_load(*args, **kwargs)
+            snapshot_loaded = True
+            return payload
+
+        def status_as_refresh_completes():
+            if snapshot_loaded and dashboard_api.source_refresh_running():
+                with self.db.connect() as conn:
+                    conn.execute("update active_events set input_tokens = input_tokens + 100 where provider = 'codex'")
+                    conn.execute("update app_settings set generation = generation + 1")
+                dashboard_api.SOURCE_REFRESH_RUNNING = False
+            return original_status()
+
+        with patch.object(dashboard_api, "SOURCE_REFRESH_RUNNING", True), patch.object(
+            dashboard_api, "load_pricing", return_value=self.pricing,
+        ), patch.object(
+            dashboard_api, "load_unibase_usage", side_effect=load_snapshot,
+        ) as load, patch.object(dashboard_api, "source_refresh_status", side_effect=status_as_refresh_completes):
+            payload = handler.usage_payload(filters)
+
+        self.assertEqual(load.call_count, 2)
+        self.assertEqual(payload["sync"]["state"], "idle")
+        self.assertEqual(payload["generation"], self.db.settings()["generation"])
+        self.assertEqual(payload["totals"]["input_tokens"], 160)
+
+    def test_usage_cache_expires_when_the_pricing_catalog_changes(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        updated_pricing = {
+            **self.pricing,
+            "loaded_at": "later",
+            "models": {"gpt-5.5": {"input_cost_per_token": 0.1}},
+        }
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing) as price:
+            before = handler.usage_payload(filters)
+            price.return_value = updated_pricing
+            after = handler.usage_payload(filters)
+
+        self.assertEqual(before["generation"], after["generation"])
+        self.assertEqual(after["pricing"]["loaded_at"], "later")
+        self.assertGreater(after["cost"]["estimated"], before["cost"]["estimated"])
+
+    def test_usage_cache_expires_at_local_midnight(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        filters = handler.filters_from_query("range=all&chart_range=all&timezone=Asia/Tokyo")
+
+        class FrozenDateTime(dt.datetime):
+            instant = dt.datetime(2026, 7, 16, 14, 59, tzinfo=dt.timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.instant.astimezone(tz)
+
+        with patch.object(dashboard_api.dt, "datetime", FrozenDateTime), patch.object(
+            dashboard_api, "load_pricing", return_value=self.pricing,
+        ), patch.object(dashboard_api, "load_unibase_usage", wraps=dashboard_api.load_unibase_usage) as load:
+            handler.usage_payload(filters)
+            FrozenDateTime.instant += dt.timedelta(minutes=1)
+            handler.usage_payload(filters)
+
+        self.assertEqual(load.call_count, 2)
+
+    def test_gemini_pricing_resolves_litellm_keys_effort_aliases_and_fallback(self):
+        rates = {
+            "gemini-4-neon": (3e-06, 1.5e-07, 1.5e-05),
+            "gemini-4-hydrogen": (1.5e-06, 7.5e-08, 7.5e-06),
+            "gemini-4-carbon": (2e-06, 1e-07, 1e-05),
+            "gemini-4-argon": (2e-06, 1e-07, 1e-05),
+            "gemini-3.8-flash": (7.5e-07, 7.5e-08, 3.75e-06),
+        }
+        models = {
+            f"gemini/{model}": {
+                "input_cost_per_token": input_rate,
+                "cache_read_input_token_cost": read_rate,
+                "output_cost_per_token": output_rate,
+            }
+            for model, (input_rate, read_rate, output_rate) in rates.items()
+        }
+        aliases = {
+            **{model: model for model in rates},
+            "gemini-4-neon-high": "gemini-4-neon",
+            "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
+            "google/gemini-4-neon-XHIGH": "gemini-4-neon",
+            "vertex_ai/gemini-3.8-flash-minimal": "gemini-3.8-flash",
+        }
+        for name, model in aliases.items():
+            with self.subTest(name=name):
+                self.assertEqual(dashboard_api.model_price_key(name, models), f"gemini/{model}")
+                self.assertEqual(dashboard_api.model_price_key(name, dashboard_api.FALLBACK_PRICING), model)
+                event = {"model": name, "input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10}
+                input_rate, read_rate, output_rate = rates[model]
+                for catalog in (models, {}):
+                    cost, missing = dashboard_api.token_cost_usd(event, {**self.pricing, "models": catalog})
+                    self.assertIsNone(missing)
+                    self.assertAlmostEqual(cost, 100 * input_rate + 20 * read_rate + 10 * output_rate, places=12)
+
+    def test_pricing_prefers_exact_model_before_effort_fallback(self):
+        models = {"gemini/gemini-4-neon": {}, "google/gemini-4-neon-high": {}}
+        self.assertEqual(
+            dashboard_api.model_price_key("gemini-4-neon-high", models),
+            "google/gemini-4-neon-high",
+        )
+
+    def test_new_gpt_models_have_offline_pricing(self):
+        rates = {
+            "gpt-6.2-sol": (2e-06, 2.5e-06, 1e-07, 1e-05),
+            "gpt-6.1-sol": (2e-06, 2.5e-06, 1e-07, 1e-05),
+            "gpt-6-sol": (2e-06, 2.5e-06, 1e-07, 1e-05),
+            "gpt-6-astra": (1e-05, 1.25e-05, 1e-06, 5e-05),
+            "gpt-6.2-astra": (8e-06, 1e-05, 4e-07, 4e-05),
+            "gpt-5.6-luna": (2e-07, 2.5e-07, 2e-08, 1.2e-06),
+        }
+        fields = (
+            "input_cost_per_token", "cache_creation_input_token_cost",
+            "cache_read_input_token_cost", "output_cost_per_token",
+        )
+        for model, expected in rates.items():
+            with self.subTest(model=model):
+                entry = dashboard_api.FALLBACK_PRICING.get(model, {})
+                self.assertEqual(tuple(entry.get(field) for field in fields), expected)
 
     def test_cache_alias_does_not_double_count(self):
         data = self.load("all")

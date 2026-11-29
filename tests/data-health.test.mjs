@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import { providerOptions } from "../src/provider-state.js";
 
 const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
@@ -20,7 +22,35 @@ test("Data Health replaces unavailable telemetry with index and source status", 
 
 test("Data Health uses compact responsive grids instead of a wide table", () => {
   assert.match(styles, /\.health-metrics\s*\{[^}]*grid-template-columns:\s*repeat\(2,/s);
-  assert.match(styles, /\.health-provider-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,/s);
+  assert.match(styles, /\.health-provider-grid\s*\{[^}]*grid-template-columns:\s*repeat\(auto-fit,/s);
   assert.match(styles, /\.health-source-row\s*\{[^}]*grid-template-columns:/s);
   assert.match(styles, /@media \(max-width: 520px\)[\s\S]*\.health-source-row\s*\{[^}]*grid-template-columns:\s*1fr/s);
+});
+
+test("Data Health renders Antigravity coverage using its indexed totals and logo", () => {
+  const renderer = source.slice(source.indexOf("function renderDataHealth("), source.indexOf("function renderDiagnosticsLoading("));
+  const logos = source.slice(source.indexOf("const providerLogoPaths"), source.indexOf("const initialState"));
+  const renderLogo = source.slice(source.indexOf("function providerLogo("), source.indexOf("function metricCard("));
+  const diagnostics = {
+    summary: {},
+    sources: [{ provider: "antigravity", label: "Antigravity local", enabled: true, status: "ready", event_count: 7 }],
+    provider_breakdown: { antigravity: { events: 7 } }
+  };
+  const html = vm.runInNewContext(`${logos}${renderLogo}${renderer}renderDataHealth(diagnostics)`, {
+    providerOptions, diagnostics,
+    full: (value) => String(value || 0),
+    compactNumber: String,
+    escapeHtml: String,
+    formatTimestamp: (value, fallback) => value || fallback,
+    icon: () => ""
+  });
+  const card = html.match(/<article class="health-provider-card" data-provider="antigravity">[\s\S]*?<\/article>/)?.[0];
+  assert.ok(card, "Antigravity card");
+  assert.match(card, /<strong>ANTIGRAVITY<\/strong>/);
+  assert.match(card, /class="health-provider-value">7</);
+  assert.match(card, /1\/1 sources ready/);
+  const logoPaths = [...html.matchAll(/class="provider-logo health-provider-logo"[^>]*><path d="([^"]+)"/g)];
+  assert.equal(logoPaths.length, 4);
+  assert.equal(new Set(logoPaths.map((match) => match[1])).size, 4);
+  assert.match(html, /class="health-source-logo provider-antigravity"/);
 });

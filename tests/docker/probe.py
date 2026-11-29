@@ -37,8 +37,9 @@ def day_field(models: dict, model_key: str, day: str, field: str) -> object:
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit(f"usage: {sys.argv[0]} <usage.json> <settings.json>")
-    usage = json.load(open(sys.argv[1]))
-    settings = json.load(open(sys.argv[2]))
+    with open(sys.argv[1], encoding="utf-8") as usage_file, open(sys.argv[2], encoding="utf-8") as settings_file:
+        usage = json.load(usage_file)
+        settings = json.load(settings_file)
     models = {m["model_key"]: m for m in usage.get("models", [])}
     merged = bool(usage.get("merge_models_across_providers"))
 

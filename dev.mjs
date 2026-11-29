@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
 import net from "node:net";
 import process from "node:process";
+import { setTimeout as delay } from "node:timers/promises";
 import { resolvePythonCommand } from "./scripts/python-command.mjs";
 
 const children = [];
+const browserStartup = new AbortController();
 let shuttingDown = false;
 const host = "127.0.0.1";
 const vitePort = 8765;
@@ -72,9 +74,45 @@ function openDefaultBrowser() {
   child.unref();
 }
 
+function acceptsConnections(port, signal) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host, port, signal });
+    socket.once("connect", () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once("error", () => resolve(false));
+    socket.setTimeout(150, () => {
+      socket.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function openBrowserWhenReady() {
+  const { signal } = browserStartup;
+  const timeout = setTimeout(() => browserStartup.abort(), 10_000);
+  try {
+    while (!signal.aborted) {
+      const ready = await Promise.all([acceptsConnections(vitePort, signal), acceptsConnections(apiPort, signal)]);
+      if (signal.aborted) return;
+      if (ready.every(Boolean)) {
+        openDefaultBrowser();
+        return;
+      }
+      await delay(150, undefined, { signal });
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  browserStartup.abort();
   for (const child of children) {
     if (!child.killed) child.kill("SIGTERM");
   }
@@ -86,6 +124,8 @@ process.on("SIGTERM", () => shutdown(0));
 process.on("SIGHUP", () => shutdown(0));
 
 await assertPortsFree();
-start("Python API", pythonCommand, ["dashboard_api.py", "--host", host, "--port", String(apiPort)]);
-startNpm("Vite", ["run", "dev"]);
-setTimeout(openDefaultBrowser, 700);
+if (!shuttingDown) {
+  start("Python API", pythonCommand, ["dashboard_api.py", "--host", host, "--port", String(apiPort)]);
+  startNpm("Vite", ["run", "dev"]);
+  if (process.platform === "darwin") await openBrowserWhenReady();
+}

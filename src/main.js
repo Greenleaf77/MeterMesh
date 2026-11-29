@@ -89,7 +89,8 @@ const providerLogoPaths = {
   all: 'M4 7.5 8 5l4 2.5L16 5l4 2.5v5L16 15l-4-2.5L8 15l-4-2.5v-5Zm4 2.5v5m4-7.5v5m4-7.5v5m-8 5 4 2.5 4-2.5m-4-2.5V18',
   codex: 'M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654 2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z',
   claude: 'm4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z',
-  opencode: 'M7 4.5h10l3 7.5-3 7.5H7L4 12l3-7.5Zm2.5 4L8 12l1.5 3.5h5L16 12l-1.5-3.5h-5Z'
+  opencode: 'M7 4.5h10l3 7.5-3 7.5H7L4 12l3-7.5Zm2.5 4L8 12l1.5 3.5h5L16 12l-1.5-3.5h-5Z',
+  antigravity: 'M2 19 9.5 5.5a2.86 2.86 0 0 1 5 0L22 19h-4L12 8.2 6 19H2Zm10-5.3 1.3 2.7 2.7 1.3-2.7 1.3-1.3 2.7-1.3-2.7L8 17.7l2.7-1.3 1.3-2.7Z'
 };
 
 const initialState = readUrlState();
@@ -727,7 +728,7 @@ function monthLabels(cells) {
   return labels;
 }
 
-async function load(rangeName) {
+async function load(rangeName, startingUp) {
   if (usageController) usageController.abort();
   if (usageLoadTimer) window.clearInterval(usageLoadTimer);
   usageController = new AbortController();
@@ -737,7 +738,8 @@ async function load(rangeName) {
   const renderLoading = () => {
     const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
     const elapsed = elapsedSeconds >= 2 ? `<span>${full(elapsedSeconds)}s elapsed</span>` : "";
-    app.innerHTML = `<section class="state usage-loading" aria-live="polite"><span class="diagnostics-spinner" aria-hidden="true"></span><strong>MeterMesh is loading Unibase…</strong>${elapsed}</section>`;
+    const label = startingUp ? "MeterMesh is starting up…" : "MeterMesh is loading Unibase…";
+    app.innerHTML = `<section class="state usage-loading" aria-live="polite"><span class="diagnostics-spinner" aria-hidden="true"></span><strong>${label}</strong>${elapsed}</section>`;
   };
   if (currentData) {
     document.documentElement.classList.add("usage-refreshing");
@@ -748,7 +750,7 @@ async function load(rangeName) {
   console.info("[MeterMesh timing] usage fetch started", { range: rangeName, provider: activeProvider });
   try {
     const response = await fetch(`/data.json?${query}`, { cache: "no-store", signal: controller.signal });
-    if (!response.ok) throw new Error(`Usage API returned HTTP ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`Usage API returned HTTP ${response.status}`), { status: response.status });
     const data = await response.json();
     usageCache.set(query, data);
     console.info("[MeterMesh timing] usage fetch completed", { elapsedMs: Date.now() - startedAt });
@@ -971,7 +973,7 @@ function renderDataHealth(diagnostics) {
     .map((source) => new Date(source.last_successful_scan || "").getTime())
     .filter(Number.isFinite);
   const latestScan = successfulScans.length ? new Date(Math.max(...successfulScans)).toISOString() : null;
-  const providerOrder = ["codex", "claude", "opencode"];
+  const providerOrder = ["codex", "claude", "opencode", "antigravity"];
   const providerCards = providerOrder.map((provider) => {
     const breakdown = diagnostics.provider_breakdown?.[provider] || {};
     const providerSources = enabledSources.filter((source) => source.provider === provider);
@@ -1571,6 +1573,7 @@ function renderModelGroup(group, models) {
   const metadata = {
     gpt: { label: "GPT", description: "OpenAI and Codex", provider: "codex" },
     claude: { label: "Claude", description: "Anthropic models", provider: "claude" },
+    gemini: { label: "Gemini", description: "Google and Antigravity", provider: "antigravity" },
     others: { label: "Others", description: "OpenCode and custom", provider: "opencode" }
   }[group];
   const enabledCount = models.filter((item) => settingsDraft?.models.find((model) => model.model === item.model)?.enabled).length;
@@ -1621,12 +1624,12 @@ function renderSettingsDialog() {
           ${settingsActiveTab === "general" ? `
             <section class="settings-section">
               <h3>Preferences</h3>
-              <label class="settings-preference"><input id="settings-merge-models" type="checkbox" ${settingsDraft.merge_models_across_providers ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span><strong>Merge matching models in "All" mode</strong><small>Combines the same model name across Codex, Claude, and OpenCode in charts and model usage tables.</small></span></label>
+              <label class="settings-preference"><input id="settings-merge-models" type="checkbox" ${settingsDraft.merge_models_across_providers ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span><strong>Merge matching models in "All" mode</strong><small>Combines the same model name across Codex, Claude, OpenCode, and Antigravity in charts and model usage tables.</small></span></label>
               <div class="settings-preference weekday-preference"><span><strong>Non-working days</strong><small>Used by the optional Workdays only filter in Active time.</small></span><div class="weekday-chips">${weekdayOptions.map((option, day) => `<label><input type="checkbox" data-non-working-weekday="${day}" aria-label="${option.full} is a non-working day" ${settingsDraft.non_working_weekdays.includes(day) ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span>${option.short}</span></label>`).join("")}</div></div>
             </section>
             <section class="settings-section">
               <div class="settings-section-heading"><div><h3>Sources</h3><p>Original live sources are always enabled. Optional sources remain registered when unchecked.</p></div></div>
-              <div class="settings-source-groups">${["codex", "claude", "opencode"].map((provider) => renderSourceGroup(provider, settingsData.sources[provider] || [])).join("")}</div>
+              <div class="settings-source-groups">${["codex", "claude", "opencode", "antigravity"].map((provider) => renderSourceGroup(provider, settingsData.sources[provider] || [])).join("")}</div>
             </section>
             <section class="settings-section unibase-settings">
               <div>
@@ -1643,7 +1646,7 @@ function renderSettingsDialog() {
           ` : `
             <section class="settings-section settings-models-section">
               <div class="settings-section-heading"><div><span class="eyebrow">Global visibility</span><h3>Models</h3><p>Disabled models are hidden from every provider, chart, statistic, and Token Usage list. Disable codex-auto-review here when it should be excluded.</p></div></div>
-              <div class="settings-model-groups">${["gpt", "claude", "others"].map((group) => renderModelGroup(group, settingsData.models[group] || [])).join("")}</div>
+              <div class="settings-model-groups">${["gpt", "claude", "gemini", "others"].map((group) => renderModelGroup(group, settingsData.models[group] || [])).join("")}</div>
             </section>
           `}
         </div>
@@ -1711,11 +1714,11 @@ function closeSettings() {
   render(currentData);
 }
 
-function invalidateDashboardCaches() {
+function invalidateDashboardCaches({ preserveRequests = false } = {}) {
   usageCache.clear();
   diagnosticsCache.clear();
   diagnosticsErrors.clear();
-  invalidateRequests();
+  if (!preserveRequests) invalidateRequests();
 }
 
 async function refreshSourceChanges() {
@@ -1753,31 +1756,47 @@ async function refreshSourceChanges() {
 
 function scheduleSourceSyncPoll(data) {
   if (sourceSyncPollTimer) window.clearTimeout(sourceSyncPollTimer);
-  const delay = data.sync?.state === "running" ? 1000 : 30000;
-  sourceSyncPollTimer = window.setTimeout(async () => {
+  const delay = data.sync?.state === "running" ? 1000 : data.fresh_at ? 30000 : 2000;
+  const timer = window.setTimeout(async () => {
+    const provider = activeProvider;
     try {
-      const response = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
+      const response = await fetch(`/api/unibase/status?provider=${encodeURIComponent(provider)}`, { cache: "no-store" });
       if (!response.ok) throw new Error(`Sync status returned HTTP ${response.status}`);
       const payload = await response.json();
-      if (!currentData) return;
+      if (!currentData || sourceSyncPollTimer !== timer || provider !== activeProvider || usageController) return;
       const generationChanged = Number(payload.generation) !== Number(currentData.generation);
-      if (generationChanged && payload.source_sync?.state !== "running") {
+      const nextSync = payload.source_sync || currentData.sync;
+      const syncRunning = nextSync?.state === "running";
+      const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
+      const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
+      if (!syncRunning && (generationChanged || (syncJustFinished && !currentData.fresh_at))) {
         invalidateDashboardCaches();
-        await refresh();
+        await refresh({ background: true });
         return;
       }
-      const nextSync = payload.source_sync || currentData.sync;
-      if (nextSync?.state !== currentData.sync?.state || payload.fresh_at !== currentData.fresh_at) {
-        const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
+      if (syncRunning && generationChanged && activeTableView !== "requests") {
+        invalidateDashboardCaches({ preserveRequests: true });
+        await refresh({ background: true });
+        return;
+      }
+      if (!syncRunning && (syncJustFinished || completedAtChanged)) {
+        usageCache.clear();
+        if (activeTableView !== "requests" && !currentData.fresh_at) {
+          await refresh({ background: true });
+          return;
+        }
+      }
+      const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
+      if (nextSync?.state !== currentData.sync?.state || completedAtChanged || freshAt !== currentData.fresh_at) {
         render({ ...currentData, sync: nextSync, fresh_at: freshAt });
-      } else {
-        scheduleSourceSyncPoll(currentData);
       }
     } catch (error) {
       console.warn("[MeterMesh timing] sync status poll failed", error);
-      if (currentData) scheduleSourceSyncPoll(currentData);
+    } finally {
+      if (sourceSyncPollTimer === timer && currentData) scheduleSourceSyncPoll(currentData);
     }
   }, delay);
+  sourceSyncPollTimer = timer;
 }
 
 function renderSettingsUpdate() {
@@ -2471,12 +2490,12 @@ function hideHeatTooltip() {
   tooltip.classList.remove("visible");
 }
 
-async function refresh() {
+async function refresh({ background = false, startupAttempt = 0 } = {}) {
   cancelDiagnosticsRequest();
   try {
     const cached = usageCache.get(buildQuery(activeRange));
-    if (cached) render(cached);
-    const data = await load(activeRange);
+    if (cached && Number(cached.generation ?? 0) >= Number(currentData?.generation ?? 0)) render(cached);
+    const data = await load(activeRange, startupAttempt > 0);
     diagnosticsCache.delete(diagnosticsKey(data));
     diagnosticsErrors.delete(diagnosticsKey(data));
     activeProvider = data.provider || activeProvider;
@@ -2498,6 +2517,13 @@ async function refresh() {
     render(data);
   } catch (error) {
     if (error.name === "AbortError") return;
+    const transient = error instanceof TypeError || (error.status >= 500 && error.status < 600);
+    if (!currentData && transient && startupAttempt < 5) {
+      app.innerHTML = `<section class="state usage-loading" aria-live="polite"><span class="diagnostics-spinner" aria-hidden="true"></span><strong>MeterMesh is starting up…</strong></section>`;
+      await new Promise((resolve) => window.setTimeout(resolve, 1000));
+      return refresh({ startupAttempt: startupAttempt + 1 });
+    }
+    if (background && currentData) return;
     customRangeOpen = false;
     chartCustomRangeOpen = false;
     document.documentElement.classList.remove("custom-range-modal-open");

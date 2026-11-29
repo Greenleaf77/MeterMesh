@@ -23,7 +23,7 @@ class SettingsApiTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         self.codex_root = self.root / ".codex"
         (self.codex_root / "sessions").mkdir(parents=True)
-        with sqlite3.connect(self.codex_root / "state_5.sqlite") as conn:
+        with sqlite3.connect(self.codex_root / "state_5.sqlite", factory=unibase.ClosingConnection) as conn:
             conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         self.db.register_source(unibase.DiscoveredSource(
             "codex-live", "codex", "live", self.codex_root, "live", "Live Codex",
@@ -43,6 +43,8 @@ class SettingsApiTests(unittest.TestCase):
         Handler.db_path = self.codex_root / "state_5.sqlite"
         Handler.claude_projects_path = self.root / ".claude" / "projects"
         Handler.opencode_db_path = self.root / "opencode" / "opencode.db"
+        Handler.antigravity_dir_path = self.root / ".gemini" / "antigravity"
+        self.antigravity_root = Handler.antigravity_dir_path
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -77,6 +79,7 @@ class SettingsApiTests(unittest.TestCase):
         self.assertTrue(payload["sources"]["codex"][0]["original"])
         self.assertEqual(payload["sources"]["codex"][0]["size_bytes"], 2 * 1024 * 1024)
         self.assertIsNone(payload["unibase"]["fresh_at"])
+        self.assertEqual([source["label"] for source in payload["sources"]["antigravity"]], ["Live Antigravity"])
         self.assertNotIn("ignore_failed_requests", payload)
         self.assertNotIn("ignore_codex_auto_review", payload)
         self.assertNotIn("experimental_codex_deduplication", payload)
@@ -96,20 +99,22 @@ class SettingsApiTests(unittest.TestCase):
             "sources": sources,
             "models": [],
         }
-        with patch.object(dashboard_api, "schedule_enabled_sources_refresh", return_value=True):
+        with patch.object(dashboard_api, "schedule_enabled_sources_refresh", return_value=True) as schedule:
             status, applied = self.request("/api/settings", "POST", body)
             self.assertEqual(status, 200)
             self.assertTrue(applied["merge_models_across_providers"])
             self.assertTrue(applied["sources"]["codex"][1]["enabled"])
 
             status, conflict = self.request("/api/settings", "POST", body)
+        self.assertEqual(schedule.call_args.kwargs["antigravity_root"], self.antigravity_root)
         self.assertEqual(status, 409)
         self.assertIn("error", conflict)
 
     def test_models_are_grouped_globally_and_disabled_across_stats_and_requests(self):
-        for provider in ("claude", "opencode"):
+        for provider in ("claude", "opencode", "antigravity"):
             self.db.register_source(unibase.DiscoveredSource(
-                f"{provider}-live", provider, "live", self.root / f".{provider}", "live",
+                f"{provider}-live", provider, "live",
+                self.antigravity_root if provider == "antigravity" else self.root / f".{provider}", "live",
                 f"Live {provider}", True, 1000, None, None, "ready",
             ))
 
@@ -137,6 +142,7 @@ class SettingsApiTests(unittest.TestCase):
         add_event("opencode", "gpt-opencode", "GPT-TEST", 1784203260)
         add_event("claude", "claude", "claude-test", 1784203320)
         add_event("codex", "other", "custom-model", 1784203380)
+        add_event("antigravity", "gemini", "gemini-4-neon", 1784203440)
         self.db.rebuild_active_events()
 
         status, payload = self.request("/api/settings")
@@ -144,6 +150,7 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([item["model"] for item in payload["models"]["gpt"]], ["GPT-TEST"])
         self.assertEqual([item["model"] for item in payload["models"]["claude"]], ["claude-test"])
+        self.assertEqual([item["model"] for item in payload["models"]["gemini"]], ["gemini-4-neon"])
         self.assertEqual([item["model"] for item in payload["models"]["others"]], ["custom-model"])
 
         sources = [
@@ -152,7 +159,7 @@ class SettingsApiTests(unittest.TestCase):
             for source in provider_sources
         ]
         models = [
-            {"model": model["model"], "enabled": model["model"] != "GPT-TEST"}
+            {"model": model["model"], "enabled": model["model"] not in {"GPT-TEST", "gemini-4-neon"}}
             for group in payload["models"].values()
             for model in group
         ]
@@ -167,6 +174,7 @@ class SettingsApiTests(unittest.TestCase):
 
         self.assertEqual(status, 200)
         self.assertFalse(applied["models"]["gpt"][0]["enabled"])
+        self.assertFalse(applied["models"]["gemini"][0]["enabled"])
         pricing = {
             "source": "test", "url": "", "loaded_at": "now", "models": {},
             "fallback": dashboard_api.FALLBACK_PRICING, "error": None,
@@ -176,6 +184,7 @@ class SettingsApiTests(unittest.TestCase):
             requests = dashboard_api.load_requests(self.path, provider="all")
         self.assertNotIn("GPT-TEST", {row["model"].split(" · ")[-1] for row in stats["models"]})
         self.assertNotIn("GPT-TEST", {item["model"].split(" · ")[-1] for item in requests["items"]})
+        self.assertNotIn("antigravity", {item["provider"] for item in requests["items"]})
         self.assertEqual(stats["totals"]["total_tokens"], 22)
         self.assertEqual(stats["favorite_model"], "claude-test")
 
@@ -283,6 +292,7 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertNotIn("force_full_scan", schedule.call_args.kwargs)
         self.assertEqual(schedule.call_args.kwargs["reason"], "manual incremental refresh")
+        self.assertEqual(schedule.call_args.kwargs["antigravity_root"], self.antigravity_root)
 
     def test_manual_refresh_conflicts_when_refresh_is_already_running(self):
         running = {"state": "running", "reason": "periodic", "error": None}
@@ -459,7 +469,7 @@ class SettingsApiTests(unittest.TestCase):
                 },
             },
         )) + "\n", encoding="utf-8")
-        with sqlite3.connect(self.codex_root / "state_5.sqlite") as conn:
+        with sqlite3.connect(self.codex_root / "state_5.sqlite", factory=unibase.ClosingConnection) as conn:
             conn.execute("insert into threads values (?, ?, ?)", ("session-test", str(rollout), "gpt-test"))
         self.db.update_settings(1, True)
         status, _ = self.request("/api/unibase/reset", "POST", {"confirmation": "wrong"})

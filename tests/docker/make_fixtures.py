@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 # Kept in sync with tests/docker/smoke.sh, which asserts on these exact strings.
@@ -45,7 +46,7 @@ def write_codex_state(home: Path) -> Path:
     for _, rollout_path, _ in rows:
         if not Path(rollout_path).is_file():
             raise SystemExit(f"fixture rollout missing: {rollout_path}")
-    with sqlite3.connect(state_path) as conn:
+    with closing(sqlite3.connect(state_path)) as conn, conn:
         conn.execute("create table threads (id text primary key, rollout_path text, model text)")
         conn.executemany("insert into threads values (?, ?, ?)", rows)
     return state_path
@@ -57,7 +58,7 @@ def write_opencode_db(home: Path) -> Path:
     db_path.unlink(missing_ok=True)
     # Columns per opencode_usage.REQUIRED_MESSAGE_COLUMNS; `session` is read only
     # for optional aggregate diagnostics but must exist for pragma table_info().
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("create table session (id text primary key, time_created integer)")
         conn.execute(
             "create table message ("

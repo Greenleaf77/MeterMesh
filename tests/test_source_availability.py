@@ -1,5 +1,6 @@
 import sqlite3
 import json
+import os
 import tempfile
 import unittest
 from contextlib import closing
@@ -25,11 +26,13 @@ class SourceAvailabilityTests(unittest.TestCase):
             conn.execute("create table threads(id text, rollout_path text, model text)")
         self.claude = self.root / "claude"
         self.opencode = self.root / "opencode" / "custom-usage.sqlite"
+        self.antigravity = self.root / ".gemini" / "antigravity"
 
     def refresh(self, **kwargs):
         dashboard_api.refresh_enabled_sources(
             self.path, self.opencode, codex_root=self.codex,
             codex_state_db=self.state, claude_root=self.claude,
+            antigravity_root=self.antigravity,
             **kwargs,
         )
 
@@ -90,12 +93,40 @@ class SourceAvailabilityTests(unittest.TestCase):
         self.assertEqual(sources["codex"]["discovery_status"], "ready")
         self.assertEqual(sources["claude"]["discovery_status"], "not_installed")
         self.assertEqual(sources["opencode"]["discovery_status"], "not_installed")
+        self.assertEqual(sources["antigravity"]["discovery_status"], "not_installed")
         self.assertIsNotNone(dashboard_api.unibase_freshness(self.db))
+
+    def test_antigravity_imports_cli_history_without_primary_installation(self):
+        transcript = (
+            self.root / ".gemini" / "antigravity-cli" / "brain" / "conversation"
+            / ".system_generated" / "logs" / "transcript.jsonl"
+        )
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "created_at": "2026-11-29T08:27:12Z", "model": "gemini-4-hydrogen-medium",
+            "input_tokens": 37, "output_tokens": 21, "step_index": 1,
+        }) + "\n", encoding="utf-8")
+
+        with patch.object(Path, "home", return_value=self.root), patch.dict(
+            os.environ, {"ANTIGRAVITY_DATA_DIR": str(self.antigravity)},
+        ):
+            self.refresh()
+
+        self.assertFalse(self.antigravity.exists())
+        source = self.db.sources("antigravity")[0]
+        self.assertEqual(source["discovery_status"], "ready")
+        self.assertEqual(source["file_count"], 1)
+        events = self.db.active_event_rows("antigravity")
+        self.assertEqual([(event["model"], event["input_tokens"]) for event in events], [("gemini-4-hydrogen", 37)])
+        self.assertFalse(dashboard_api.source_parser_outdated(self.db, source))
+        with self.db.connect() as conn:
+            conn.execute("update source_files set parser_version = 0 where source_id = ?", (source["source_id"],))
+        self.assertTrue(dashboard_api.source_parser_outdated(self.db, source))
 
     def test_rebuild_skips_uninstalled_providers(self):
         unibase.register_default_sources(
             self.db, codex_root=self.codex, claude_root=self.claude,
-            opencode_root=self.opencode.parent,
+            opencode_root=self.opencode.parent, antigravity_root=self.antigravity,
         )
         operation = self.db.create_operation("reset")
 

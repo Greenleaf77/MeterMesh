@@ -17,4 +17,5 @@ exec python3 /app/docker/server.py \
   --unibase-db      "${METERMESH_UNIBASE_DB}" \
   --db              "${CODEX_USAGE_DB}" \
   --claude-projects "${CLAUDE_PROJECTS_DIR}" \
-  --opencode-db    "${OPENCODE_USAGE_DB}"
+  --opencode-db     "${OPENCODE_USAGE_DB}" \
+  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}"
