@@ -5,16 +5,21 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import hashlib
 import html
 import ipaddress
 import json
+import math
 import os
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 import warnings
 from collections import OrderedDict
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -62,7 +67,11 @@ AUTO_REVIEW_MODEL = "codex-auto-review"
 PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 PRICING_PROVIDER_PREFIXES = ("openai/", "anthropic/", "gemini/", "google/", "vertex_ai/")
 PRICING_CACHE_SECONDS = 600
-PRICING_CACHE: dict[str, object] = {"loaded_at": 0.0, "pricing": None}
+PRICING_FALLBACK_RETRY_SECONDS = 30
+PRICING_TIMEOUT_SECONDS = 8.0
+PRICING_CACHE_LOCK = threading.Lock()
+PRICING_CACHE: dict[str, object] = {"expires_at": 0.0, "pricing": None}
+PRICING_DISK_CACHE_PATH: Path | None = None
 USAGE_RESPONSE_CACHE_SECONDS = 30.0
 USAGE_RESPONSE_CACHE_MAX_ENTRIES = 32
 USAGE_RESPONSE_CACHE_LOCK = threading.Lock()
@@ -288,44 +297,148 @@ def parse_bool_flag(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def load_pricing() -> dict:
-    now = dt.datetime.now().timestamp()
-    cached = PRICING_CACHE.get("pricing")
-    loaded_at = float(PRICING_CACHE.get("loaded_at") or 0)
-    if isinstance(cached, dict) and now - loaded_at < PRICING_CACHE_SECONDS:
-        return cached
-
-    started_at = time.perf_counter()
-    try:
-        request = Request(PRICING_URL, headers={"User-Agent": "MeterMesh/2.1"})
-        with urlopen(request, timeout=2.5) as response:
-            live_pricing = json.loads(response.read().decode("utf-8"))
-        pricing = {
-            "source": "LiteLLM live",
-            "url": PRICING_URL,
-            "loaded_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "models": live_pricing,
-            "fallback": FALLBACK_PRICING,
-            "error": None,
-        }
-    except Exception as exc:  # noqa: BLE001
-        pricing = {
-            "source": "bundled fallback",
-            "url": PRICING_URL,
-            "loaded_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "models": FALLBACK_PRICING,
-            "fallback": FALLBACK_PRICING,
-            "error": exc.__class__.__name__,
-        }
-
-    PRICING_CACHE["loaded_at"] = now
-    PRICING_CACHE["pricing"] = pricing
-    print(
-        f"[MeterMesh timing] pricing refresh: {(time.perf_counter() - started_at) * 1000:.0f} ms; "
-        f'source={pricing["source"]}',
-        flush=True,
+def _valid_pricing_models(models: object) -> bool:
+    if not isinstance(models, dict) or not models:
+        return False
+    rate_fields = (
+        "input_cost_per_token",
+        "cache_creation_input_token_cost",
+        "cache_read_input_token_cost",
+        "output_cost_per_token",
     )
-    return pricing
+    for model in models.values():
+        if not isinstance(model, dict):
+            return False
+        for field in rate_fields:
+            rate = model.get(field)
+            if rate is None:
+                continue
+            try:
+                rate = float(rate)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not math.isfinite(rate) or rate < 0:
+                return False
+    return True
+
+
+def _read_pricing_disk_cache(path: Path) -> dict | None:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return None
+    with path.open("rb") as cache_file:
+        if cache_file.read(16) == b"SQLite format 3\0":
+            return None
+        cache_file.seek(0)
+        catalog = json.loads(cache_file.read().decode("utf-8"))
+    return catalog if isinstance(catalog, dict) else None
+
+
+def _write_pricing_disk_cache(path: Path, pricing: dict) -> None:
+    temp_path = None
+    try:
+        contents = json.dumps({
+            "loaded_at": pricing["loaded_at"],
+            "url": PRICING_URL,
+            "models": pricing["models"],
+        }, separators=(",", ":"))
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(contents)
+
+        try:
+            existing = _read_pricing_disk_cache(path)
+        except FileNotFoundError:
+            # Publish the complete file without overwriting a racing creator.
+            os.link(temp_path, path)
+        else:
+            # Replace only a cache that already owns this filename.
+            if existing is not None and existing.get("url") == PRICING_URL and "models" in existing:
+                os.replace(temp_path, path)
+    except (OSError, ValueError, RecursionError):
+        pass
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+
+def load_pricing(cache_path: Path | None = None) -> dict:
+    effective_cache_path = cache_path if cache_path is not None else PRICING_DISK_CACHE_PATH
+    with PRICING_CACHE_LOCK:
+        cached = PRICING_CACHE.get("pricing")
+        expires_at = float(PRICING_CACHE.get("expires_at") or 0)
+        if isinstance(cached, dict) and time.monotonic() < expires_at:
+            return cached
+
+        started_at = time.perf_counter()
+        try:
+            request = Request(PRICING_URL, headers={
+                "Accept-Encoding": "gzip",
+                "User-Agent": "MeterMesh/2.4",
+            })
+            with urlopen(request, timeout=PRICING_TIMEOUT_SECONDS) as response:
+                encoding = response.headers.get("Content-Encoding", "")
+                body = response.read()
+            if "gzip" in encoding.lower():
+                body = gzip.decompress(body)
+            models = json.loads(body.decode("utf-8"))
+            if not _valid_pricing_models(models):
+                raise ValueError("Invalid LiteLLM pricing catalog")
+            catalog = {"models": models}
+            source, error = "LiteLLM live", None
+        except Exception as exc:  # noqa: BLE001
+            catalog = None
+            if (
+                isinstance(cached, dict)
+                and cached["source"] in {"LiteLLM live", "LiteLLM cached"}
+                and cached["models"] is not FALLBACK_PRICING
+            ):
+                catalog = cached
+            elif effective_cache_path is not None:
+                with suppress(OSError, ValueError, RecursionError):
+                    disk_catalog = _read_pricing_disk_cache(effective_cache_path)
+                    if (
+                        disk_catalog is not None
+                        and disk_catalog.get("url", PRICING_URL) == PRICING_URL
+                        and _valid_pricing_models(disk_catalog.get("models"))
+                    ):
+                        catalog = disk_catalog
+            source = "LiteLLM cached" if catalog is not None else "bundled fallback"
+            error = type(exc).__name__
+
+        catalog = catalog or {"models": FALLBACK_PRICING}
+        loaded_at = catalog.get("loaded_at")
+        if isinstance(loaded_at, str):
+            try:
+                loaded_at.encode("utf-8")
+            except UnicodeEncodeError:
+                loaded_at = None
+        if not isinstance(loaded_at, str) or not loaded_at:
+            loaded_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pricing = {
+            "source": source,
+            "url": PRICING_URL,
+            "loaded_at": loaded_at,
+            "models": catalog["models"],
+            "fallback": FALLBACK_PRICING,
+            "error": error,
+        }
+
+        if source == "LiteLLM live" and error is None:
+            if effective_cache_path is not None:
+                _write_pricing_disk_cache(effective_cache_path, pricing)
+            ttl = PRICING_CACHE_SECONDS
+        else:
+            ttl = PRICING_FALLBACK_RETRY_SECONDS
+        PRICING_CACHE.update(expires_at=time.monotonic() + ttl, pricing=pricing)
+        print(
+            f"[MeterMesh timing] pricing refresh: {(time.perf_counter() - started_at) * 1000:.0f} ms; "
+            f"source={source}",
+            flush=True,
+        )
+        return pricing
 
 
 def model_price_key(model: str, pricing_models: dict) -> str | None:
@@ -3240,7 +3353,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             timezone_name = str(filters["timezone"])
             today = dt.datetime.now(resolve_timezone(timezone_name)).date()
             cache_key = (
-                str(self.unibase_path), generation, settings_revision, today.isoformat(), pricing["loaded_at"],
+                str(self.unibase_path), generation, settings_revision, today.isoformat(),
+                pricing["loaded_at"], pricing["source"], pricing["error"],
                 filters["range"], filters["start_day"], filters["end_day"],
                 bool(filters["ignore_auto_review"]), filters["chart_range"], filters["chart_start_day"],
                 filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], timezone_name,
@@ -3711,6 +3825,8 @@ def bootstrap_unibase(
 
 
 def main() -> None:
+    global PRICING_DISK_CACHE_PATH
+
     parser = argparse.ArgumentParser(description="Serve the local MeterMesh usage dashboard.")
     parser.add_argument("--db", type=Path, default=Path(os.environ.get("CODEX_USAGE_DB", DEFAULT_DB)))
     parser.add_argument(
@@ -3756,7 +3872,9 @@ def main() -> None:
         DashboardHandler.opencode_db_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
     )
+    PRICING_DISK_CACHE_PATH = DashboardHandler.unibase_path.parent / "pricing-cache.json"
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
+    threading.Thread(target=load_pricing, name="metermesh-pricing-warmup", daemon=True).start()
     print(f"MeterMesh: http://{args.host}:{args.port}")
     print(f"Unibase: {DashboardHandler.unibase_path}")
     print(f"Codex source: {DashboardHandler.db_path}")

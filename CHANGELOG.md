@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.1 - 2026-11-30
+
+- Ranked Models and Favorite model by total tokens including cached input, and used the same total to calculate each model's Share.
+- Added clickable, keyboard-accessible sorting to every column in Models and Daily Breakdown.
+- Added offline pricing for GPT-6 Luna, GPT-6.1 Terra, Claude Opus 4.6, and Claude Haiku 4.5.
+- Improved live LiteLLM pricing with gzip downloads, an 8-second timeout, and a background fetch at startup. Failed refreshes retry after 30 seconds and reuse the last successful catalog from memory or disk.
+
 ## 2.4.0 - 2026-11-29
 
 - Added a dedicated Antigravity tab with its own logo, All scope integration, a Gemini group in Settings Sources and Models, and Antigravity coverage in Data Health and Requests.

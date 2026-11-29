@@ -376,6 +376,24 @@ class AllProviderTests(unittest.TestCase):
         self.assertEqual(after["pricing"]["loaded_at"], "later")
         self.assertGreater(after["cost"]["estimated"], before["cost"]["estimated"])
 
+    def test_usage_cache_expires_when_only_the_pricing_source_changes(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        initial_pricing = {**self.pricing, "source": "LiteLLM cached"}
+        live_pricing = {
+            **initial_pricing,
+            "source": "LiteLLM live",
+            "models": {"gpt-5.5": {"input_cost_per_token": 0.1}},
+        }
+        with patch.object(dashboard_api, "load_pricing", side_effect=[initial_pricing, live_pricing]):
+            before = handler.usage_payload(filters)
+            after = handler.usage_payload(filters)
+
+        self.assertEqual(before["pricing"]["loaded_at"], after["pricing"]["loaded_at"])
+        self.assertEqual(after["pricing"]["source"], "LiteLLM live")
+        self.assertGreater(after["cost"]["estimated"], before["cost"]["estimated"])
+
     def test_usage_cache_expires_at_local_midnight(self):
         handler = object.__new__(dashboard_api.DashboardHandler)
         handler.unibase_path = self.path
