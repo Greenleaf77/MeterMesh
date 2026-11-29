@@ -207,6 +207,26 @@ class SqlUsageTests(unittest.TestCase):
             actual["totals"]["total_with_cached_tokens"],
         )
 
+    def test_total_including_cache_ranks_first_and_sets_favorite(self):
+        self.add_event(
+            "codex", "uncached", "s1", "2026-07-15T10:00:00Z", "gpt-5.4",
+            input_tokens=70, output_tokens=10,
+        )
+        self.add_event(
+            "codex", "cached", "s2", "2026-07-15T11:00:00Z", "gpt-5.5",
+            input_tokens=10, cache_read=100, output_tokens=10,
+        )
+        self.db.rebuild_active_events()
+
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            data = dashboard_api.load_unibase_usage(self.path, "all", provider="codex")
+
+        self.assertEqual(
+            [(row["model"], row["total_with_cached_tokens"], row["total_tokens"]) for row in data["models"]],
+            [("gpt-5.5", 120, 20), ("gpt-5.4", 80, 80)],
+        )
+        self.assertEqual(data["favorite_model"], "gpt-5.5")
+
     def test_dst_range_uses_exact_local_day_boundaries(self):
         self.add_event(
             "codex", "before", "s1", "2026-03-08T04:30:00Z", "gpt-5.5",

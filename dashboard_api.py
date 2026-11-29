@@ -98,6 +98,18 @@ FALLBACK_PRICING = {
         }
         for model in ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol")
     },
+    "gpt-6.1-terra": {
+        "input_cost_per_token": 1e-06,
+        "cache_creation_input_token_cost": 1.25e-06,
+        "cache_read_input_token_cost": 5e-08,
+        "output_cost_per_token": 5e-06,
+    },
+    "gpt-6-luna": {
+        "input_cost_per_token": 1e-07,
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "output_cost_per_token": 5e-07,
+    },
     "gpt-5.6-luna": {
         "input_cost_per_token": 2e-07,
         "cache_creation_input_token_cost": 2.5e-07,
@@ -148,11 +160,23 @@ FALLBACK_PRICING = {
         "cache_read_input_token_cost": 0.0000005,
         "output_cost_per_token": 0.000025,
     },
+    "claude-opus-4-6": {
+        "input_cost_per_token": 5e-06,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_read_input_token_cost": 5e-07,
+        "output_cost_per_token": 2.5e-05,
+    },
     "claude-sonnet-4-6": {
         "input_cost_per_token": 0.000003,
         "cache_creation_input_token_cost": 0.00000375,
         "cache_read_input_token_cost": 0.0000003,
         "output_cost_per_token": 0.000015,
+    },
+    "claude-haiku-4-5-20251001": {
+        "input_cost_per_token": 1e-06,
+        "cache_creation_input_token_cost": 1.25e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 5e-06,
     },
     "gemini-4-neon": {
         "input_cost_per_token": 3e-06,
@@ -1026,7 +1050,11 @@ def load_usage(
     for row in day_rows:
         row["sessions"] = len(row["sessions"])
 
-    model_rows = sorted(model_map.values(), key=lambda row: (row["total_tokens"], len(row["sessions"])), reverse=True)
+    model_rows = sorted(
+        model_map.values(),
+        key=lambda row: (row["total_with_cached_tokens"], row["total_tokens"], len(row["sessions"])),
+        reverse=True,
+    )
     for row in model_rows:
         row["sessions"] = len(row["sessions"])
         daily_rows = sorted(row.pop("daily_map").values(), key=lambda item: item["day"], reverse=True)
@@ -1194,7 +1222,11 @@ def _aggregate_rows(events: list[dict]) -> tuple[list[dict], list[dict]]:
     daily_rows = sorted(daily_map.values(), key=lambda row: row["day"])
     for row in daily_rows:
         row["sessions"] = len(row["sessions"])
-    model_rows = sorted(model_map.values(), key=lambda row: (row["total_tokens"], len(row["sessions"])), reverse=True)
+    model_rows = sorted(
+        model_map.values(),
+        key=lambda row: (row["total_with_cached_tokens"], row["total_tokens"], len(row["sessions"])),
+        reverse=True,
+    )
     for row in model_rows:
         row["sessions"] = len(row["sessions"])
         model_days = sorted(row.pop("daily_map").values(), key=lambda item: item["day"], reverse=True)
@@ -1743,6 +1775,7 @@ def load_unibase_usage(
         row["daily"] = model_days
     model_rows.sort(
         key=lambda row: (
+            -int(row["total_with_cached_tokens"]),
             -int(row["total_tokens"]),
             -int(row["sessions"]),
             int(row["first_occurred_at"]),
@@ -2764,7 +2797,7 @@ def render_dashboard(data: dict) -> str:
           <td class="num">{fmt_int(row["cached_input_tokens"])}</td>
           <td class="num">{fmt_int(row["total_with_cached_tokens"])}</td>
           <td class="num">{fmt_usd(row["cost_usd"])}</td>
-          <td class="num">{(row["total_tokens"] / max(totals["total_tokens"], 1) * 100):.1f}%</td>
+          <td class="num">{(row["total_with_cached_tokens"] / max(totals["total_with_cached_tokens"], 1) * 100):.1f}%</td>
         </tr>
         """
         for row in data["models"]

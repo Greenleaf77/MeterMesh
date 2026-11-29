@@ -456,6 +456,24 @@ class AllProviderTests(unittest.TestCase):
                 entry = dashboard_api.FALLBACK_PRICING.get(model, {})
                 self.assertEqual(tuple(entry.get(field) for field in fields), expected)
 
+    def test_new_fallback_models_price_input_output_and_both_cache_buckets(self):
+        pricing = {**self.pricing, "models": {}}
+        event = {
+            "input_tokens": 100, "output_tokens": 10, "cached_input_tokens": 50,
+            "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30,
+        }
+        expected_costs = {
+            "gpt-6-luna": 0.0000178,
+            "gpt-6.1-terra": 0.0001765,
+            "claude-opus-4-6": 0.00089,
+            "claude-haiku-4-5-20251001": 0.000178,
+        }
+        for model, expected_cost in expected_costs.items():
+            with self.subTest(model=model):
+                cost, missing = dashboard_api.token_cost_usd({**event, "model": model}, pricing)
+                self.assertIsNone(missing)
+                self.assertAlmostEqual(cost, expected_cost, places=12)
+
     def test_cache_alias_does_not_double_count(self):
         data = self.load("all")
         totals = data["totals"]
