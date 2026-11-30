@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.2 - 2026-11-30
+
+- Refreshed the dark dashboard interface with a neutral space-black palette, frosted toolbar and modals, luminous layered bento metric tiles with glass icon medallions and subtle top specular highlights, and refined macOS-style segmented controls and toggle switches while preserving all existing content, hover tooltips, model highlighting, and sorting behavior.
+- Upgraded metric sparklines to smooth vertical SVG gradient fills and eliminated x-axis end-label overlap on `Tokens over time` and `Active time` charts.
+- Widened desktop layout balance and refined `Models` and `Daily Breakdown` table typography and single-line model names so all columns display cleanly without horizontal clipping on wide screens.
+- Updated the README screenshot for `2.4.2` showing the `All` scope with `Tokens over time` and `Models` active and all table columns visible.
+
 ## 2.4.1 - 2026-11-30
 
 - Ranked Models and Favorite model by total tokens including cached input, and used the same total to calculate each model's Share.

@@ -674,6 +674,15 @@ function renderActiveTime(activity) {
   `;
 }
 
+function chartTickLabel(day, index, labelEvery, dayCount) {
+  const distanceToEnd = dayCount - 1 - index;
+  const minimumEndGap = dayCount > 12 ? Math.max(3, labelEvery) : Math.max(2, labelEvery);
+  if (distanceToEnd === 0 || (index % labelEvery === 0 && distanceToEnd >= minimumEndGap)) {
+    return dayLabel(day.label, day.day);
+  }
+  return "";
+}
+
 function renderActivityBar(day, maxSeconds, index, labelEvery, dayCount) {
   const seconds = Number(day.active_seconds || 0);
   const excludedSeconds = Number(day.excluded_active_seconds || 0);
@@ -681,7 +690,7 @@ function renderActivityBar(day, maxSeconds, index, labelEvery, dayCount) {
   const height = chartHeightPercent(rawSeconds, maxSeconds);
   const includedHeight = rawSeconds ? (seconds / rawSeconds) * 100 : 0;
   const excludedHeight = rawSeconds ? (excludedSeconds / rawSeconds) * 100 : 0;
-  const label = index % labelEvery === 0 || index === dayCount - 1 ? dayLabel(day.label, day.day) : "";
+  const label = chartTickLabel(day, index, labelEvery, dayCount);
   const title = day.bucket_start && day.bucket_end && day.bucket_start !== day.bucket_end
     ? `${day.bucket_start} - ${day.bucket_end}`
     : day.day;
@@ -706,7 +715,7 @@ function renderActivityBar(day, maxSeconds, index, labelEvery, dayCount) {
 function renderChartBar(day, models, colors, maxTokens, index, labelEvery, dayCount, accountingMode) {
   const tokens = metricValue(day, accountingMode);
   const height = chartHeightPercent(tokens, maxTokens);
-  const label = index % labelEvery === 0 || index === dayCount - 1 ? dayLabel(day.label, day.day) : "";
+  const label = chartTickLabel(day, index, labelEvery, dayCount);
   const title = day.bucket_start && day.bucket_end && day.bucket_start !== day.bucket_end ? `${day.bucket_start} - ${day.bucket_end}` : day.day;
   const accountingLabel = accountingMode === WITH_CACHE ? "with cache" : "without cache";
   return `
@@ -1971,11 +1980,18 @@ function renderSparkline(values, label) {
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   }).join(" ");
   const area = `${inset},${height - inset} ${points} ${width - inset},${height - inset}`;
+  const gradientId = `sparkline-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
   return `
     <div class="metric-sparkline" role="img" aria-label="${escapeHtml(label)}">
       <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-hidden="true">
-        <polygon points="${area}"></polygon>
-        <polyline points="${points}"></polyline>
+        <defs>
+          <linearGradient id="${gradientId}" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="currentColor" stop-opacity="0.28"></stop>
+            <stop offset="100%" stop-color="currentColor" stop-opacity="0"></stop>
+          </linearGradient>
+        </defs>
+        <polygon points="${area}" fill="url(#${gradientId})"></polygon>
+        <polyline points="${points}" stroke-width="1.75"></polyline>
       </svg>
     </div>
   `;
