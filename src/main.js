@@ -3,7 +3,10 @@ import { compactNumber, formatDuration } from "./format.js";
 import { activityMaxSeconds, activityTicks, chartBarSizing, chartHeightPercent } from "./chart-scale.js";
 import { chartColorMap, modelColorForSlot } from "./chart-colors.js";
 import { normalizeProvider, providerOptions } from "./provider-state.js";
-import { paginateRows, truncateModelName, USAGE_TABLE_PAGE_SIZE } from "./usage-table.js";
+import {
+  DEFAULT_DAILY_SORT, DEFAULT_MODEL_SORT, nextTableSort, paginateRows,
+  sortDailyRows, sortModelRows, truncateModelName, USAGE_TABLE_PAGE_SIZE
+} from "./usage-table.js";
 import {
   WITH_CACHE,
   WITHOUT_CACHE,
@@ -55,6 +58,26 @@ const accountingOptions = [
 ];
 const requestGroupOptions = ["none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"];
 const requestPageSizes = [10, 25, 50, 100];
+const usageTokenColumns = [
+  ["input_tokens", "Input"],
+  ["output_tokens", "Output"],
+  ["total_tokens", "Total w/o cached"],
+  ["cached_input_tokens", "Cached"],
+  ["total_with_cached_tokens", "Total"],
+  ["cost_usd", "Cost"]
+];
+const modelUsageColumns = [
+  ["model", "Model", "asc"],
+  ["active_days", "Days"],
+  ["sessions", "Sessions"],
+  ...usageTokenColumns,
+  ["share", "Share"]
+];
+const dailyUsageColumns = [
+  ["day", "Date"],
+  ...usageTokenColumns,
+  ["sessions", "Sessions"]
+];
 const weekdayOptions = [
   { short: "Mon", full: "Monday" },
   { short: "Tue", full: "Tuesday" },
@@ -132,6 +155,8 @@ const diagnosticsErrors = new Map();
 const expandedModels = new Set();
 let dailyUsagePage = 1;
 let modelUsagePage = 1;
+let modelTableSort = { ...DEFAULT_MODEL_SORT };
+let dailyTableSort = { ...DEFAULT_DAILY_SORT };
 let usageTableScope = "";
 let modelTooltipTimer = null;
 let requestsController = null;
@@ -834,16 +859,33 @@ function invalidateRequests() {
   requestChildrenErrors.clear();
 }
 
+function renderUsageTableHeaders(columns, table, sort) {
+  return columns.map(([key, label, defaultDirection = "desc"]) => {
+    const active = sort.key === key;
+    const ascending = sort.direction === "asc";
+    const ariaSort = active ? (ascending ? "ascending" : "descending") : "none";
+    const indicator = active ? (ascending ? "↑" : "↓") : "↕";
+    const numeric = key !== "model" && key !== "day";
+    return `<th${numeric ? ' class="num"' : ""} aria-sort="${ariaSort}">
+      <button class="table-sort-trigger${active ? " is-sorted" : ""}" type="button" data-table-sort="${table}" data-sort-key="${key}" data-default-direction="${defaultDirection}"><span>${label}</span><span class="table-sort-indicator" aria-hidden="true">${indicator}</span></button>
+    </th>`;
+  }).join("");
+}
+
 function renderUsageTables(data) {
   const totals = data.totals;
-  const daily = [...data.daily].reverse();
   const scope = usageTableScopeKey(data);
   if (scope !== usageTableScope) {
     usageTableScope = scope;
     resetUsageTablePages();
   }
-  const dailyPage = paginateRows(daily, dailyUsagePage);
-  const modelPage = paginateRows(data.models, modelUsagePage);
+  const sortedDaily = sortDailyRows(data.daily, dailyTableSort);
+  const sortedModels = sortModelRows(data.models, modelTableSort, {
+    displayNameFor: (row) => modelDisplayName(data, row),
+    totalWithCachedTokens: totals.total_with_cached_tokens
+  });
+  const dailyPage = paginateRows(sortedDaily, dailyUsagePage);
+  const modelPage = paginateRows(sortedModels, modelUsagePage);
   dailyUsagePage = dailyPage.page;
   modelUsagePage = modelPage.page;
   const chartDaily = data.chart?.daily || data.daily;
@@ -857,7 +899,7 @@ function renderUsageTables(data) {
     <div class="usage-table-block models-table-block">
       <div class="table-scroll">
       <table class="usage-data-table models-table">
-        <thead><tr><th>Model</th><th class="num">Days</th><th class="num">Sessions</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total w/o cached</th><th class="num">Cached</th><th class="num">Total</th><th class="num">Cost</th><th class="num">Share</th></tr></thead>
+        <thead><tr>${renderUsageTableHeaders(modelUsageColumns, "models", modelTableSort)}</tr></thead>
         <tbody>
           ${modelPage.items.map((row) => {
             const modelKey = row.model_key || row.model;
@@ -865,7 +907,7 @@ function renderUsageTables(data) {
             const displayName = modelDisplayName(data, row);
             const shortName = truncateModelName(displayName);
             const isTruncated = shortName !== displayName;
-            const share = (row.total_tokens / Math.max(totals.total_tokens, 1)) * 100;
+            const share = (row.total_with_cached_tokens / Math.max(totals.total_with_cached_tokens, 1)) * 100;
             return `
               <tr class="model-row ${expanded ? "expanded" : ""}">
                 <td>
@@ -918,7 +960,7 @@ function renderUsageTables(data) {
           <h3>Daily Breakdown</h3>
           <div class="table-scroll">
           <table class="usage-data-table daily-usage-table">
-            <thead><tr><th>Date</th><th class="num">Input</th><th class="num">Output</th><th class="num">Total w/o cached</th><th class="num">Cached</th><th class="num">Total</th><th class="num">Cost</th><th class="num">Sessions</th></tr></thead>
+            <thead><tr>${renderUsageTableHeaders(dailyUsageColumns, "daily", dailyTableSort)}</tr></thead>
             <tbody>
               ${dailyPage.items.map((row) => `<tr><td>${escapeHtml(row.day)}</td><td class="num">${full(row.input_tokens)}</td><td class="num">${full(row.output_tokens)}</td><td class="num">${full(row.total_tokens)}</td><td class="num">${full(row.cached_input_tokens)}</td><td class="num">${full(row.total_with_cached_tokens)}</td><td class="num">${money(row.cost_usd)}</td><td class="num">${full(row.sessions)}</td></tr>`).join("") || '<tr><td colspan="8" class="empty">No usage in this range.</td></tr>'}
             </tbody>
@@ -1206,6 +1248,21 @@ function bindTableView(data) {
       if (button.dataset.usagePage === "daily") dailyUsagePage = page;
       else modelUsagePage = page;
       updateTableView(data);
+    });
+  });
+
+  document.querySelectorAll("[data-table-sort]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const { tableSort, sortKey, defaultDirection } = button.dataset;
+      if (tableSort === "daily") {
+        dailyTableSort = nextTableSort(dailyTableSort, sortKey, defaultDirection);
+        dailyUsagePage = 1;
+      } else {
+        modelTableSort = nextTableSort(modelTableSort, sortKey, defaultDirection);
+        modelUsagePage = 1;
+      }
+      updateTableView(data);
+      document.querySelector(`[data-table-sort="${tableSort}"][data-sort-key="${sortKey}"]`)?.focus();
     });
   });
 

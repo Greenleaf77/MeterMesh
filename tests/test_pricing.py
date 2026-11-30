@@ -1,0 +1,381 @@
+import errno
+import gzip
+import io
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import dashboard_api
+from unibase import Unibase
+
+
+MODELS = {"gpt-5.5": {"input_cost_per_token": 0.009}}
+INVALID_CATALOGS = (
+    [], {}, {"model": None},
+    {"model": {"input_cost_per_token": "unknown"}},
+    {"model": {"output_cost_per_token": "NaN"}},
+    {"model": {"cache_read_input_token_cost": -1}},
+)
+
+
+def response(models=MODELS, *, encoding=""):
+    body = json.dumps(models).encode("utf-8")
+    stream = io.BytesIO(gzip.compress(body) if "gzip" in encoding.lower() else body)
+    stream.headers = HTTPMessage()
+    if encoding:
+        stream.headers["Content-Encoding"] = encoding
+    return stream
+
+
+class PricingTests(unittest.TestCase):
+    def setUp(self):
+        dashboard_api.PRICING_CACHE.clear()
+        dashboard_api.PRICING_DISK_CACHE_PATH = None
+        dashboard_api.USAGE_RESPONSE_CACHE.clear()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.cache_path = Path(directory.name) / "pricing-cache.json"
+        self.clock = 100.0
+        clock_patch = patch.object(dashboard_api.time, "monotonic", lambda: self.clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        network_patch = patch.object(dashboard_api, "urlopen")
+        self.fetch = network_patch.start()
+        self.addCleanup(network_patch.stop)
+
+    def tearDown(self):
+        dashboard_api.PRICING_CACHE.clear()
+        dashboard_api.PRICING_DISK_CACHE_PATH = None
+        dashboard_api.USAGE_RESPONSE_CACHE.clear()
+
+    def test_loads_gzip_and_plain_json_with_the_pricing_request_headers(self):
+        for encoding in ("GZip", ""):
+            with self.subTest(encoding=encoding):
+                dashboard_api.PRICING_CACHE.clear()
+                self.fetch.reset_mock()
+                self.fetch.return_value = response(encoding=encoding)
+
+                pricing = dashboard_api.load_pricing()
+
+                self.assertEqual(pricing["source"], "LiteLLM live")
+                self.assertEqual(pricing["models"], MODELS)
+                self.assertIsNone(pricing["error"])
+                self.fetch.assert_called_once()
+                request, = self.fetch.call_args.args
+                headers = {name.lower(): value for name, value in request.header_items()}
+                self.assertEqual(headers["accept-encoding"], "gzip")
+                self.assertEqual(headers["user-agent"], "MeterMesh/2.4")
+                self.assertEqual(self.fetch.call_args.kwargs["timeout"], 8.0)
+                self.assertEqual(self.fetch.call_args.kwargs["timeout"], dashboard_api.PRICING_TIMEOUT_SECONDS)
+
+    def test_corrupt_gzip_is_a_failed_refresh(self):
+        stream = response()
+        stream.headers["Content-Encoding"] = "gzip"
+        self.fetch.return_value = stream
+
+        pricing = dashboard_api.load_pricing()
+
+        self.assertEqual(pricing["source"], "bundled fallback")
+        self.assertEqual(pricing["error"], "BadGzipFile")
+
+    def test_fallback_retries_and_recovers_30_seconds_after_failure(self):
+        def fail_then_recover(*args, **kwargs):
+            if self.fetch.call_count == 1:
+                self.clock += 8
+                raise TimeoutError
+            return response()
+
+        self.fetch.side_effect = fail_then_recover
+        fallback = dashboard_api.load_pricing()
+        self.assertEqual(fallback["source"], "bundled fallback")
+        self.assertIs(fallback["models"], dashboard_api.FALLBACK_PRICING)
+        self.assertEqual(fallback["error"], "TimeoutError")
+
+        self.clock = 137.999
+        self.assertIs(dashboard_api.load_pricing(), fallback)
+        self.fetch.assert_called_once()
+
+        self.clock = 138
+        self.assertEqual(dashboard_api.load_pricing()["source"], "LiteLLM live")
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_live_catalog_stays_fresh_for_600_seconds_after_fetch(self):
+        def slow_fetch(*args, **kwargs):
+            self.clock += 8
+            return response()
+
+        self.fetch.side_effect = slow_fetch
+        live = dashboard_api.load_pricing()
+
+        self.clock = 707.999
+        self.assertIs(dashboard_api.load_pricing(), live)
+        self.fetch.assert_called_once()
+
+        self.clock = 708
+        self.assertEqual(dashboard_api.load_pricing()["source"], "LiteLLM live")
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_refresh_failures_keep_live_models_and_retry_after_30_seconds(self):
+        self.fetch.side_effect = [response(), TimeoutError(), OSError(), response()]
+        live = dashboard_api.load_pricing()
+        self.cache_path.write_text(json.dumps({"models": {"old-model": {}}}), encoding="utf-8")
+
+        self.clock = 700
+        cached = dashboard_api.load_pricing(self.cache_path)
+        self.assertEqual(cached["source"], "LiteLLM cached")
+        self.assertIs(cached["models"], live["models"])
+        self.assertEqual(cached["loaded_at"], live["loaded_at"])
+        self.assertEqual(cached["error"], "TimeoutError")
+
+        self.clock = 729.999
+        self.assertIs(dashboard_api.load_pricing(), cached)
+        self.assertEqual(self.fetch.call_count, 2)
+
+        self.clock = 730
+        still_cached = dashboard_api.load_pricing()
+        self.assertEqual(still_cached["source"], "LiteLLM cached")
+        self.assertIs(still_cached["models"], live["models"])
+        self.assertEqual(still_cached["loaded_at"], live["loaded_at"])
+        self.assertEqual(still_cached["error"], "OSError")
+
+        self.clock = 760
+        recovered = dashboard_api.load_pricing()
+        self.assertEqual(recovered["source"], "LiteLLM live")
+        self.assertIsNone(recovered["error"])
+
+    def test_live_catalog_persists_to_disk_and_survives_a_cold_start(self):
+        dashboard_api.PRICING_DISK_CACHE_PATH = self.cache_path.with_name("default-cache.json")
+        self.cache_path.write_text(json.dumps({
+            "url": dashboard_api.PRICING_URL,
+            "loaded_at": "previous",
+            "models": {"old-model": {}},
+        }), encoding="utf-8")
+        self.fetch.side_effect = [response(), TimeoutError()]
+
+        live = dashboard_api.load_pricing(self.cache_path)
+        self.assertEqual(json.loads(self.cache_path.read_text(encoding="utf-8")), {
+            "loaded_at": live["loaded_at"], "url": dashboard_api.PRICING_URL, "models": MODELS,
+        })
+        self.assertEqual(list(self.cache_path.parent.iterdir()), [self.cache_path])
+
+        dashboard_api.PRICING_CACHE.clear()
+        cached = dashboard_api.load_pricing(self.cache_path)
+        self.assertEqual(cached["source"], "LiteLLM cached")
+        self.assertEqual(cached["models"], MODELS)
+        self.assertEqual(cached["loaded_at"], live["loaded_at"])
+        self.assertEqual(cached["error"], "TimeoutError")
+
+    def test_disk_catalog_without_a_usable_timestamp_gets_a_fallback_timestamp(self):
+        self.fetch.side_effect = TimeoutError
+        for loaded_at in ([], "\ud800"):
+            with self.subTest(loaded_at=loaded_at):
+                dashboard_api.PRICING_CACHE.clear()
+                self.cache_path.write_text(json.dumps({"loaded_at": loaded_at, "models": MODELS}), encoding="utf-8")
+
+                pricing = dashboard_api.load_pricing(self.cache_path)
+
+                self.assertEqual(pricing["source"], "LiteLLM cached")
+                self.assertRegex(pricing["loaded_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+    def test_disk_catalog_from_a_different_url_uses_bundled_fallback(self):
+        self.cache_path.write_text(json.dumps({"url": "https://example.com/models", "models": MODELS}), encoding="utf-8")
+        self.fetch.side_effect = TimeoutError
+
+        pricing = dashboard_api.load_pricing(self.cache_path)
+
+        self.assertEqual(pricing["source"], "bundled fallback")
+        self.assertIs(pricing["models"], dashboard_api.FALLBACK_PRICING)
+
+    def test_invalid_live_catalogs_use_fallback_and_are_not_persisted(self):
+        for models in INVALID_CATALOGS:
+            with self.subTest(models=models):
+                dashboard_api.PRICING_CACHE.clear()
+                self.fetch.return_value = response(models)
+
+                pricing = dashboard_api.load_pricing(self.cache_path)
+
+                self.assertEqual(pricing["source"], "bundled fallback")
+                self.assertEqual(pricing["error"], "ValueError")
+                self.assertFalse(self.cache_path.exists())
+
+    def test_corrupt_disk_cache_uses_fallback(self):
+        contents = [b"not JSON", b"\xff", b"[]", b"{}"]
+        contents.extend(json.dumps({"models": models}).encode("utf-8") for models in INVALID_CATALOGS)
+        self.fetch.side_effect = TimeoutError
+        for data in contents:
+            with self.subTest(data=data):
+                dashboard_api.PRICING_CACHE.clear()
+                self.cache_path.write_bytes(data)
+
+                pricing = dashboard_api.load_pricing(self.cache_path)
+
+                self.assertEqual(pricing["source"], "bundled fallback")
+                self.assertIs(pricing["models"], dashboard_api.FALLBACK_PRICING)
+                self.assertEqual(pricing["error"], "TimeoutError")
+
+    def test_unwritable_disk_cache_does_not_interrupt_live_pricing(self):
+        previous = json.dumps({"url": dashboard_api.PRICING_URL, "models": {"previous": {}}})
+        self.cache_path.write_text(previous, encoding="utf-8")
+        self.fetch.return_value = response()
+
+        def refuse_replace(temp_path, target):
+            self.assertEqual(Path(temp_path).parent, self.cache_path.parent)
+            self.assertEqual(json.loads(Path(temp_path).read_text(encoding="utf-8"))["models"], MODELS)
+            self.assertEqual(target, self.cache_path)
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        with patch.object(dashboard_api.os, "replace", side_effect=refuse_replace) as replace:
+            pricing = dashboard_api.load_pricing(self.cache_path)
+        replace.assert_called_once()
+        self.assertEqual(pricing["source"], "LiteLLM live")
+        self.assertEqual(self.cache_path.read_text(encoding="utf-8"), previous)
+        self.assertEqual(list(self.cache_path.parent.iterdir()), [self.cache_path])
+
+    def test_live_pricing_does_not_overwrite_an_unrelated_database_at_the_cache_path(self):
+        Unibase(self.cache_path)
+        original = self.cache_path.read_bytes()
+        self.fetch.return_value = response()
+
+        pricing = dashboard_api.load_pricing(self.cache_path)
+
+        self.assertEqual(pricing["source"], "LiteLLM live")
+        self.assertEqual(self.cache_path.read_bytes(), original)
+
+    def test_first_cache_write_does_not_overwrite_a_database_that_appears_during_publication(self):
+        read_cache = dashboard_api._read_pricing_disk_cache
+        self.fetch.return_value = response()
+
+        def create_database_after_cache_lookup(path):
+            try:
+                return read_cache(path)
+            except FileNotFoundError:
+                Unibase(path)
+                raise
+
+        with patch.object(dashboard_api, "_read_pricing_disk_cache", side_effect=create_database_after_cache_lookup):
+            pricing = dashboard_api.load_pricing(self.cache_path)
+
+        self.assertEqual(pricing["source"], "LiteLLM live")
+        self.assertTrue(Unibase(self.cache_path, migrate=False).integrity_check())
+        self.assertEqual(list(self.cache_path.parent.glob(".pricing-cache.json.*")), [])
+
+    def test_concurrent_callers_share_one_network_refresh(self):
+        first_request = threading.Event()
+        second_caller = threading.Event()
+        release_request = threading.Event()
+        lock = threading.Lock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if lock.locked():
+                    second_caller.set()
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        def fetch(*args, **kwargs):
+            if first_request.is_set():
+                second_caller.set()
+            else:
+                first_request.set()
+                if not release_request.wait(timeout=5):
+                    raise TimeoutError("The test did not release the first fetch")
+            return response()
+
+        self.fetch.side_effect = fetch
+        with patch.object(dashboard_api, "PRICING_CACHE_LOCK", ObservedLock(), create=True):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(dashboard_api.load_pricing)
+                try:
+                    self.assertTrue(first_request.wait(timeout=5))
+                    second = executor.submit(dashboard_api.load_pricing)
+                    self.assertTrue(second_caller.wait(timeout=5))
+                finally:
+                    release_request.set()
+                first_result = first.result(timeout=5)
+                second_result = second.result(timeout=5)
+
+        self.fetch.assert_called_once()
+        self.assertIs(first_result, second_result)
+        self.assertEqual(first_result["source"], "LiteLLM live")
+
+    def test_usage_cache_reports_each_failed_refresh(self):
+        handler = self.usage_handler()
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        self.fetch.side_effect = [response(), TimeoutError(), OSError()]
+
+        live = dashboard_api.load_pricing()
+        self.clock = 699
+        self.assertEqual(handler.usage_payload(filters)["pricing"]["source"], "LiteLLM live")
+
+        self.clock = 700
+        stale = handler.usage_payload(filters)["pricing"]
+        self.assertEqual(stale["source"], "LiteLLM cached")
+        self.assertEqual(stale["loaded_at"], live["loaded_at"])
+        self.assertEqual(stale["error"], "TimeoutError")
+
+        self.clock = 729.5
+        self.assertEqual(handler.usage_payload(filters)["pricing"]["error"], "TimeoutError")
+        # Prime a fresh usage response with the same source and timestamp as the next failed refresh.
+        dashboard_api.USAGE_RESPONSE_CACHE.clear()
+        self.assertEqual(handler.usage_payload(filters)["pricing"]["error"], "TimeoutError")
+
+        self.clock = 730
+        still_stale = handler.usage_payload(filters)["pricing"]
+        self.assertEqual(still_stale["source"], "LiteLLM cached")
+        self.assertEqual(still_stale["loaded_at"], live["loaded_at"])
+        self.assertEqual(still_stale["error"], "OSError")
+
+    def test_startup_warms_pricing_and_request_recovery_persists_it(self):
+        handler = self.usage_handler()
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        self.fetch.side_effect = [TimeoutError(), response(), TimeoutError()]
+        startup = Mock()
+
+        class StartupHandler(dashboard_api.DashboardHandler):
+            pass
+
+        def warmup():
+            startup.server.assert_called_once()
+            self.assertEqual(dashboard_api.PRICING_DISK_CACHE_PATH, self.cache_path)
+            self.assertEqual(dashboard_api.load_pricing()["source"], "bundled fallback")
+
+        def serve():
+            startup.thread.return_value.start.assert_called_once_with()
+            self.clock = 130
+            self.assertEqual(handler.usage_payload(filters)["pricing"]["source"], "LiteLLM live")
+
+        startup.thread.return_value.start.side_effect = warmup
+        startup.server.return_value.serve_forever.side_effect = serve
+        with (
+            patch.object(sys, "argv", ["dashboard_api.py", "--unibase-db", str(handler.unibase_path), "--port", "0"]),
+            patch.object(dashboard_api, "DashboardHandler", StartupHandler),
+            patch.object(dashboard_api, "ThreadingHTTPServer", startup.server),
+            patch.object(dashboard_api.threading, "Thread", startup.thread),
+            patch.object(dashboard_api, "bootstrap_unibase"),
+            patch.object(dashboard_api, "schedule_enabled_sources_refresh"),
+            patch.object(dashboard_api, "start_source_refresh_scheduler"),
+        ):
+            dashboard_api.main()
+
+        startup.thread.assert_called_once_with(
+            target=dashboard_api.load_pricing, name="metermesh-pricing-warmup", daemon=True,
+        )
+        startup.server.return_value.serve_forever.assert_called_once_with()
+        dashboard_api.PRICING_CACHE.clear()
+        offline = dashboard_api.load_pricing()
+        self.assertEqual(offline["source"], "LiteLLM cached")
+        self.assertEqual(offline["models"], MODELS)
+
+    def usage_handler(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.cache_path.with_name("unibase.sqlite3")
+        Unibase(handler.unibase_path)
+        return handler

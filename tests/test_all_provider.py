@@ -376,6 +376,24 @@ class AllProviderTests(unittest.TestCase):
         self.assertEqual(after["pricing"]["loaded_at"], "later")
         self.assertGreater(after["cost"]["estimated"], before["cost"]["estimated"])
 
+    def test_usage_cache_expires_when_only_the_pricing_source_changes(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        filters = handler.filters_from_query("range=all&chart_range=all")
+        initial_pricing = {**self.pricing, "source": "LiteLLM cached"}
+        live_pricing = {
+            **initial_pricing,
+            "source": "LiteLLM live",
+            "models": {"gpt-5.5": {"input_cost_per_token": 0.1}},
+        }
+        with patch.object(dashboard_api, "load_pricing", side_effect=[initial_pricing, live_pricing]):
+            before = handler.usage_payload(filters)
+            after = handler.usage_payload(filters)
+
+        self.assertEqual(before["pricing"]["loaded_at"], after["pricing"]["loaded_at"])
+        self.assertEqual(after["pricing"]["source"], "LiteLLM live")
+        self.assertGreater(after["cost"]["estimated"], before["cost"]["estimated"])
+
     def test_usage_cache_expires_at_local_midnight(self):
         handler = object.__new__(dashboard_api.DashboardHandler)
         handler.unibase_path = self.path
@@ -455,6 +473,24 @@ class AllProviderTests(unittest.TestCase):
             with self.subTest(model=model):
                 entry = dashboard_api.FALLBACK_PRICING.get(model, {})
                 self.assertEqual(tuple(entry.get(field) for field in fields), expected)
+
+    def test_new_fallback_models_price_input_output_and_both_cache_buckets(self):
+        pricing = {**self.pricing, "models": {}}
+        event = {
+            "input_tokens": 100, "output_tokens": 10, "cached_input_tokens": 50,
+            "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30,
+        }
+        expected_costs = {
+            "gpt-6-luna": 0.0000178,
+            "gpt-6.1-terra": 0.0001765,
+            "claude-opus-4-6": 0.00089,
+            "claude-haiku-4-5-20251001": 0.000178,
+        }
+        for model, expected_cost in expected_costs.items():
+            with self.subTest(model=model):
+                cost, missing = dashboard_api.token_cost_usd({**event, "model": model}, pricing)
+                self.assertIsNone(missing)
+                self.assertAlmostEqual(cost, expected_cost, places=12)
 
     def test_cache_alias_does_not_double_count(self):
         data = self.load("all")

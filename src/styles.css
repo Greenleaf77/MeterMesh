@@ -864,6 +864,48 @@ h2.section-title {
   background: color-mix(in srgb, var(--graphite-raised) 52%, var(--surface-inset));
 }
 
+.table-sort-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+th.num .table-sort-trigger {
+  justify-content: flex-end;
+}
+
+.table-sort-indicator {
+  flex: none;
+  width: 1em;
+  text-align: center;
+  opacity: 0.55;
+}
+
+.table-sort-trigger:hover .table-sort-indicator,
+.table-sort-trigger:focus-visible .table-sort-indicator {
+  opacity: 1;
+}
+
+.table-sort-trigger.is-sorted .table-sort-indicator {
+  color: var(--lime);
+  opacity: 1;
+}
+
+.table-sort-trigger:focus-visible {
+  outline: 2px solid var(--lime);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .usage-data-table tbody tr:last-child td {
   border-bottom-color: transparent;
 }

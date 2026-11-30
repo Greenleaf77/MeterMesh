@@ -124,6 +124,37 @@ class TokenTelemetryTests(unittest.TestCase):
         self.assertFalse(handler.filters_from_query("")["include_diagnostics"])
         self.assertTrue(handler.filters_from_query("include_diagnostics=1")["include_diagnostics"])
 
+    def test_legacy_usage_ranks_models_including_cached_tokens(self):
+        data = self._load_legacy_usage_with_cache()
+
+        self.assertEqual([row["model"] for row in data["models"]], ["gpt-5.5", "gpt-5.4"])
+        self.assertEqual(data["favorite_model"], "gpt-5.5")
+
+    def test_server_rendered_share_is_based_on_total_including_cache(self):
+        html = dashboard_api.render_dashboard(self._load_legacy_usage_with_cache())
+        model_table = html.split("<h2>Models</h2>", 1)[1].split("</table>", 1)[0]
+
+        self.assertRegex(model_table, r'<td>gpt-5\.5</td>(?:\s*<td class="num">[^<]+</td>){7}\s*<td class="num">60\.0%</td>')
+        self.assertRegex(model_table, r'<td>gpt-5\.4</td>(?:\s*<td class="num">[^<]+</td>){7}\s*<td class="num">40\.0%</td>')
+
+    def _load_legacy_usage_with_cache(self):
+        events = [
+            dashboard_api.usage_event(
+                "t1", "gpt-5.4", "2026-07-15T10:00:00Z", usage(70, 0, 10), "exact", "usage_update"
+            ),
+            dashboard_api.usage_event(
+                "t2", "gpt-5.5", "2026-07-15T11:00:00Z", usage(110, 100, 10), "exact", "usage_update"
+            ),
+        ]
+        pricing = {
+            "source": "bundled fallback", "url": "", "loaded_at": "now",
+            "models": {}, "fallback": dashboard_api.FALLBACK_PRICING, "error": None,
+        }
+        with patch.object(
+            dashboard_api, "scan_token_telemetry", return_value={"usage_events": events, "token_events": []}
+        ), patch.object(dashboard_api, "load_pricing", return_value=pricing):
+            return dashboard_api.load_usage(Path("unused.sqlite"), "all", chart_range="all")
+
     def test_chart_aggregates_tokens_with_and_without_cached_input(self):
         filters = dashboard_api.resolve_chart_range("30d", None, None, False)
         filters["start_day"] = "2026-07-15"
