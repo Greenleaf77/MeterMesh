@@ -6,6 +6,7 @@
 - Upgraded metric sparklines to smooth vertical SVG gradient fills and eliminated x-axis end-label overlap on `Tokens over time` and `Active time` charts.
 - Widened desktop layout balance and refined `Models` and `Daily Breakdown` table typography and single-line model names so all columns display cleanly without horizontal clipping on wide screens.
 - Updated the README screenshot for `2.4.2` showing the `All` scope with `Tokens over time` and `Models` active and all table columns visible.
+- Attributed model-less Antigravity `CHECKPOINT` usage records to the session's active model instead of `(unknown)` (with `PARSER_VERSION = 2` so existing Unibase indexes reimport affected transcripts automatically).
 
 ## 2.4.1 - 2026-11-30
 

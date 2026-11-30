@@ -22,7 +22,7 @@ from unibase import (
 )
 
 
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|minimal|max)$", re.IGNORECASE)
 
 
@@ -95,7 +95,37 @@ def _token_count(value: object) -> int:
     return count if 0 <= count < 2**63 else 0
 
 
-def parse_unibase_event(item: object, conversation_id: str) -> dict | None:
+def _normalized_item_model(item: object) -> str:
+    if not isinstance(item, dict):
+        return ""
+    model_value = item.get("model")
+    return normalize_antigravity_model(model_value.strip()) if isinstance(model_value, str) else ""
+
+
+def _last_model_in_prefix(path: Path, limit_offset: int) -> str | None:
+    if limit_offset <= 0:
+        return None
+    last_model: str | None = None
+    with path.open("rb") as handle:
+        pos = 0
+        while pos < limit_offset:
+            line = handle.readline(limit_offset - pos)
+            if not line or not line.endswith(b"\n"):
+                break
+            pos += len(line)
+            try:
+                item = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            model = _normalized_item_model(item)
+            if model:
+                last_model = model
+    return last_model
+
+
+def parse_unibase_event(
+    item: object, conversation_id: str, *, fallback_model: str | None = None,
+) -> dict | None:
     """Extract accounting fields while discarding transcript text and raw IDs."""
     if not isinstance(item, dict):
         return None
@@ -110,8 +140,9 @@ def parse_unibase_event(item: object, conversation_id: str) -> dict | None:
     if not any((input_tokens, cache_read_tokens, cache_write_tokens, output_tokens)):
         return None
 
-    model_value = item.get("model")
-    model = normalize_antigravity_model(model_value.strip()) if isinstance(model_value, str) else ""
+    model = _normalized_item_model(item)
+    if not model and isinstance(fallback_model, str):
+        model = normalize_antigravity_model(fallback_model.strip())
     model = model or "(unknown)"
     native_provider_id = "antigravity"
     for prefix, provider in (("gemini", "google"), ("claude", "anthropic"), ("gpt", "openai")):
@@ -222,6 +253,9 @@ def import_antigravity_source(
 
                         # Only checkpoint newline-terminated records in this size
                         # snapshot; concurrent appends can be picked up next scan.
+                        initial_offset = offset
+                        last_model: str | None = None
+                        prefix_model_checked = False
                         while offset < stat.st_size:
                             line = handle.readline(stat.st_size - offset)
                             if not line.endswith(b"\n"):
@@ -232,7 +266,21 @@ def import_antigravity_source(
                                 item = json.loads(line)
                             except (ValueError, RecursionError):
                                 continue
-                            event = parse_unibase_event(item, conversation_id)
+                            item_model = _normalized_item_model(item)
+                            if item_model:
+                                last_model = item_model
+                            event = parse_unibase_event(item, conversation_id, fallback_model=last_model)
+                            if (
+                                event is not None
+                                and event["model"] == "(unknown)"
+                                and last_model is None
+                                and initial_offset > 0
+                                and not prefix_model_checked
+                            ):
+                                prefix_model_checked = True
+                                last_model = _last_model_in_prefix(path, initial_offset)
+                                if last_model:
+                                    event = parse_unibase_event(item, conversation_id, fallback_model=last_model)
                             if event is not None:
                                 events.append(event)
 
