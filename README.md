@@ -2,7 +2,7 @@
 
 MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, OpenCode, and Antigravity. It incrementally imports usage metadata into one app-owned SQLite index named **Unibase**, deduplicates overlapping live and backup sources, and serves Usage, Requests, and Data Health from committed SQL projections.
 
-![MeterMesh 2.2.0 dashboard showing the All provider scope and Data Health](docs/screenshot-v2.2.0.png)
+![MeterMesh 2.4.2 dashboard showing the All provider scope, Tokens over time, and Models](docs/screenshot-v2.4.2.png)
 
 ## Highlights
 

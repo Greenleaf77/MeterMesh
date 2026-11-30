@@ -294,6 +294,36 @@ class AntigravityUsageTests(unittest.TestCase):
                 antigravity_usage.import_antigravity_source(self.db, no_extras)
         self.assertEqual(self.active_input_tokens(), {1, 2, 3})
 
+    def test_checkpoint_without_model_inherits_session_model_on_full_and_incremental_scans(self):
+        checkpoint = {
+            "step_index": 5,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "created_at": "2026-11-29T08:30:00Z",
+            "input_tokens": 8819,
+            "cache_read_tokens": 509765,
+            "output_tokens": 3034,
+        }
+        path = write_transcript(
+            self.root, "checkpoint-session",
+            usage(4, model="gemini-4-neon-high", input_tokens=100),
+            checkpoint,
+        )
+        self.assertEqual(self.import_source()["events"], 2)
+        rows = sorted(self.db.active_event_rows("antigravity"), key=lambda row: row["input_tokens"])
+        self.assertEqual([row["model"] for row in rows], ["gemini-4-neon", "gemini-4-neon"])
+        self.assertEqual([row["native_provider_id"] for row in rows], ["google", "google"])
+
+        # Incremental append of another model-less checkpoint reuses the prefix session model.
+        appended_checkpoint = {**checkpoint, "step_index": 6, "input_tokens": 200}
+        with path.open("ab") as handle:
+            handle.write(json_line(appended_checkpoint))
+        self.assertEqual(self.import_source()["processed_records"], 1)
+        rows = sorted(self.db.active_event_rows("antigravity"), key=lambda row: row["input_tokens"])
+        self.assertEqual([row["model"] for row in rows], ["gemini-4-neon", "gemini-4-neon", "gemini-4-neon"])
+        self.assertEqual([row["native_provider_id"] for row in rows], ["google", "google", "google"])
+
     def test_data_directory_override_is_expanduser_aware(self):
         with patch.object(Path, "home", return_value=self.home):
             self.assertEqual(antigravity_usage.resolve_antigravity_dir(environ={}), self.home / ".gemini" / "antigravity")
