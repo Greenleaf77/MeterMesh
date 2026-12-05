@@ -1,6 +1,7 @@
 import "./styles.css";
 import { isWrappedAvailable, isWrappedSyncing, WRAPPED_YEAR } from "./wrapped/config.js";
 import { compactNumber, formatDuration } from "./format.js";
+import { cardToBlob, captureCardsAsZip, captureCardsAsPdf, downloadBlob, sanitizeExportName } from "./png-export.js";
 import { activityMaxSeconds, activityTicks, chartBarSizing, chartHeightPercent } from "./chart-scale.js";
 import { chartColorMap, modelColorForSlot } from "./chart-colors.js";
 import { normalizeProvider, providerOptions, shouldFallbackUnavailableProvider, visibleProviderOptions } from "./provider-state.js";
@@ -23,6 +24,11 @@ const modelNameTooltip = document.createElement("div");
 modelNameTooltip.className = "heat-tooltip model-name-tooltip";
 modelNameTooltip.setAttribute("role", "tooltip");
 document.body.appendChild(modelNameTooltip);
+const exportStatus = document.createElement("div");
+exportStatus.id = "export-status";
+exportStatus.setAttribute("role", "status");
+exportStatus.setAttribute("aria-live", "polite");
+document.body.appendChild(exportStatus);
 
 const rangeOptions = [
   { value: "all", label: "All" },
@@ -105,6 +111,7 @@ const iconPaths = {
   database: '<rect x="4" y="4" width="16" height="16" rx="2"/><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><circle cx="8" cy="6.5" r=".8"/><circle cx="8" cy="12" r=".8"/><circle cx="8" cy="18" r=".8"/><line x1="11" y1="6.5" x2="17" y2="6.5"/><line x1="11" y1="12" x2="17" y2="12"/><line x1="11" y1="18" x2="17" y2="18"/>',
   settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6V21h-4v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H3v-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3h4v.1a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.1v4H21a1.7 1.7 0 0 0-1.6 1Z"/>',
   refresh: '<path d="M20 6v5h-5"/><path d="M18.2 9A7 7 0 1 0 19 15"/>',
+  download: '<path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>',
   info: '<circle cx="12" cy="12" r="9"/><line x1="12" y1="10.5" x2="12" y2="16"/><circle cx="12" cy="7.5" r=".7"/>',
   usage: '<polyline points="3 13 7 13 9.5 6 14 18 16.5 11 21 11"/>',
   models: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/><line x1="10" y1="7" x2="14" y2="7"/><line x1="7" y1="10" x2="7" y2="14"/><line x1="17" y1="10" x2="17" y2="14"/>'
@@ -186,6 +193,107 @@ let resetConfirmation = "";
 let operationPollTimer = null;
 let manualRefreshPending = false;
 let pendingSourceSyncConflict = null;
+let exportMenuOpen = false;
+let dashboardExportController = null;
+let dashboardExportBusy = false;
+let exportStatusMessage = "";
+
+function exportCardAttributes(name, title) {
+  return `data-export-card="${escapeHtml(name)}" data-export-title="${escapeHtml(title)}"`;
+}
+
+function exportPngButton(title) {
+  return `<button class="card-export-btn" type="button" data-export-png data-export-hide aria-label="Save ${escapeHtml(title)} as PNG" title="Save PNG">${icon("download")}</button>`;
+}
+
+function setExportMenu(open, returnFocus = false) {
+  exportMenuOpen = open;
+  const trigger = document.querySelector("#export-trigger");
+  const menu = document.querySelector("#export-menu");
+  trigger?.setAttribute("aria-expanded", String(open));
+  if (menu) menu.hidden = !open;
+  if (returnFocus) trigger?.focus();
+}
+
+function updateDashboardExportStatus(message) {
+  exportStatusMessage = message;
+  exportStatus.textContent = exportStatusMessage;
+  exportStatus.dataset.busy = String(dashboardExportBusy);
+  for (const button of app.querySelectorAll("[data-export-png], [data-export-zip], [data-export-pdf]")) {
+    button.setAttribute("aria-disabled", String(dashboardExportBusy));
+  }
+}
+
+function abortDashboardExport() {
+  if (!dashboardExportController) return;
+  dashboardExportController.abort();
+  dashboardExportController = null;
+  dashboardExportBusy = false;
+  updateDashboardExportStatus("Export canceled because the dashboard changed.");
+}
+
+async function runDashboardExport(format, card) {
+  if (dashboardExportBusy || !currentData) return;
+  const data = currentData;
+  const provider = sanitizeExportName(data.provider || "all");
+  const providerLabel = data.provider_label || providerOptions.find((option) => option.value === provider)?.label || "All";
+  const range = sanitizeExportName(data.range || "all");
+  const heading = `MeterMesh - ${providerLabel} - ${describeRange(data)}`;
+  const cards = Array.from(card ? [card] : app.querySelectorAll("[data-export-card]"), (element) => ({
+    element, name: element.dataset.exportCard, title: element.dataset.exportTitle
+  }));
+  const controller = new AbortController();
+  const { signal } = controller;
+  const options = { signal };
+  const type = format.toUpperCase();
+  dashboardExportController = controller;
+  dashboardExportBusy = true;
+  updateDashboardExportStatus(`Preparing ${type}…`);
+  let message;
+  try {
+    const blob = format === "png" ? await cardToBlob(cards[0].element, options)
+      : format === "zip" ? await captureCardsAsZip(cards, options)
+        : await captureCardsAsPdf(cards, heading, options);
+    if (dashboardExportController !== controller || signal.aborted) return;
+    const filename = `metermesh-${provider}-${range}${card ? `-${sanitizeExportName(cards[0].name)}` : ""}.${format}`;
+    downloadBlob(blob, filename);
+    message = `${type} saved.`;
+  } catch {
+    message = `Could not save ${type}. Try again.`;
+  } finally {
+    if (dashboardExportController === controller) {
+      dashboardExportController = null;
+      dashboardExportBusy = false;
+      updateDashboardExportStatus(message);
+    }
+  }
+}
+
+app.addEventListener("click", (event) => {
+  if (event.target.closest("#export-trigger")) {
+    setExportMenu(!exportMenuOpen);
+    return;
+  }
+  const action = event.target.closest("[data-export-png], [data-export-zip], [data-export-pdf]");
+  if (!action || dashboardExportBusy) return;
+  if (action.closest("[data-export-png]")) {
+    const card = action.closest("[data-export-card]");
+    if (card) void runDashboardExport("png", card);
+    return;
+  }
+  setExportMenu(false, true);
+  void runDashboardExport(action.closest("[data-export-zip]") ? "zip" : "pdf");
+});
+
+document.addEventListener("click", (event) => {
+  if (exportMenuOpen && !event.target.closest("#export-trigger, #export-menu")) setExportMenu(false);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !exportMenuOpen) return;
+  event.preventDefault();
+  setExportMenu(false, true);
+});
 
 const numberFormatter = new Intl.NumberFormat("en-US");
 const percentageFormatter = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -521,17 +629,18 @@ function renderVisualizationPanel(data, heat, months, heatColumns) {
     tokens: "Tokens over time",
     activity: "Active time"
   }[activeVisualization];
+  const exportName = { heatmap: "activity-heatmap", tokens: "tokens-over-time", activity: "active-time" }[activeVisualization];
   const note = activityMode
     ? `Showing ${escapeHtml(describeChartRange(data.chart))} · ${full(data.activity?.idle_timeout_minutes || 10)}-minute inactivity timeout · all models combined${workdaysOnly ? " · Workdays only · non-working days are dimmed and excluded from totals" : ""}`
     : `Showing ${escapeHtml(describeChartRange(data.chart))} · ${accountingLabel}`;
   return `
-    <div class="daily-visualization">
+    <div class="daily-visualization" ${exportCardAttributes(exportName, title)}>
       <div class="viz-header">
         <div>
           <div class="section-title">
             <span class="section-icon tone-cyan">${icon("usage")}</span>
             <div>
-              <h2>${title}</h2>
+              <div class="export-card-heading"><h2>${title}</h2>${exportPngButton(title)}</div>
               <div class="viz-note">${note}</div>
             </div>
           </div>
@@ -554,7 +663,7 @@ function renderVisualizationPanel(data, heat, months, heatColumns) {
         </div>
       </div>
       ${chartCustomRangeOpen ? `
-        <dialog class="custom-range-dialog" id="chart-range-dialog" aria-labelledby="chart-range-title">
+        <dialog class="custom-range-dialog" id="chart-range-dialog" aria-labelledby="chart-range-title" data-export-hide data-export-collapse>
           <form class="custom-range" id="chart-range-form">
             <div class="custom-range-heading">
               <strong id="chart-range-title">Custom visualization range</strong>
@@ -972,6 +1081,9 @@ function renderUsageTables(data) {
     else rightPanelContent = renderDiagnosticsLoading();
   }
   if (activeTableView === "requests") rightPanelContent = renderRequestsState();
+  const [detailsName, detailsTitle] = {
+    usage: ["models", "Models"], requests: ["requests", "Requests"], diagnostics: ["data-health", "Data Health"]
+  }[activeTableView];
   return `
     <div class="tables">
       <section class="usage-table-panel daily-usage-panel" data-table-panel="daily">
@@ -982,8 +1094,8 @@ function renderUsageTables(data) {
           </nav>
         </header>
         ${renderVisualizationPanel(data, heat, months, heatColumns)}
-        <div class="usage-table-block">
-          <h3>Daily Breakdown</h3>
+        <div class="usage-table-block daily-breakdown" ${exportCardAttributes("daily-breakdown", "Daily Breakdown")}>
+          <div class="export-card-heading"><h3>Daily Breakdown</h3>${exportPngButton("Daily Breakdown")}</div>
           <div class="table-scroll">
           <table class="usage-data-table daily-usage-table">
             <thead><tr>${renderUsageTableHeaders(dailyUsageColumns, "daily", dailyTableSort)}</tr></thead>
@@ -997,7 +1109,7 @@ function renderUsageTables(data) {
         </div>
       </section>
 
-      <section class="usage-table-panel models-panel" data-table-panel="models">
+      <section class="usage-table-panel models-panel" data-table-panel="models" ${exportCardAttributes(detailsName, detailsTitle)}>
         <header class="usage-panel-heading workspace-panel-heading">
           <h2 class="section-title"><span class="section-icon tone-violet">${icon("models")}</span><span>Usage Details</span></h2>
           <nav class="segments workspace-panel-tabs" aria-label="Details view">
@@ -1005,6 +1117,7 @@ function renderUsageTables(data) {
             <button class="seg ${activeTableView === "requests" ? "active" : ""}" type="button" data-table-view="requests" aria-pressed="${activeTableView === "requests"}">Requests</button>
             ${supportsDiagnostics ? `<button class="seg ${activeTableView === "diagnostics" ? "active" : ""}" type="button" data-table-view="diagnostics" aria-pressed="${activeTableView === "diagnostics"}">Data Health</button>` : ""}
           </nav>
+          ${exportPngButton(detailsTitle)}
         </header>
         <div class="workspace-panel-content" id="right-panel-content">${rightPanelContent}</div>
       </section>
@@ -1243,6 +1356,7 @@ function cancelDiagnosticsRequest() {
 function updateTableView(data) {
   const container = document.querySelector("#table-view-container");
   if (!container) return;
+  abortDashboardExport();
   const heatmapPosition = heatmapScrollPosition();
   hideModelNameTooltip();
   container.innerHTML = renderTableView(data);
@@ -1986,7 +2100,10 @@ async function ensureDiagnostics(data, force = false) {
   diagnosticsTimer = window.setInterval(() => {
     if (activeTableView !== "diagnostics" || diagnosticsKey(currentData || data) !== key) return;
       const panel = document.querySelector("#right-panel-content");
-      if (panel) panel.innerHTML = renderDiagnosticsLoading(Math.floor((Date.now() - startedAt) / 1000));
+      if (panel) {
+        abortDashboardExport();
+        panel.innerHTML = renderDiagnosticsLoading(Math.floor((Date.now() - startedAt) / 1000));
+      }
   }, 1000);
 
   try {
@@ -2058,6 +2175,8 @@ function renderSparkline(values, label) {
 }
 
 function render(data) {
+  abortDashboardExport();
+  exportMenuOpen = false;
   const heatmapPosition = heatmapScrollPosition();
   hideModelNameTooltip();
   currentData = data;
@@ -2113,7 +2232,14 @@ function render(data) {
               ${wrappedSyncing ? 'disabled aria-busy="true" title="Waiting for database sync to finish…"' : `title="Open your ${WRAPPED_YEAR} Wrapped"`}>
               <span aria-hidden="true">✦</span> ${WRAPPED_YEAR} Wrapped${wrappedSyncing ? " · Syncing…" : ""}
             </button>` : ""}
-          <button class="settings-trigger" id="settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="${settingsOpen}">${icon("settings")}<span>Settings</span></button>
+          <div class="header-actions">
+            <button class="settings-trigger" id="export-trigger" type="button" aria-expanded="${exportMenuOpen}" aria-controls="export-menu">${icon("download")}<span>Export</span></button>
+            <div id="export-menu" class="export-menu" ${exportMenuOpen ? "" : "hidden"}>
+              <button type="button" data-export-zip>Download all as ZIP</button>
+              <button type="button" data-export-pdf>Save as PDF</button>
+            </div>
+            <button class="settings-trigger" id="settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="${settingsOpen}">${icon("settings")}<span>Settings</span></button>
+          </div>
         </div>
       </div>
     </header>
@@ -2142,6 +2268,7 @@ function render(data) {
 
     <div class="metric-hero-grid">
       ${metricCard({
+        exportName: "total-tokens",
         label: "Total tokens",
         value: compactNumber(totals.total_with_cached_tokens),
         iconName: "layers",
@@ -2151,6 +2278,7 @@ function render(data) {
         hero: true
       })}
       ${metricCard({
+        exportName: "api-estimate",
         label: "API estimate",
         value: money(totals.cost_usd),
         iconName: "coin",
@@ -2160,7 +2288,7 @@ function render(data) {
       })}
     </div>
 
-    <section class="metric-group metric-token-group" aria-labelledby="token-usage-title">
+    <section class="metric-group metric-token-group" aria-labelledby="token-usage-title" ${exportCardAttributes("token-usage", "Token usage")}>
       <div class="metric-group-heading">
         <div class="metric-group-title">
           <span class="metric-group-icon tone-violet">${icon("layers")}</span>
@@ -2169,6 +2297,7 @@ function render(data) {
         <div class="metric-group-summary">
           <span>${percentageFormatter.format(cacheShare)}% of total tokens were served from cache</span>
           <span class="metric-group-info" title="Cached input as a share of total tokens" aria-label="Cached input as a share of total tokens">${icon("info")}</span>
+          ${exportPngButton("Token usage")}
         </div>
       </div>
       <div class="group-metric-grid token-usage-grid">
@@ -2180,12 +2309,13 @@ function render(data) {
     </section>
 
     <div class="metric-secondary-row">
-      <section class="metric-group metric-activity-group" aria-labelledby="activity-title">
+      <section class="metric-group metric-activity-group" aria-labelledby="activity-title" ${exportCardAttributes("activity", "Activity")}>
         <div class="metric-group-heading">
           <div class="metric-group-title">
             <span class="metric-group-icon tone-violet">${icon("usage")}</span>
             <h2 id="activity-title">Activity</h2>
           </div>
+          ${exportPngButton("Activity")}
         </div>
         <div class="group-metric-grid activity-grid">
           ${groupMetricItem({ label: "Sessions", value: full(totals.sessions), iconName: "sessions", tone: "blue" })}
@@ -2196,12 +2326,13 @@ function render(data) {
         </div>
       </section>
 
-      <section class="metric-group metric-profile-group" aria-labelledby="usage-profile-title">
+      <section class="metric-group metric-profile-group" aria-labelledby="usage-profile-title" ${exportCardAttributes("usage-profile", "Usage profile")}>
         <div class="metric-group-heading">
           <div class="metric-group-title">
             <span class="metric-group-icon tone-violet">${icon("star")}</span>
             <h2 id="usage-profile-title">Usage profile</h2>
           </div>
+          ${exportPngButton("Usage profile")}
         </div>
         <div class="group-metric-grid usage-profile-grid">
           ${groupMetricItem({ label: "Favorite model", value: escapeHtml(truncateModelName(data.favorite_model)), iconName: "star", tone: "violet", compact: true })}
@@ -2513,16 +2644,18 @@ function providerLogo(provider, className = "") {
   return `<svg class="provider-logo ${className}" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="${path}"></path></svg>`;
 }
 
-function metricCard({ label, value, iconName, tone, note = "", series = [], hero = false }) {
+function metricCard({ label, value, iconName, tone, note = "", series = [], hero = false, exportName }) {
   const classes = ["metric-card", `metric-${tone}`, hero ? "metric-card-hero" : ""]
     .filter(Boolean)
     .join(" ");
   return `
-    <article class="${classes}">
+    <article class="${classes}" ${exportCardAttributes(exportName, label)}>
       <span class="metric-accent" aria-hidden="true"></span>
       <div class="metric-card-head">
         <div class="metric-label">${escapeHtml(label)}</div>
-        <span class="metric-icon">${icon(iconName)}</span>
+        <div class="export-card-heading">
+          <span class="metric-icon">${icon(iconName)}</span>${exportPngButton(label)}
+        </div>
       </div>
       <div class="metric-value">${value}</div>
       ${note ? `<div class="metric-note">${note}</div>` : ""}
@@ -2643,6 +2776,7 @@ function hideHeatTooltip() {
 }
 
 async function refresh({ background = false, startupAttempt = 0 } = {}) {
+  if (!background) abortDashboardExport();
   cancelDiagnosticsRequest();
   let fellBackToAll = false;
   try {
@@ -2655,6 +2789,7 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
     let data = await load(activeRange, startupAttempt > 0);
     if (shouldFallbackUnavailableProvider(activeProvider, data.available_providers)) {
       // Availability has changed. Drop scoped renders and fetch the new scope before showing its totals.
+      abortDashboardExport();
       fellBackToAll = true;
       invalidateDashboardCaches({ preserveRequests: true });
       currentData = null;
@@ -2695,6 +2830,7 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
       return refresh({ startupAttempt: startupAttempt + 1 });
     }
     if (background && currentData) return;
+    abortDashboardExport();
     customRangeOpen = false;
     chartCustomRangeOpen = false;
     document.documentElement.classList.remove("custom-range-modal-open");

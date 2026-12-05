@@ -1,4 +1,5 @@
 import { normalizeProvider } from "../provider-state.js";
+import { cardToBlob, captureCardsAsZip, captureCardsAsPdf, downloadBlob, sanitizeExportName } from "../png-export.js";
 import { mountWrappedBackground } from "./background.js";
 import { WRAPPED_ENABLED, WRAPPED_YEAR } from "./config.js";
 import { mountWrappedGlobe } from "./globe.js";
@@ -24,18 +25,24 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     <div class="ww-panel">
       <div class="ww-background" aria-hidden="true"></div>
       <div class="ww-chrome">
-        <nav class="ww-progress" aria-label="Story progress"></nav>
+        <nav class="ww-progress" aria-label="Story progress" data-export-hide data-export-collapse></nav>
         <div class="ww-topline">
           <span class="ww-chrome-label">MM / WRAPPED</span>
-          <button type="button" class="ww-close" data-wrapped-close aria-label="Close Wrapped" autofocus>×</button>
+          <div class="ww-export-actions" data-export-hide data-export-collapse>
+            <button type="button" data-wrapped-export-png data-export-hide data-export-collapse disabled>Save PNG</button>
+            <button type="button" data-wrapped-export-zip data-export-hide data-export-collapse aria-label="Download all slides as ZIP" disabled>ZIP</button>
+            <button type="button" data-wrapped-export-pdf data-export-hide data-export-collapse aria-label="Save all slides as PDF" disabled>PDF</button>
+          </div>
+          <button type="button" class="ww-close" data-wrapped-close data-export-hide data-export-collapse aria-label="Close Wrapped" autofocus>×</button>
+          <span class="ww-slide-export-status" role="status" aria-live="polite" data-export-hide data-export-collapse></span>
         </div>
       </div>
       <div class="ww-stage">
-        <button type="button" class="ww-zone ww-zone-prev" tabindex="-1" aria-hidden="true" data-wrapped-prev></button>
+        <button type="button" class="ww-zone ww-zone-prev" tabindex="-1" aria-hidden="true" data-wrapped-prev data-export-hide data-export-collapse></button>
         <div class="ww-content"></div>
-        <button type="button" class="ww-zone ww-zone-next" tabindex="-1" aria-hidden="true" data-wrapped-next></button>
+        <button type="button" class="ww-zone ww-zone-next" tabindex="-1" aria-hidden="true" data-wrapped-next data-export-hide data-export-collapse></button>
       </div>
-      <nav class="ww-navigation" aria-label="Story controls">
+      <nav class="ww-navigation" aria-label="Story controls" data-export-hide data-export-collapse>
         <button type="button" data-wrapped-prev><span aria-hidden="true">←</span> Prev</button>
         <span class="ww-position"></span>
         <button type="button" data-wrapped-next>Next <span aria-hidden="true">→</span></button>
@@ -53,6 +60,8 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   const previous = [...dialog.querySelectorAll("[data-wrapped-prev]")];
   const next = [...dialog.querySelectorAll("[data-wrapped-next]")];
   const position = dialog.querySelector(".ww-position");
+  const exportActions = dialog.querySelector(".ww-export-actions");
+  const exportMessage = dialog.querySelector(".ww-slide-export-status");
   const payloads = new Map();
   let payload;
   let fetchController;
@@ -68,6 +77,29 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   let index = 0;
   let slides = [];
   let background;
+  let wrappedExportJob;
+
+  function syncExportButtons() {
+    const unavailable = status !== "ready" || !payload?.meta?.has_data || Boolean(pricingRequest);
+    const busy = Boolean(wrappedExportJob);
+    for (const button of exportActions.querySelectorAll("button")) {
+      button.disabled = unavailable;
+      if (busy && !unavailable) {
+        button.setAttribute("aria-disabled", "true");
+        button.setAttribute("aria-busy", "true");
+      } else {
+        button.removeAttribute("aria-disabled");
+        button.removeAttribute("aria-busy");
+      }
+    }
+  }
+
+  function cancelWrappedExport() {
+    if (!wrappedExportJob) return;
+    wrappedExportJob.controller.abort();
+    wrappedExportJob = null;
+    if (dialog.open) exportMessage.textContent = "Export canceled.";
+  }
 
   function clearSlide() {
     slideLifetime?.abort();
@@ -103,6 +135,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
 
   function render({ focusSlide = false, keepScopeFocus = false } = {}) {
     clearSlide();
+    syncExportButtons();
     slideLifetime = new AbortController();
     slides = buildWrappedSlides(payload, {
       provider, scope, status, pricingPending: Boolean(pricingRequest), pricingError, pricingRefreshed
@@ -154,6 +187,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
 
   async function retryPricing() {
     if (pricingRequest) return;
+    cancelWrappedExport();
     const request = new AbortController();
     pricingRequest = request;
     pricingError = null;
@@ -206,6 +240,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   }
 
   async function load(nextScope, focusScope = false) {
+    cancelWrappedExport();
     cancelPricingRetry();
     pricingError = "";
     pricingRefreshed = false;
@@ -267,7 +302,122 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     }
   }
 
+  function mountExportSlide(slide, snapshotPayload, width, assertCurrent) {
+    assertCurrent();
+    const host = document.createElement("div");
+    host.className = "ww-dialog ww-export-host";
+    host.setAttribute("aria-hidden", "true");
+    host.inert = true;
+    host.innerHTML = `
+      <div class="ww-panel ww-export-panel">
+        <div class="ww-background" aria-hidden="true"></div>
+        <div class="ww-stage"><div class="ww-content">
+          <section class="ww-slide ww-slide-${slide.id}">${slide.html}</section>
+        </div></div>
+      </div>`;
+    const element = host.querySelector(".ww-panel");
+    element.style.width = `${width}px`;
+    element.style.minHeight = `${width * 16 / 9}px`;
+    document.body.append(host);
+    let exportBackground;
+    let exportGlobe;
+    function dispose() {
+      exportGlobe?.destroy();
+      exportBackground?.destroy();
+      for (const canvas of host.querySelectorAll("canvas")) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      host.remove();
+    }
+    try {
+      const backgroundHost = host.querySelector(".ww-background");
+      exportBackground = mountWrappedBackground(backgroundHost, true);
+      const globeCanvas = host.querySelector("[data-wrapped-globe]");
+      if (globeCanvas) {
+        exportGlobe = mountWrappedGlobe(globeCanvas, snapshotPayload.twin, true);
+        if (!exportGlobe) throw new Error("Could not draw the Wrapped globe.");
+      }
+      const poster = host.querySelector("[data-wrapped-poster]");
+      if (poster && !drawShareCard(poster, snapshotPayload.summary)) throw new Error("Could not draw the Wrapped poster.");
+      function beforeCanvasRead(canvas) {
+        if (canvas.parentElement === backgroundHost && !exportBackground.renderStatic(slide.palette)) {
+          throw new Error("Could not draw the Wrapped background.");
+        }
+        if (canvas === globeCanvas) exportGlobe.renderStatic();
+      }
+      return { element, beforeCanvasRead, dispose };
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
+
+  async function exportWrapped(format) {
+    if (status !== "ready" || !payload?.meta?.has_data || pricingRequest || wrappedExportJob || !dialog.open) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const job = { controller };
+    const snapshotScope = scope;
+    const currentIndex = index;
+    const isCurrent = () => wrappedExportJob === job && dialog.open && !signal.aborted;
+    function assertCurrent() {
+      if (!isCurrent()) throw new DOMException("Wrapped export canceled.", "AbortError");
+    }
+    const cancelOnClose = () => controller.abort();
+    lifecycle.signal.addEventListener("abort", cancelOnClose, { once: true });
+    wrappedExportJob = job;
+    syncExportButtons();
+    const label = format.toUpperCase();
+    exportMessage.textContent = `Preparing ${label}…`;
+    try {
+      const snapshotPayload = structuredClone(payload);
+      const snapshotSlides = buildWrappedSlides(snapshotPayload, { provider, scope: snapshotScope, status: "ready" });
+      const width = dialog.querySelector(".ww-panel").getBoundingClientRect().width;
+      const cards = snapshotSlides.map((slide) => ({
+        name: slide.id,
+        title: slide.id[0].toUpperCase() + slide.id.slice(1),
+        mount: () => mountExportSlide(slide, snapshotPayload, width, assertCurrent)
+      }));
+      const options = { signal };
+      const year = snapshotPayload.meta.year ?? WRAPPED_YEAR;
+      const base = `metermesh-wrapped-${year}-${sanitizeExportName(snapshotScope)}`;
+      let blob;
+      let filename = `${base}.${format}`;
+      if (format === "png") {
+        const card = cards[currentIndex];
+        const { element, beforeCanvasRead, dispose } = card.mount();
+        let encoding;
+        try {
+          encoding = cardToBlob(element, { ...options, beforeCanvasRead });
+        } finally {
+          dispose();
+        }
+        blob = await encoding;
+        assertCurrent();
+        filename = `${base}-${card.name}.png`;
+      } else if (format === "zip") {
+        blob = await captureCardsAsZip(cards, options);
+      } else {
+        const heading = `MeterMesh ${year} Wrapped - ${snapshotPayload.summary.provider_label}`;
+        blob = await captureCardsAsPdf(cards, heading, options);
+      }
+      assertCurrent();
+      downloadBlob(blob, filename);
+      exportMessage.textContent = `${label} saved.`;
+    } catch {
+      if (isCurrent()) exportMessage.textContent = `Could not save ${label}. Try again.`;
+    } finally {
+      lifecycle.signal.removeEventListener("abort", cancelOnClose);
+      if (isCurrent()) {
+        wrappedExportJob = null;
+        syncExportButtons();
+      }
+    }
+  }
+
   function cleanup() {
+    cancelWrappedExport();
     cancelPricingRetry();
     fetchController?.abort();
     clearSlide();
@@ -290,7 +440,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       return;
     }
     const button = event.target.closest("button");
-    if (!button || button.disabled) return;
+    if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return;
     const { dataset } = button;
     if ("wrappedClose" in dataset) dialog.close();
     if ("wrappedNext" in dataset || dataset.action === "start") show(navigateSlide(index, 1, slides.length));
@@ -301,6 +451,9 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     if (dataset.action === "retry-pricing") void retryPricing();
     if (dataset.wrappedProvider && dataset.wrappedProvider !== scope) void load(dataset.wrappedProvider, true);
     if ("wrappedSave" in dataset) void save(button);
+    if ("wrappedExportPng" in dataset) void exportWrapped("png");
+    if ("wrappedExportZip" in dataset) void exportWrapped("zip");
+    if ("wrappedExportPdf" in dataset) void exportWrapped("pdf");
   }, { signal: lifecycle.signal });
   dialog.addEventListener("keydown", (event) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;

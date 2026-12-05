@@ -48,7 +48,7 @@ function cover(payload, { provider, scope, status, pricingPending, pricingError,
     disabled: "Wrapped is currently unavailable."
   }[status] || (hasData ? "A year of making things with AI." : `No usage in ${year} for this scope.`);
   const scopeButtons = options.length > 1 && status !== "disabled" ? `
-    <div class="ww-scope" aria-label="Wrapped provider scope" role="group">
+    <div class="ww-scope" aria-label="Wrapped provider scope" role="group" data-export-hide data-export-collapse>
       ${options.map((value) => `<button type="button" data-wrapped-provider="${value}" aria-pressed="${scope === value}">${providerLabels[value]}</button>`).join("")}
     </div>` : "";
   const pricingNotice = showPricingNotice ? `
@@ -57,13 +57,13 @@ function cover(payload, { provider, scope, status, pricingPending, pricingError,
       <p>Using bundled fallback rates — some models may show $0.00 or older API estimates.</p>
       ${pricingError ? `<p role="alert">${escapeHtml(pricingError)}</p>` : ""}
     </div>
-    <div class="ww-pricing-actions">
+    <div class="ww-pricing-actions" data-export-hide data-export-collapse>
       <button class="ww-primary" type="button" data-action="retry-pricing"${pricingPending ? ' disabled aria-busy="true"' : ""}>${pricingPending ? "Fetching live pricing…" : "Retry live pricing"}</button>
       <button type="button" data-action="start">Continue with fallback</button>
     </div>` : "";
   const start = hasData && !showPricingNotice ? `
     ${pricingRefreshed ? '<p class="ww-pricing-confirmed" role="status">Live pricing loaded</p>' : ""}
-    <button class="ww-primary" type="button" data-wrapped-next>Start Wrapped <span aria-hidden="true">→</span></button>` : "";
+    <button class="ww-primary" type="button" data-wrapped-next data-export-hide data-export-collapse>Start Wrapped <span aria-hidden="true">→</span></button>` : "";
   return `<div class="ww-cover${showPricingNotice ? " ww-cover-with-pricing" : ""}">
     <p class="ww-kicker ww-cover-logo">MeterMesh <span></span> YEAR IN REVIEW</p>
     <div class="ww-cover-art" aria-hidden="true">
@@ -212,7 +212,7 @@ function cache({ cache_and_thinking: data, tokens: tokenData }) {
 }
 
 function value({ value: data }) {
-  return `<div class="ww-coins" aria-hidden="true">${Array.from({ length: 14 }, (_, index) => `
+  return `<div class="ww-coins" aria-hidden="true" data-export-hide data-export-collapse>${Array.from({ length: 14 }, (_, index) => `
     <i style="--coin-x:${(index * 37) % 100}%;--coin-delay:${-(index * 0.73)}s;--coin-speed:${3 + index % 4}s">$</i>
   `).join("")}</div>
     ${heading("09 / WHAT IT WOULD COST", "API Value", "Your usage in API dollars.")}
@@ -248,11 +248,11 @@ function summary({ summary: data }) {
     <canvas class="ww-poster" data-wrapped-poster role="img" aria-label="${
       escapeHtml(`${data.year} Wrapped poster. ${formatCount(data.total_requests)} requests, ${formatCount(data.active_days)} active days.`)
     }"></canvas>
-    <div class="ww-summary-actions">
+    <div class="ww-summary-actions" data-export-hide data-export-collapse>
       <button class="ww-primary" type="button" data-wrapped-save>Save PNG (1080×1920)</button>
       <button type="button" data-wrapped-replay>Replay</button>
     </div>
-    <p class="ww-note" role="status" data-wrapped-export-status></p>`;
+    <p class="ww-note" role="status" data-wrapped-export-status data-export-hide data-export-collapse></p>`;
 }
 
 export function buildWrappedSlides(payload, options = {}) {

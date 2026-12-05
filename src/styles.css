@@ -361,6 +361,112 @@ h2 {
   height: 16px;
 }
 
+.header-actions {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.app-header:has(#export-trigger[aria-expanded="true"]) {
+  position: relative;
+  z-index: 2;
+}
+
+.export-menu {
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-end: 0;
+  width: 100%;
+  min-width: max-content;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+}
+
+.export-menu button {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: start;
+  font-size: 12px;
+}
+
+.export-menu button:where(:hover, :focus-visible) {
+  background: var(--surface-inset);
+}
+
+.export-card-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.card-export-btn {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.card-export-btn .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.card-export-btn:where(:hover, :focus-visible) {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+:is(.card-export-btn, .export-menu button)[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+#export-status {
+  position: fixed;
+  z-index: 4;
+  inset: auto auto 16px 16px;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+}
+
+#export-status:not(:empty) {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 35%);
+}
+
+#export-status[data-busy="false"] {
+  animation: export-status-dismiss 0.3s 6s both;
+}
+
+@keyframes export-status-dismiss {
+  to { opacity: 0; }
+}
+
 /* Visualizations */
 .section-title {
   display: flex;
@@ -981,6 +1087,20 @@ h2.section-title {
   color: var(--text-primary);
   font-size: 14px;
   font-weight: 600;
+}
+
+.daily-breakdown .export-card-heading {
+  margin-bottom: 8px;
+}
+
+.daily-breakdown .export-card-heading h3 {
+  margin: 0;
+}
+
+.ww-export-root > :is(.daily-visualization, .daily-breakdown) {
+  border: 1px solid var(--line-soft);
+  border-radius: 16px;
+  background: var(--surface-1);
 }
 
 .models-table-block {

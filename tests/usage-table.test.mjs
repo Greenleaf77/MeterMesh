@@ -123,12 +123,14 @@ test("daily ties use the latest date without changing the input", () => {
 });
 
 function dashboard(data) {
+  const app = new EventTarget();
   const container = { innerHTML: "" };
   const buttons = new Map();
   const document = {
     body: { appendChild() {} },
+    addEventListener() {},
     createElement: () => ({ setAttribute() {}, classList: { remove() {} } }),
-    querySelector: (selector) => selector === "#table-view-container" ? container : null,
+    querySelector: (selector) => ({ "#app": app, "#table-view-container": container })[selector] ?? null,
     querySelectorAll(selector) {
       if (selector !== "[data-table-sort]") return [];
       buttons.clear();

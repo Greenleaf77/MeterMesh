@@ -101,6 +101,13 @@ test("the seven-tab provider switch can scroll without shrinking or clipping the
   assert.doesNotMatch(mobile, /\.provider-option\s*\{[^}]*\bflex:/);
 });
 
+test("the responsive header keeps Export and Settings together and out of the provider scroll area", () => {
+  assert.match(source, /<\/nav>[\s\S]*<div class="header-actions">\s*<button[^>]*id="export-trigger"[\s\S]*id="settings-trigger"/);
+  assert.match(styles, /\.header-tools,\s*\.header-filter-row\s*\{[^}]*min-width:\s*0[^}]*flex-wrap:\s*wrap/s);
+  assert.match(styles, /\.header-actions\s*\{[^}]*position:\s*relative[^}]*display:\s*flex[^}]*flex:\s*0 0 auto/s);
+  assert.match(styles, /\.export-menu\s*\{[^}]*inset-inline-end:\s*0/s);
+});
+
 test("legacy CODEX preferences are removed from Settings", () => {
   assert.doesNotMatch(source, /settings-codex-deduplication/);
   assert.doesNotMatch(source, /settings-auto-review/);

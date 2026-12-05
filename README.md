@@ -13,6 +13,7 @@ MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, 
 - Active-time workday filtering with visible, dimmed non-working-day activity.
 - Provider-aware Data Health with index integrity, coverage, and source freshness.
 - Privacy-safe Requests with numbered pagination and grouping from 1 minute to 24 hours.
+- Save individual dashboard cards or Wrapped slides as PNG, or download the current dashboard view or full Wrapped story as a ZIP of PNGs or a PDF.
 - Settings for source and model filtering, non-working weekdays, All-scope aggregation, reset, and Full reindex.
 - Retained provenance: disabling one duplicate backup does not remove an event still supported by another source.
 - Recorded OpenCode costs remain distinct from pricing estimates and unavailable costs.

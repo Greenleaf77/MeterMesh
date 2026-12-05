@@ -197,7 +197,7 @@ function canvasContext() {
   const noop = () => {};
   return {
     textAlign: "left", measurements: 0, textRuns: [],
-    fillRect: noop, clearRect: noop, beginPath: noop, ellipse: noop, arc: noop,
+    fillRect: noop, clearRect: noop, beginPath: noop, ellipse: noop, arc: noop, drawImage: noop,
     stroke: noop, fill: noop, lineTo: noop, moveTo: noop,
     createRadialGradient: () => ({ addColorStop: noop }),
     measureText(text) {
@@ -215,9 +215,11 @@ function mockBrowser(t, { reduced = true } = {}) {
   const closeEvents = [];
   const requests = [];
   const downloads = [];
+  const encodes = [];
+  const renderedImages = [];
   const media = new EventTarget();
   media.matches = reduced;
-  const document = { activeElement: null };
+  const document = { activeElement: null, styleSheets: [] };
   let lastFrame = 0;
 
   class Element extends EventTarget {
@@ -228,10 +230,17 @@ function mockBrowser(t, { reduced = true } = {}) {
       this.dataset = Object.fromEntries(Object.entries(attrs).filter(([name]) => name.startsWith("data-"))
         .map(([name, value]) => [name.slice(5).replace(/-([a-z])/g, (_, char) => char.toUpperCase()), value]));
       this.children = [];
-      this.style = {};
-      this.disabled = Object.hasOwn(attrs, "disabled");
+      this.style = {
+        setProperty(name, value) { this[name] = value; }
+      };
+      this._disabled = Object.hasOwn(attrs, "disabled");
       this.clientWidth = 400;
       this.clientHeight = 600;
+    }
+    get disabled() { return this._disabled; }
+    set disabled(value) {
+      this._disabled = Boolean(value);
+      if (this._disabled && document.activeElement === this) document.activeElement = document.body;
     }
     append(child) { child.parent = this; this.children.push(child); }
     remove() {
@@ -240,16 +249,33 @@ function mockBrowser(t, { reduced = true } = {}) {
     }
     replaceWith(child) { this.parent.append(child); this.remove(); }
     get isConnected() { return this === document.documentElement || Boolean(this.parent?.isConnected); }
+    get ownerDocument() { return document; }
+    get parentElement() { return this.parent; }
+    get localName() { return this.tag; }
     contains(node) { return this === node || this.children.some((child) => child.contains(node)); }
-    setAttribute(name, value) { this.attrs[name] = value; }
+    getAttribute(name) { return Object.hasOwn(this.attrs, name) ? this.attrs[name] : null; }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    removeAttribute(name) { delete this.attrs[name]; }
+    hasAttribute(name) { return Object.hasOwn(this.attrs, name); }
+    getBoundingClientRect() { return { width: this.clientWidth, height: this.clientHeight }; }
+    cloneNode(deep) {
+      const copy = new Element(this.tag, { ...this.attrs });
+      Object.assign(copy.style, this.style);
+      copy.className = this.className;
+      if (deep) for (const child of this.children) copy.append(child.cloneNode(true));
+      return copy;
+    }
     focus() { if (this.isConnected && !this.disabled) document.activeElement = this; }
     matches(selector) {
-      if (selector.startsWith(".")) return (this.attrs.class || "").split(" ").includes(selector.slice(1));
+      if (selector === "*") return true;
+      if (selector.startsWith(".")) return (this.className || "").split(" ").includes(selector.slice(1));
       if (selector.startsWith("#")) return this.attrs.id === selector.slice(1);
       const attr = selector.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
       return attr ? Object.hasOwn(this.attrs, attr[1]) && (attr[2] === undefined || this.attrs[attr[1]] === attr[2])
         : this.tag === selector;
     }
+    get className() { return this.attrs.class || ""; }
+    set className(value) { this.attrs.class = value; }
     closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector); }
     querySelectorAll(selector) {
       return this.children.flatMap((child) => [
@@ -276,6 +302,10 @@ function mockBrowser(t, { reduced = true } = {}) {
       }
     }
     getContext(kind) { return kind === "2d" ? (this.context ??= canvasContext()) : null; }
+    toDataURL() { return "data:image/png;base64,iVBORw0KGgo="; }
+    toBlob(callback) {
+      encodes.push({ canvas: this, finish: (blob = new Blob(["png"], { type: "image/png" })) => callback(blob) });
+    }
     showModal() { this.open = true; this.querySelector("[autofocus]").focus(); }
     close() {
       if (!this.open) return;
@@ -308,6 +338,7 @@ function mockBrowser(t, { reduced = true } = {}) {
   document.documentElement.append(document.body);
   document.querySelector = (selector) => document.documentElement.querySelector(selector);
   document.createElement = (tag) => new Element(tag);
+  document.defaultView = { matchMedia: () => media };
   const trigger = new Element("button", { id: "wrapped-trigger" });
   document.body.append(trigger);
   trigger.focus();
@@ -316,6 +347,18 @@ function mockBrowser(t, { reduced = true } = {}) {
   const originalGlobals = {};
   for (const [name, value] of Object.entries({
     document, window: { matchMedia: () => media, setTimeout: (callback) => timers.push(callback) },
+    Image: class {
+      set src(value) {
+        renderedImages.push(decodeURIComponent(value.split(",").slice(1).join(",")));
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    XMLSerializer: class {
+      serializeToString(node) {
+        return `<${node.tag} class="${node.className}">${node.children.map((child) => this.serializeToString(child)).join("")}</${node.tag}>`;
+      }
+    },
+    getComputedStyle: () => ({ fontSize: "16px", lineHeight: "20px", overflowX: "visible", getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame(callback) { frames.set(++lastFrame, callback); return lastFrame; },
     cancelAnimationFrame(id) { frames.delete(id); }
@@ -340,7 +383,7 @@ function mockBrowser(t, { reduced = true } = {}) {
   });
 
   return {
-    document, trigger, requests, downloads, timers, frames, media, flushClose,
+    document, trigger, requests, downloads, encodes, renderedImages, timers, frames, media, flushClose,
     press(dialog, key) {
       const focused = document.activeElement;
       const down = dispatch(dialog, "keydown", focused, key);
@@ -360,6 +403,163 @@ function mockBrowser(t, { reduced = true } = {}) {
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+function slideExportButtons(dialog) {
+  return ["png", "zip", "pdf"].map((format) => dialog.querySelector(`[data-wrapped-export-${format}]`));
+}
+
+test("Wrapped slide exports require ready usage and stay disabled while pricing is pending", async (t) => {
+  const { document, requests } = mockBrowser(t);
+  openWrappedOverlay({ provider: "codex" });
+  const dialog = document.querySelector("dialog");
+  const buttons = slideExportButtons(dialog);
+  assert.ok(buttons.every((button) => button?.disabled));
+  assert.ok(buttons.every((button) => button.hasAttribute("data-export-hide") && button.hasAttribute("data-export-collapse")));
+  requests[0].respond({ meta: { year: 2026, has_data: false } });
+  await settle();
+  assert.ok(buttons.every((button) => button.disabled));
+  dialog.querySelector('[data-wrapped-provider="codex"]').click();
+  assert.ok(buttons.every((button) => button.disabled));
+  requests[1].respond(withPricing("bundled fallback"));
+  await settle();
+  assert.ok(buttons.every((button) => !button.disabled));
+  dialog.querySelector('[data-action="retry-pricing"]').click();
+  assert.ok(buttons.every((button) => button.disabled));
+  requests[2].respond({ source: "LiteLLM live", live: true });
+  await settle();
+  assert.ok(buttons.every((button) => button.disabled));
+  requests[3].respond(withPricing("LiteLLM live"));
+  await settle();
+  assert.ok(buttons.every((button) => !button.disabled));
+  dialog.querySelector('[data-wrapped-slide="11"]').click();
+  assert.match(dialog.querySelector(".ww-content").innerHTML, /data-wrapped-save>Save PNG \(1080×1920\)/);
+  assert.equal(dialog.querySelector("[data-wrapped-save]").disabled, false);
+});
+
+test("closing Wrapped during the final ZIP image encode releases the canvas and does not download", async (t) => {
+  const { document, requests, encodes, renderedImages, downloads, flushClose } = mockBrowser(t);
+  openWrappedOverlay();
+  requests[0].respond(slidePayload);
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const content = dialog.querySelector(".ww-content");
+  content.scrollTop = 123;
+  dialog.querySelector("[data-wrapped-heading]").focus();
+  const focused = document.activeElement;
+  const [, zip] = slideExportButtons(dialog);
+  zip?.click();
+  const original = content.innerHTML;
+  const slideCount = buildWrappedSlides(slidePayload).length;
+  for (let index = 0; index < slideCount - 1; index += 1) {
+    await settle();
+    assert.equal(encodes.length, index + 1);
+    encodes[index].finish();
+  }
+  await settle();
+  assert.equal(encodes.length, slideCount);
+  assert.equal(renderedImages.length, slideCount);
+  assert.match(renderedImages[0], /ww-export-root[\s\S]*ww-slide-cover/);
+  assert.match(renderedImages.at(-1), /ww-slide-summary/);
+  assert.ok(encodes.slice(0, -1).every(({ canvas }) => canvas.width === 0 && canvas.height === 0));
+  assert.equal(content.innerHTML, original);
+  assert.equal(content.scrollTop, 123);
+  assert.equal(document.activeElement, focused);
+  const final = encodes.at(-1);
+  dialog.close();
+  final.finish(); // Even a callback before the native close event must be ignored.
+  await settle();
+  assert.equal(downloads.length, 0);
+  assert.equal(dialog.open, false);
+  assert.equal(content.innerHTML, original);
+  flushClose();
+  assert.equal(final.canvas.width, 0);
+  assert.equal(final.canvas.height, 0);
+  assert.equal(document.querySelector("dialog"), null);
+  assert.equal(document.querySelector(".ww-export-host"), null);
+});
+
+test("Wrapped aborts a ZIP on scope change and only downloads slides from a subsequent job", async (t) => {
+  const { document, requests, encodes, downloads } = mockBrowser(t);
+  openWrappedOverlay({ provider: "codex" });
+  requests[0].respond(slidePayload);
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const [png, zip] = slideExportButtons(dialog);
+  zip?.click();
+  await settle();
+  const first = encodes[0];
+  assert.ok(first);
+  dialog.querySelector('[data-wrapped-provider="codex"]').click();
+  assert.equal(png.disabled, true);
+  assert.equal(first.canvas.width, 0);
+  first.finish();
+  requests[1].respond({ ...slidePayload, summary: { ...summary, provider_label: "Codex" } });
+  await settle();
+  assert.equal(downloads.length, 0);
+  assert.equal(encodes.length, 1);
+  assert.equal(png.disabled, false);
+  png.click();
+  await settle();
+  encodes[1].finish();
+  await settle();
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].filename, "metermesh-wrapped-2026-codex-cover.png");
+});
+
+test("Wrapped reports a failed slide encode and does not download a partial ZIP", async (t) => {
+  const { document, requests, encodes, downloads } = mockBrowser(t);
+  openWrappedOverlay();
+  requests[0].respond(slidePayload);
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const [, zip] = slideExportButtons(dialog);
+  zip.click();
+  await settle();
+  encodes[0].finish();
+  await settle();
+  encodes[1].finish(null);
+  await settle();
+  assert.equal(downloads.length, 0);
+  assert.equal(encodes.length, 2);
+  assert.ok(encodes.every(({ canvas }) => canvas.width === 0 && canvas.height === 0));
+  assert.equal(zip.disabled, false);
+  assert.match(dialog.querySelector(".ww-slide-export-status").textContent, /Could not save ZIP/);
+});
+
+test("Wrapped export keeps keyboard focus on the activated export button using aria-disabled while busy", async (t) => {
+  const { document, requests, encodes, downloads } = mockBrowser(t);
+  openWrappedOverlay();
+  requests[0].respond(slidePayload);
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const [png, zip, pdf] = slideExportButtons(dialog);
+  zip.focus();
+  assert.equal(document.activeElement, zip);
+  zip.click();
+  await settle();
+  // Active trigger stays focusable (not natively disabled) with aria-disabled/aria-busy.
+  assert.equal(document.activeElement, zip);
+  assert.equal(zip.disabled, false);
+  assert.equal(zip.getAttribute("aria-disabled"), "true");
+  assert.equal(zip.getAttribute("aria-busy"), "true");
+  assert.equal(png.disabled, false);
+  assert.equal(png.getAttribute("aria-disabled"), "true");
+  assert.equal(pdf.getAttribute("aria-disabled"), "true");
+  // Repeat activation while busy is ignored.
+  zip.click();
+  png.click();
+  const slideCount = buildWrappedSlides(slidePayload).length;
+  for (let i = 0; i < slideCount; i += 1) {
+    await settle();
+    encodes[i].finish();
+  }
+  await settle();
+  assert.equal(encodes.length, slideCount);
+  assert.equal(downloads.length, 1);
+  assert.equal(document.activeElement, zip);
+  assert.equal(zip.getAttribute("aria-disabled"), null);
+  assert.equal(zip.getAttribute("aria-busy"), null);
+});
 
 test("a late response from the previous provider cannot replace the selected provider's slides", async (t) => {
   const { document, requests } = mockBrowser(t);

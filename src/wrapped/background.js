@@ -93,7 +93,9 @@ function compile(gl, type, source) {
 }
 
 function webglRenderer(canvas) {
-  const gl = canvas.getContext("webgl", { alpha: false, antialias: false, depth: false });
+  const gl = canvas.getContext("webgl", {
+    alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true
+  });
   if (!gl) return null;
   const release = () => gl.getExtension("WEBGL_lose_context")?.loseContext();
   try {
@@ -233,6 +235,15 @@ export function mountWrappedBackground(host, reduceMotion) {
   if (!reduceMotion) frame = requestAnimationFrame(tick);
 
   return {
+    renderStatic(next = name) {
+      if (!Object.hasOwn(rgbPalettes, next)) throw new Error("Unknown Wrapped palette.");
+      name = next;
+      from = rgbPalettes[name];
+      fromShape = shapes[name];
+      if (!renderer) return false;
+      renderer.draw(0, from, fromShape);
+      return true;
+    },
     setPalette(next) {
       if (next === name || !Object.hasOwn(rgbPalettes, next)) return;
       const now = performance.now();
@@ -263,6 +274,8 @@ export function mountWrappedBackground(host, reduceMotion) {
       gl?.destroy();
       if (renderer !== gl) renderer?.destroy();
       canvas.remove();
+      canvas.width = 0;
+      canvas.height = 0;
     }
   };
 }

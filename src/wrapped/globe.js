@@ -69,6 +69,10 @@ export function mountWrappedGlobe(canvas, { home, twin }, reduceMotion) {
 
   function draw(now) {
     const progress = reduceMotion ? 0.5 : Math.max(0, Math.min(1, (now - started - 450) / duration));
+    drawFrame(progress);
+  }
+
+  function drawFrame(progress) {
     const center = route(progress * progress * (3 - 2 * progress));
     const east = normalize([-center[1], center[0], 0]);
     const north = [-center[2] * east[1], center[2] * east[0], center[0] * east[1] - center[1] * east[0]];
@@ -162,6 +166,7 @@ export function mountWrappedGlobe(canvas, { home, twin }, reduceMotion) {
   resize();
   if (!reduceMotion) frame = requestAnimationFrame(tick);
   return {
+    renderStatic() { drawFrame(0.5); },
     setReducedMotion(next) {
       if (next === reduceMotion) return;
       reduceMotion = next;
