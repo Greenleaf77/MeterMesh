@@ -96,6 +96,72 @@ CITIES = (
     ("Pacific/Kiritimati", "Kiritimati", "Kiribati", 1.87, -157.43),
 )
 
+# Regional home cities join the Twin candidates only for their own 14:00 peak.
+EXTRA_HOME_CITIES = {
+    # Caucasus, Russia, Central Asia, and Eastern Europe
+    "Asia/Tbilisi": ("Tbilisi", "Georgia", 41.72, 44.79),
+    "Asia/Baku": ("Baku", "Azerbaijan", 40.41, 49.87),
+    "Europe/Samara": ("Samara", "Russia", 53.20, 50.15),
+    "Europe/Kaliningrad": ("Kaliningrad", "Russia", 54.71, 20.51),
+    "Asia/Yekaterinburg": ("Yekaterinburg", "Russia", 56.84, 60.61),
+    "Asia/Omsk": ("Omsk", "Russia", 54.99, 73.37),
+    "Asia/Novosibirsk": ("Novosibirsk", "Russia", 55.03, 82.92),
+    "Asia/Krasnoyarsk": ("Krasnoyarsk", "Russia", 56.01, 92.87),
+    "Asia/Irkutsk": ("Irkutsk", "Russia", 52.29, 104.28),
+    "Asia/Vladivostok": ("Vladivostok", "Russia", 43.12, 131.89),
+    "Europe/Minsk": ("Minsk", "Belarus", 53.90, 27.57),
+    "Europe/Kiev": ("Kyiv", "Ukraine", 50.45, 30.52),
+    "Asia/Tashkent": ("Tashkent", "Uzbekistan", 41.31, 69.24),
+    "Asia/Bishkek": ("Bishkek", "Kyrgyzstan", 42.87, 74.59),
+    "Asia/Dushanbe": ("Dushanbe", "Tajikistan", 38.56, 68.79),
+    "Asia/Ashgabat": ("Ashgabat", "Turkmenistan", 37.96, 58.33),
+    "Asia/Aqtau": ("Aqtau", "Kazakhstan", 43.65, 51.16),
+    "Asia/Qyzylorda": ("Qyzylorda", "Kazakhstan", 44.85, 65.51),
+    # Europe and the Middle East
+    "Europe/Lisbon": ("Lisbon", "Portugal", 38.72, -9.14),
+    "Europe/Dublin": ("Dublin", "Ireland", 53.35, -6.26),
+    "Europe/Amsterdam": ("Amsterdam", "Netherlands", 52.37, 4.90),
+    "Europe/Brussels": ("Brussels", "Belgium", 50.85, 4.35),
+    "Europe/Zurich": ("Zurich", "Switzerland", 47.38, 8.54),
+    "Europe/Vienna": ("Vienna", "Austria", 48.21, 16.37),
+    "Europe/Prague": ("Prague", "Czechia", 50.08, 14.44),
+    "Europe/Warsaw": ("Warsaw", "Poland", 52.23, 21.01),
+    "Europe/Budapest": ("Budapest", "Hungary", 47.50, 19.04),
+    "Europe/Belgrade": ("Belgrade", "Serbia", 44.82, 20.46),
+    "Europe/Stockholm": ("Stockholm", "Sweden", 59.33, 18.07),
+    "Europe/Oslo": ("Oslo", "Norway", 59.91, 10.75),
+    "Europe/Copenhagen": ("Copenhagen", "Denmark", 55.68, 12.57),
+    "Europe/Helsinki": ("Helsinki", "Finland", 60.17, 24.94),
+    "Europe/Tallinn": ("Tallinn", "Estonia", 59.44, 24.75),
+    "Europe/Riga": ("Riga", "Latvia", 56.95, 24.11),
+    "Europe/Vilnius": ("Vilnius", "Lithuania", 54.69, 25.28),
+    "Europe/Bucharest": ("Bucharest", "Romania", 44.43, 26.10),
+    "Europe/Sofia": ("Sofia", "Bulgaria", 42.70, 23.32),
+    "Europe/Athens": ("Athens", "Greece", 37.98, 23.73),
+    "Europe/Chisinau": ("Chișinău", "Moldova", 47.01, 28.86),
+    "Asia/Nicosia": ("Nicosia", "Cyprus", 35.19, 33.38),
+    "Asia/Jerusalem": ("Jerusalem", "Israel", 31.77, 35.21),
+    "Asia/Riyadh": ("Riyadh", "Saudi Arabia", 24.71, 46.68),
+    "Asia/Qatar": ("Doha", "Qatar", 25.29, 51.53),
+    # Asia and Oceania
+    "Asia/Hong_Kong": ("Hong Kong", "China", 22.32, 114.17),
+    "Asia/Taipei": ("Taipei", "Taiwan", 25.03, 121.57),
+    "Asia/Manila": ("Manila", "Philippines", 14.60, 120.98),
+    "Asia/Ho_Chi_Minh": ("Ho Chi Minh City", "Vietnam", 10.82, 106.63),
+    "Asia/Kuala_Lumpur": ("Kuala Lumpur", "Malaysia", 3.14, 101.69),
+    "Australia/Melbourne": ("Melbourne", "Australia", -37.81, 144.96),
+    "Australia/Brisbane": ("Brisbane", "Australia", -27.47, 153.03),
+    # Americas and Africa
+    "America/Montreal": ("Montreal", "Canada", 45.50, -73.57),
+    "America/Edmonton": ("Edmonton", "Canada", 53.55, -113.49),
+    "America/Winnipeg": ("Winnipeg", "Canada", 49.90, -97.14),
+    "America/Monterrey": ("Monterrey", "Mexico", 25.69, -100.32),
+    "America/Caracas": ("Caracas", "Venezuela", 10.48, -66.90),
+    "America/Montevideo": ("Montevideo", "Uruguay", -34.90, -56.16),
+    "Africa/Lagos": ("Lagos", "Nigeria", 6.52, 3.38),
+    "Africa/Casablanca": ("Casablanca", "Morocco", 33.57, -7.59),
+}
+
 
 @dataclass(eq=False, slots=True)
 class Session:
@@ -235,10 +301,21 @@ def _twin(timezone: ZoneInfo, timestamp: int) -> tuple[dict | None, float]:
              "utc_offset_hours": _offset(local)},
             local,
         ))
+
+    home_location = next((item for item in locations if item[0]["timezone"] == timezone.key), None)
+    if home_location is None and timezone.key in EXTRA_HOME_CITIES:
+        city, country, lat, lon = EXTRA_HOME_CITIES[timezone.key]
+        home_location = (
+            {"city": city, "country": country, "lat": lat, "lon": lon, "timezone": timezone.key,
+             "utc_offset_hours": offset},
+            reference,
+        )
+        if reference.hour == 14:
+            locations.append(home_location)
+
     if not locations:
         return None, offset
 
-    home_location = next((item for item in locations if item[0]["timezone"] == timezone.key), None)
     home_is_approximate = home_location is None
     if home_location is None:
         home_location = min(locations, key=lambda item: abs(item[0]["utc_offset_hours"] - offset))

@@ -196,6 +196,35 @@ class WrappedTests(unittest.TestCase):
         self.assertEqual(match["twin_time_at_peak"], "14:15")
         self.assertEqual(match["twin_date_at_peak"], "2026-06-30")
 
+    def test_twin_uses_the_exact_regional_home_city_at_15_00(self):
+        self.event("2026-07-06T11:00:00+00:00")
+        twin = self.wrapped(timezone_name="Asia/Tbilisi")["twin"]
+
+        self.assertEqual(twin["home"]["city"], "Tbilisi")
+        self.assertEqual(twin["home"]["timezone"], "Asia/Tbilisi")
+        self.assertIs(twin["home"]["approximate"], False)
+        self.assertEqual(twin["home"]["time_at_peak"], "15:00")
+        self.assertEqual(twin["home"]["utc_offset_hours"], 4)
+        self.assertEqual(twin["twin"]["utc_offset_hours"], 3)
+        self.assertEqual(twin["twin"]["twin_time_at_peak"], "14:00")
+
+    def test_twin_matches_the_regional_home_city_at_14_00(self):
+        self.event("2026-07-06T10:00:00+00:00")
+        twin = self.wrapped(timezone_name="Asia/Tbilisi")["twin"]
+
+        self.assertEqual(twin["home"]["city"], "Tbilisi")
+        self.assertIs(twin["home"]["approximate"], False)
+        self.assertEqual(twin["twin"]["city"], "Tbilisi")
+        self.assertIs(twin["twin"]["is_same_zone"], True)
+
+    def test_twin_keeps_dubai_for_moscow_at_13_00(self):
+        self.event("2026-07-06T10:00:00+00:00")
+        match = self.wrapped(timezone_name="Europe/Moscow")["twin"]["twin"]
+
+        self.assertEqual(match["local_peak_time"], "13:00")
+        self.assertEqual(match["city"], "Dubai")
+        self.assertEqual(match["twin_time_at_peak"], "14:00")
+
     def test_twin_uses_exact_city_clock_for_an_alias_and_an_unlisted_fractional_zone(self):
         for zone, city, same_zone in (("Asia/Calcutta", "Kolkata", True), ("Australia/Eucla", "Tokyo", False)):
             with self.subTest(zone=zone):
@@ -216,9 +245,24 @@ class WrappedTests(unittest.TestCase):
                 self.assertEqual(match["twin_date_at_peak"], actual.date().isoformat())
                 self.assertIs(match["is_same_zone"], same_zone)
                 home = payload["twin"]["home"]
+                self.assertIs(home["approximate"], True)
                 home_city_clock = reference.astimezone(ZoneInfo(home["timezone"]))
                 self.assertEqual(home["utc_offset_hours"], home_city_clock.utcoffset().total_seconds() / 3600)
                 self.assertEqual(home["time_at_peak"], home_city_clock.strftime("%H:%M"))
+
+    def test_city_catalogs_have_unique_iana_zones_and_valid_coordinates(self):
+        from wrapped_usage import CITIES, EXTRA_HOME_CITIES
+
+        cities = list(CITIES)
+        cities.extend((zone, *city) for zone, city in EXTRA_HOME_CITIES.items())
+        seen = set()
+        for zone, _, _, lat, lon in cities:
+            with self.subTest(zone=zone):
+                self.assertNotIn(zone, seen)
+                seen.add(zone)
+                self.assertEqual(ZoneInfo(zone).key, zone)
+                self.assertTrue(-90 <= lat <= 90, f"Invalid latitude: {lat}")
+                self.assertTrue(-180 <= lon <= 180, f"Invalid longitude: {lon}")
 
     def test_provider_sessions_monthly_totals_and_model_merge(self):
         self.event("2026-01-01T12:00:00+00:00", output=5)
