@@ -6,6 +6,7 @@
 - Computed inferred 10-minute CLIProxy activity sessions (nanosecond-accurate) after global deduplication inside `active_events` so live sources, physical snapshots, Usage, and Wrapped stay conflict-free and consistent.
 - Priced `:free` models and `openrouter/free` at `$0.00` via the shared pricing resolver when no explicit catalog rate exists, keeping them out of Usage's unpriced-model list.
 - Added CLIProxy branding in the dashboard and Wrapped, horizontal scrolling for the 7-tab provider switcher on narrow viewports, URI escaping for SQLite paths containing `#` or `?`, and hid uninstalled zero-history sources from Data Health source rows and registered counts while keeping all six providers in Settings.
+- Added zero-dependency client-side export for dashboard cards and Wrapped slides: save any individual card or slide as a crisp PNG, or export the active dashboard view / complete Wrapped story as a ZIP archive or multi-page PDF report while keeping Wrapped's existing 1080×1920 share poster export intact.
 
 ## 2.5.1 - 2026-12-05
 
