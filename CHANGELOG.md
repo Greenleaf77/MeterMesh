@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.1 - 2026-12-05
+
+- Added ZCode (Z.ai) as a built-in read-only usage provider with auto-discovery via `--zcode-db`, `ZCODE_USAGE_DB`, `ZCODE_STORAGE_DIR`, and `~/.zcode/cli/db/db.sqlite` (without creating directories when ZCode is not installed), plus a Unibase schema v14 migration and optional Docker mount support.
+- Shared the OpenCode-compatible SQLite reader across OpenCode and ZCode with strict string-only `modelId`/`providerId` key fallbacks, unlinked `model_usage` ledger ingestion (`compact`, `session_title`) without double-counting, privacy-safe `account:*` provider normalization, and WAL-aware SQLite backup inventory tracking.
+- Improved LiteLLM pricing lookup with `zai/` and `zhipu/` prefixes plus vendor-preserving case-insensitive matching so bare `GLM-*` models (and future Z.ai releases) price automatically.
+- Updated the top provider switcher to display only `All` and connected/installed providers (with automatic fallback to `All` when an unavailable provider is selected) while keeping all five providers visible in Settings, and scoped Data Health provider cards cleanly.
+
 ## 2.5.0 - 2026-12-05
 
 - Added MeterMesh 2026 Wrapped, an offline story of up to 12 slides with 12-month calendars, a 24-hour clock, a Time-Zone Twin globe, Provider Arena, cache and reasoning insights, and 1080×1920 PNG export. Set `METERMESH_WRAPPED_ENABLED=0` to disable it.
