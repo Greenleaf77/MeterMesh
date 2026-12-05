@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.2 - 2026-12-05
+
+- Added CLIProxy (`cliproxy`) as a built-in read-only usage provider reading `cpa-usage-keeper`'s SQLite `app.db` + WAL via `--cliproxy-db`, `CLIPROXY_USAGE_DB`, or `~/.cliproxy/app.db` (non-intrusive when absent), with a strict column-level SQLite authorizer, privacy-safe model/provider normalization, Unibase schema v15 migration, and optional Docker mount support.
+- Computed inferred 10-minute CLIProxy activity sessions (nanosecond-accurate) after global deduplication inside `active_events` so live sources, physical snapshots, Usage, and Wrapped stay conflict-free and consistent.
+- Priced `:free` models and `openrouter/free` at `$0.00` via the shared pricing resolver when no explicit catalog rate exists, keeping them out of Usage's unpriced-model list.
+- Added CLIProxy branding in the dashboard and Wrapped, horizontal scrolling for the 7-tab provider switcher on narrow viewports, URI escaping for SQLite paths containing `#` or `?`, and hid uninstalled zero-history sources from Data Health source rows and registered counts while keeping all six providers in Settings.
+
 ## 2.5.1 - 2026-12-05
 
 - Added ZCode (Z.ai) as a built-in read-only usage provider with auto-discovery via `--zcode-db`, `ZCODE_USAGE_DB`, `ZCODE_STORAGE_DIR`, and `~/.zcode/cli/db/db.sqlite` (without creating directories when ZCode is not installed), plus a Unibase schema v14 migration and optional Docker mount support.
