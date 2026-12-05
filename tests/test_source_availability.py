@@ -27,6 +27,7 @@ class SourceAvailabilityTests(unittest.TestCase):
         self.claude = self.root / "claude"
         self.opencode = self.root / "opencode" / "custom-usage.sqlite"
         self.antigravity = self.root / ".gemini" / "antigravity"
+        self.zcode = self.root / "zcode" / "custom.sqlite"
 
     def refresh(self, **kwargs):
         dashboard_api.refresh_enabled_sources(
@@ -94,6 +95,7 @@ class SourceAvailabilityTests(unittest.TestCase):
         self.assertEqual(sources["claude"]["discovery_status"], "not_installed")
         self.assertEqual(sources["opencode"]["discovery_status"], "not_installed")
         self.assertEqual(sources["antigravity"]["discovery_status"], "not_installed")
+        self.assertEqual(sources["zcode"]["discovery_status"], "not_installed")
         self.assertIsNotNone(dashboard_api.unibase_freshness(self.db))
 
     def test_antigravity_imports_cli_history_without_primary_installation(self):
@@ -171,3 +173,114 @@ class SourceAvailabilityTests(unittest.TestCase):
 
         self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "succeeded")
         self.assertEqual(self.db.sources("codex")[0]["discovery_status"], "not_installed")
+
+    def test_zcode_custom_basename_through_refresh_resync_and_reset(self):
+        self.refresh(zcode_live_db=self.zcode)
+        self.assertFalse(self.zcode.parent.exists())
+        self.zcode.parent.mkdir()
+        with closing(sqlite3.connect(self.zcode)) as conn, conn:
+            conn.execute("create table message(id text, session_id text, time_created integer, time_updated integer, data text)")
+            conn.execute("insert into message values ('request', 'session', 1784203200000, 1784203200000, ?)", (
+                json.dumps({"role": "assistant", "modelId": "GLM-5.4", "tokens": {"input": 17}}),
+            ))
+        self.refresh(zcode_live_db=self.zcode)
+        source, = self.db.sources("zcode")
+        self.assertEqual(source["discovery_status"], "ready")
+        self.assertFalse(dashboard_api.source_parser_outdated(self.db, source))
+        self.assertEqual(self.db.active_event_count("zcode"), 1)
+
+        for action, worker in (("resync", dashboard_api.resync_worker), ("reset", dashboard_api.reset_worker)):
+            operation = self.db.create_operation(action)
+            worker(self.path, operation, self.opencode, self.state, zcode_live_db=self.zcode)
+            self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "succeeded")
+            self.assertEqual(self.db.active_event_count("zcode"), 1)
+
+        self.zcode.unlink()
+        with self.assertRaisesRegex(RuntimeError, "zcode"):
+            self.refresh(zcode_live_db=self.zcode)
+        operation = self.db.create_operation("reset")
+        dashboard_api.reset_worker(self.path, operation, self.opencode, self.state, zcode_live_db=self.zcode)
+        self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "failed")
+        self.assertEqual(self.db.active_event_count("zcode"), 1)
+
+    def test_available_providers_include_markers_usable_backup_and_prior_error(self):
+        self.state.unlink()
+        (self.codex / "sessions").rmdir()
+        self.refresh(zcode_live_db=self.zcode)
+        self.assertEqual(self.available(), [])
+        self.zcode.parent.mkdir()
+        sqlite3.connect(self.zcode).close()
+        self.assertEqual(self.available(), ["zcode"])
+
+        self.db.register_source(unibase.DiscoveredSource(
+            "claude-backup", "claude", "normalized_backup", self.root, "backup", "Backup",
+            False, 100, None, None, "ready",
+        ))
+        self.db.register_source(unibase.DiscoveredSource(
+            "agy-ambiguous", "antigravity", "legacy_backup", self.root, "backup", "Ambiguous",
+            True, 100, None, None, "ambiguous",
+        ))
+        self.assertEqual(self.available(), ["zcode"])
+        self.db.set_source_enabled("claude-backup", True)
+        source, = self.db.sources("opencode")
+        self.db.upsert_source_file(source["source_id"], "file:usage", "opencode_sqlite", size=1, mtime_ns=0)
+        self.db.mark_source_error(source["source_id"], "Source disappeared")
+        self.assertEqual(self.available(), ["claude", "opencode", "zcode"])
+
+    def available(self):
+        return dashboard_api.available_providers(
+            self.db, opencode_live_db=self.opencode, codex_state_db=self.state, zcode_live_db=self.zcode,
+        )
+
+    def test_usage_get_rechecks_availability_on_cache_hit_without_database_writes(self):
+        self.state.unlink()
+        (self.codex / "sessions").rmdir()
+        self.refresh(zcode_live_db=self.zcode)
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.path = "/api/usage?provider=codex&range=all"
+        handler.unibase_path = self.path
+        handler.db_path = self.state
+        handler.opencode_db_path = self.opencode
+        handler.zcode_db_path = self.zcode
+        responses = []
+        handler.send_body = lambda status, content_type, body: responses.append((status, json.loads(body)))
+        self.addCleanup(dashboard_api.USAGE_RESPONSE_CACHE.clear)
+        database_bytes = self.path.read_bytes()
+        sources = self.db.sources()
+        with patch.object(dashboard_api, "load_pricing", return_value={
+            "source": "fixture", "url": "", "loaded_at": None, "error": None, "models": {}, "fallback": {},
+        }):
+            handler.do_GET()
+            self.assertEqual(responses[-1][0], 200)
+            self.assertEqual(responses[-1][1]["available_providers"], [])
+            self.zcode.parent.mkdir()
+            sqlite3.connect(self.zcode).close()
+            with patch.object(dashboard_api, "load_unibase_usage", side_effect=AssertionError("expected a usage cache hit")):
+                handler.do_GET()
+            self.assertEqual(responses[-1][0], 200)
+            self.assertEqual(responses[-1][1]["available_providers"], ["zcode"])
+        self.assertEqual(self.db.sources(), sources)
+        self.assertEqual(self.path.read_bytes(), database_bytes)
+
+    def test_usage_availability_includes_committed_events_outside_filters(self):
+        self.db.register_source(unibase.DiscoveredSource(
+            "zcode-backup", "zcode", "legacy_backup", self.root, "backup", "Backup",
+            True, 100, None, None, "incomplete",
+        ))
+        self.db.add_event("zcode-backup", None, {
+            "provider": "zcode", "event_key": "old-request", "stream_key": "stream",
+            "timestamp_utc": "2020-01-01T00:00:00Z", "occurred_at": 1577836800,
+            "model": "GLM-5.4", "input_tokens": 1, "semantics": "zcode_recorded",
+            "classification": "usage_update",
+        }, 1)
+        self.db.rebuild_active_events()
+        with self.db.connect() as conn:
+            conn.execute("insert into disabled_models(model, created_at) values ('GLM-5.4', 'now')")
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        with patch.object(dashboard_api, "load_pricing", return_value={
+            "source": "fixture", "url": "", "loaded_at": None, "error": None, "models": {}, "fallback": {},
+        }):
+            payload = handler.usage_payload(handler.filters_from_query("provider=zcode&range=30d"))
+        self.assertEqual(payload["totals"]["total_tokens"], 0)
+        self.assertEqual(payload["available_providers"], ["zcode"])

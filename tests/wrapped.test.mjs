@@ -85,6 +85,23 @@ test("the full payload produces the ordered Wrapped story", () => {
   ]);
 });
 
+test("ZCode is branded in Wrapped scopes, provider charts, and model rankings", () => {
+  const slides = buildWrappedSlides({
+    ...slidePayload,
+    providers: {
+      items: [...slidePayload.providers.items, { provider: "zcode", label: "ZCode", requests: 100, share_pct: 10 }],
+      monthly: [{ label: "Jan", totals_by_provider: { zcode: 100 }, dominant_provider: "zcode" }]
+    },
+    models: { distinct_count: 1, top: [{ provider: "zcode", model: "GLM", total_with_cached_tokens: 100 }] }
+  }, { provider: "zcode", scope: "zcode" });
+  assert.match(slides[0].html, /data-wrapped-provider="zcode" aria-pressed="true">ZCode/);
+  const arena = slides.find(({ id }) => id === "providers").html;
+  assert.match(arena, /--provider-color:#8ec5ff/);
+  assert.match(arena, /ZCode led/);
+  assert.match(arena, /background:#8ec5ff/);
+  assert.match(slides.find(({ id }) => id === "models").html, /<small>ZCode<\/small>/);
+});
+
 test("skips provider competition, unavailable value and absent cache/reasoning", () => {
   const slides = buildWrappedSlides({
     ...slidePayload,
@@ -325,15 +342,15 @@ const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test("a late response from the previous provider cannot replace the selected provider's slides", async (t) => {
   const { document, requests } = mockBrowser(t);
-  openWrappedOverlay({ provider: "codex" });
+  openWrappedOverlay({ provider: "zcode" });
   const dialog = document.querySelector("dialog");
   const content = dialog.querySelector(".ww-content");
   let resolveOldPayload;
   requests[0].respond(new Promise((resolve) => { resolveOldPayload = resolve; }));
   await settle();
-  content.querySelector('[data-wrapped-provider="codex"]').click();
+  content.querySelector('[data-wrapped-provider="zcode"]').click();
   assert.ok(requests[0].signal.aborted);
-  assert.match(requests[1].url, /provider=codex/);
+  assert.match(requests[1].url, /provider=zcode/);
   requests[1].respond(slidePayload);
   await settle();
   assert.match(content.innerHTML, /Start Wrapped/);
@@ -341,7 +358,7 @@ test("a late response from the previous provider cannot replace the selected pro
   resolveOldPayload({ meta: { year: 2026, has_data: false } });
   await settle();
   assert.equal(content.innerHTML, selectedContent);
-  assert.equal(document.activeElement.dataset.wrappedProvider, "codex");
+  assert.equal(document.activeElement.dataset.wrappedProvider, "zcode");
 });
 
 test("a response resolving after close cannot change the dialog even before native close cleanup", async (t) => {

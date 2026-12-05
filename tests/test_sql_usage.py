@@ -26,7 +26,7 @@ class SqlUsageTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         with self.db.connect() as conn:
             conn.execute("update app_settings set merge_models_across_providers = 0")
-        for provider in ("codex", "claude", "opencode", "antigravity"):
+        for provider in unibase.PROVIDERS:
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/unused"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -103,7 +103,7 @@ class SqlUsageTests(unittest.TestCase):
         totals["sessions"] = len({event["thread_id"] for event in selected})
         totals["active_days"] = len(days)
         provider_breakdown = {}
-        for provider in ("codex", "claude", "opencode", "antigravity"):
+        for provider in unibase.PROVIDERS:
             provider_events = [event for event in selected if event["provider"] == provider]
             provider_breakdown[provider] = {
                 "events": len(provider_events),
@@ -163,6 +163,11 @@ class SqlUsageTests(unittest.TestCase):
             native_provider_id="google", input_tokens=15, cache_read=10, output_tokens=2,
             semantics="antigravity_transcript",
         )
+        self.pricing["models"]["zai/glm-5.4"] = {"input_cost_per_token": 1e-6}
+        self.add_event(
+            "zcode", "z1", "shared", "2026-07-16T19:30:00Z", "GLM-5.4",
+            native_provider_id="zai-api", input_tokens=11, semantics="zcode_recorded",
+        )
         self.add_event(
             "codex", "auto", "auto", "2026-07-16T20:00:00Z", dashboard_api.AUTO_REVIEW_MODEL,
             input_tokens=999, output_tokens=999,
@@ -202,7 +207,7 @@ class SqlUsageTests(unittest.TestCase):
             "peak_day_tokens": actual["peak_day_tokens"],
         }
         self.assertEqual(round_floats(actual_subset), round_floats(expected))
-        self.assertEqual(actual["diagnostics"]["summary"]["deduplicated_usage_updates"], 6)
+        self.assertEqual(actual["diagnostics"]["summary"]["deduplicated_usage_updates"], 7)
         self.assertEqual(actual["diagnostics"]["summary"]["counter_resets"], 1)
         self.assertEqual(
             actual["diagnostics"]["summary"]["deduplicated_tokens"],

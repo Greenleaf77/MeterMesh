@@ -1,0 +1,10 @@
+services:
+  metermesh:
+    volumes:
+      # Enable the optional mount from docker-compose.yml for the synthetic ZCode source.
+      - type: bind
+        source: ${HOME:?HOME must be set}/.zcode
+        target: ${HOME:?HOME must be set}/.zcode
+        read_only: true
+        bind:
+          create_host_path: false

@@ -3,13 +3,14 @@
 
 state_5.sqlite stores host-ABSOLUTE rollout paths, so it only becomes valid once
 we know where this repo is checked out. Committing a pre-baked copy would bake in
-somebody else's absolute path. opencode.db is generated for the same reason it is
-not committed: it is a binary artifact with no reason to live in git.
+somebody else's absolute path. The OpenCode and ZCode databases are generated
+here to keep binary fixtures out of git.
 
 Usage: make_fixtures.py <fixtures-home>
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -52,12 +53,23 @@ def write_codex_state(home: Path) -> Path:
     return state_path
 
 
-def write_opencode_db(home: Path) -> Path:
-    db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+def write_usage_db(db_path: Path, provider: str, input_tokens: int, output_tokens: int) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.unlink(missing_ok=True)
-    # Columns per opencode_usage.REQUIRED_MESSAGE_COLUMNS; `session` is read only
-    # for optional aggregate diagnostics but must exist for pragma table_info().
+    # Both providers support the OpenCode-compatible message schema.
+    timestamp = 1767398400000
+    session_id = f"smoke-{provider}-session"
+    data = {
+        "role": "assistant",
+        "providerID": "smoke-provider",
+        "modelID": f"smoke-{provider}-model",
+        "time": {"created": timestamp, "completed": timestamp + 5000},
+        "tokens": {
+            "input": input_tokens, "output": output_tokens, "reasoning": 0,
+            "cache": {"read": 0, "write": 0},
+        },
+        "cost": 0.5,
+    }
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("create table session (id text primary key, time_created integer)")
         conn.execute(
@@ -65,22 +77,10 @@ def write_opencode_db(home: Path) -> Path:
             "id text primary key, session_id text, time_created integer,"
             " time_updated integer, data text)"
         )
-        conn.execute(
-            "insert into session values ('smoke-opencode-session', 1767398400000)"
-        )
+        conn.execute("insert into session values (?, ?)", (session_id, timestamp))
         conn.execute(
             "insert into message values (?, ?, ?, ?, ?)",
-            (
-                "smoke-opencode-message",
-                "smoke-opencode-session",
-                1767398400000,
-                1767398400000,
-                '{"role": "assistant", "providerID": "smoke-provider",'
-                ' "modelID": "smoke-opencode-model",'
-                ' "time": {"created": 1767398400000, "completed": 1767398405000},'
-                ' "tokens": {"input": 5001, "output": 5002, "reasoning": 0,'
-                ' "cache": {"read": 0, "write": 0}}, "cost": 0.5}',
-            ),
+            (f"smoke-{provider}-message", session_id, timestamp, timestamp, json.dumps(data)),
         )
     return db_path
 
@@ -95,7 +95,8 @@ def main() -> None:
     if not home.is_dir():
         raise SystemExit(f"fixtures home does not exist: {home}")
     print(f"generated {write_codex_state(home)}")
-    print(f"generated {write_opencode_db(home)}")
+    print(f"generated {write_usage_db(home / '.local/share/opencode/opencode.db', 'opencode', 5001, 5002)}")
+    print(f"generated {write_usage_db(home / '.zcode/cli/db/db.sqlite', 'zcode', 6001, 6002)}")
 
 
 if __name__ == "__main__":

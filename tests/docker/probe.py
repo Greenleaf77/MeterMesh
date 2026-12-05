@@ -48,8 +48,11 @@ def main() -> None:
 
     state_model_key = model_key("codex", STATE_MODEL)
     meta_model_key = model_key("codex", META_MODEL)
+    zcode = models.get(model_key("zcode", "smoke-zcode-model"), {})
+    available = usage.get("available_providers")
 
     out: list[tuple[str, object]] = [
+        ("AVAILABLE_PROVIDERS", ",".join(available) if isinstance(available, list) else "-"),
         ("CODEX_STATE_MODEL", int(state_model_key in models)),
         ("CODEX_META_MODEL", int(meta_model_key in models)),
         ("ARCHIVE_INPUT", day_field(models, state_model_key, ARCHIVE_DAY, "input_tokens")),
@@ -60,6 +63,8 @@ def main() -> None:
         ("CLAUDE_OUTPUT", models.get(model_key("claude", "smoke-claude-model"), {}).get("output_tokens", "-")),
         ("OPENCODE_INPUT", models.get(model_key("opencode", "smoke-opencode-model"), {}).get("input_tokens", "-")),
         ("OPENCODE_OUTPUT", models.get(model_key("opencode", "smoke-opencode-model"), {}).get("output_tokens", "-")),
+        ("ZCODE_INPUT", zcode.get("input_tokens", "-")),
+        ("ZCODE_OUTPUT", zcode.get("output_tokens", "-")),
     ]
 
     codex_sources = settings.get("sources", {}).get("codex", [])

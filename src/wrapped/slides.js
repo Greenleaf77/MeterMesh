@@ -5,8 +5,8 @@ const countFormat = new Intl.NumberFormat("en-US");
 const decimalFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
 const moneyFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const dateFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-const providerLabels = { all: "All Providers", codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity" };
-const providerColors = { codex: "#8fe9ba", claude: "#f3aa86", opencode: "#8bdcff", antigravity: "#c3aaff" };
+const providerLabels = { all: "All Providers", codex: "Codex", claude: "Claude", opencode: "OpenCode", antigravity: "Antigravity", zcode: "ZCode" };
+const providerColors = { codex: "#8fe9ba", claude: "#f3aa86", opencode: "#8bdcff", antigravity: "#c3aaff", zcode: "#8ec5ff" };
 const htmlEntities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
 export const formatCount = (value) => countFormat.format(value ?? 0);

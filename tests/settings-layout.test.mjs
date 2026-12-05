@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import { providerOptions } from "../src/provider-state.js";
 
 const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
@@ -46,7 +48,7 @@ test("Settings uses General and Models tabs", () => {
 test("General exposes All-provider model merging", () => {
   assert.match(source, /id="settings-merge-models"/);
   assert.match(source, /Merge matching models in "All" mode/);
-  assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, and Antigravity/);
+  assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, Antigravity, and ZCode/);
   assert.match(source, /merge_models_across_providers/);
 });
 
@@ -65,8 +67,24 @@ test("source choices are compact wrapping rows without horizontal scrolling", ()
   assert.match(styles, /\.settings-source-list\s*\{[^}]*flex-wrap:\s*wrap/s);
 });
 
-test("General includes Antigravity in Sources", () => {
-  assert.match(source, /\["codex", "claude", "opencode", "antigravity"\]\.map\(\(provider\) => renderSourceGroup/);
+test("General lists all five source groups, including an uninstalled ZCode source", () => {
+  const renderer = source.slice(source.indexOf("function renderSourceGroup("), source.indexOf("async function openSettings("));
+  const html = vm.runInNewContext(`${renderer}renderSettingsDialog()`, {
+    providerOptions, settingsOpen: true, settingsActiveTab: "general",
+    settingsData: {
+      sources: { zcode: [{ source_id: "zcode-live", label: "Live ZCode", original: true, status: "not_installed" }] },
+      unibase: { counts: {} }
+    },
+    settingsDraft: { sources: [], non_working_weekdays: [] },
+    settingsLoading: false, settingsError: null, settingsApplyPending: false, settingsApplied: false,
+    resetConfirmOpen: false, weekdayOptions: [], settingsIsDirty: () => false,
+    escapeHtml: String, full: String, formatMegabytes: String
+  });
+  assert.deepEqual(
+    [...html.matchAll(/class="settings-source-group">\s*<h3>([^<]+)/g)].map(([, label]) => label),
+    ["CODEX", "CLAUDE", "OPENCODE", "ANTIGRAVITY", "ZCODE"]
+  );
+  assert.match(html, /Live ZCode[\s\S]*class="source-status status-not_installed">Not installed/);
 });
 
 test("legacy CODEX preferences are removed from Settings", () => {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import * as providerState from "../src/provider-state.js";
 import { WRAPPED_YEAR, isWrappedAvailable, isWrappedSyncing } from "../src/wrapped/config.js";
 
 const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
@@ -23,7 +24,9 @@ function dashboard({
   status = { generation: 1, source_sync: { state: "idle" }, fresh_at: null },
   usage = [committedUsage],
   cachedUsage,
-  refreshConflict
+  provider = "all",
+  refreshConflict,
+  settings
 } = {}) {
   const timers = new Map();
   let timerId = 0;
@@ -45,8 +48,8 @@ function dashboard({
       querySelector: () => null,
       querySelectorAll: () => []
     },
-    app, data, view, status, usage: [...usage], cachedUsage, refreshConflict,
-    providerOptions: [{ value: "all", label: "ALL" }],
+     app, data, view, status, usage: [...usage], cachedUsage, provider, refreshConflict, settings,
+     ...providerState,
     rangeOptions: [],
     percentageFormatter: new Intl.NumberFormat("en"),
     full: String, escapeHtml: String, compactNumber: String, formatTimestamp: String,
@@ -61,38 +64,52 @@ function dashboard({
   });
   vm.runInContext(`
     let manualRefreshPending = false, settingsOpen = false;
+    let settingsLoading = false, settingsError = null, settingsData = null, settingsDraft = null;
+    let settingsApplyPending = false, settingsApplied = false, settingsActiveTab = "general";
+    let operationPollTimer = null;
     let pendingSourceSyncConflict = null;
     let sourceSyncPollTimer = null;
     let currentData = data && withTotals(data);
-    let activeProvider = "all", activeTableView = view, activeRange = "30d", activeChartRange = "30d";
+     let activeProvider = provider, activeTableView = view, activeRange = "30d", activeChartRange = "30d";
+     let activeVisualization = "heatmap", cacheMode = "all", workdaysOnly = false;
     let customRangePending, customRangeOpen, chartCustomRangePending, chartCustomRangeOpen;
     let usageController = null, usageLoadTimer = null;
-    let requestSnapshot = "old", requestPage = 2;
+     let requestSnapshot = "old", requestPage = 2;
+     let requestGroup = "1m", requestPageSize = 25, dailyUsagePage = 3, modelUsagePage = 4;
+     const expandedModels = new Set(["old-model"]);
     let requestsPayload = { snapshot: "old", items: [{ timestamp: "2026-10-01" }] };
     let requestsController = null, requestsError = null;
     const usageCache = new Map(), diagnosticsCache = new Map(), diagnosticsErrors = new Map();
-    if (cachedUsage) usageCache.set(activeRange, withTotals(cachedUsage));
+     if (cachedUsage) usageCache.set(buildQuery(activeRange), withTotals(cachedUsage));
     const requestChildrenControllers = new Map(), requestChildrenErrors = new Map();
     const requestChildrenLoading = new Set(), expandedRequestGroups = new Set();
     let renderedItems = requestsPayload.items, requestsFetched = 0, usageFetched = 0, statusFetched = 0;
-    const renderedUsage = [];
+     const renderedUsage = [];
+     const usageScopes = [], urls = [];
+     const history = { replaceState(_state, _title, url) { urls.push(url); } };
     function updateTableView() { renderedItems = requestsPayload?.items || []; }
     function requestsParams() {
       const params = new URLSearchParams({page: String(requestPage)});
       if (requestSnapshot) params.set("snapshot", requestSnapshot);
       return params;
     }
-    function syncUrl() {}
-    function buildQuery(range) { return range; }
     function cancelDiagnosticsRequest() {}
     function diagnosticsKey(data) { return data.range; }
     function saveActiveChartState() {}
+    function settingsDraftFromData(payload) { return payload; }
+    async function pollOperation() {}
     function withTotals(data) { return { totals: {}, ...data }; }
     function renderTableView(data) {
       renderedUsage.push(data.sessions);
       return "";
     }
     async function fetch(url) {
+      if (url === "/api/settings") {
+        const next = await settings;
+        if (next instanceof TypeError) throw next;
+        if (typeof next === "number") return { ok: false, status: next };
+        return { ok: true, json: async () => next };
+      }
       if (url === "/api/sources/refresh") {
         return { ok: false, status: 409, json: async () => refreshConflict };
       }
@@ -102,8 +119,9 @@ function dashboard({
         if (typeof status === "number") return { ok: false, status };
         return { ok: true, json: async () => status };
       }
-      if (url.startsWith("/data.json")) {
-        usageFetched++;
+       if (url.startsWith("/api/usage?")) {
+         usageFetched++;
+         usageScopes.push(new URLSearchParams(url.split("?")[1]).get("provider"));
         const next = await usage.shift();
         if (next instanceof TypeError) throw next;
         if (typeof next === "number") return { ok: false, status: next };
@@ -116,8 +134,9 @@ function dashboard({
       }) };
     }
   ` + [
-    "invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "refreshSourceChanges",
-    "scheduleSourceSyncPoll", "dailySeries", "tokenSeries", "render", "load", "refresh"
+    "invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "renderCurrentData", "openSettings",
+     "refreshSourceChanges", "scheduleSourceSyncPoll", "dailySeries", "tokenSeries", "render", "load", "refresh",
+     "buildQuery", "syncUrl", "selectProvider", "resetUsageTablePages"
   ]
     .map(productionFunction).join("\n"), context);
 
@@ -131,7 +150,9 @@ function dashboard({
       await callback();
     },
     result: () => JSON.parse(run(`JSON.stringify({
-      currentData, renderedItems, renderedUsage, requestPage, requestsFetched, requestSnapshot, usageFetched, statusFetched
+       currentData, activeProvider, activeTableView, renderedItems, renderedUsage, requestPage, requestsFetched, requestSnapshot,
+       usageFetched, statusFetched, usageScopes, urls, dailyUsagePage, modelUsagePage, expandedModels: [...expandedModels],
+       settingsOpen, settingsLoading, settingsData, settingsError
     })`))
   };
 }
@@ -391,6 +412,134 @@ test("cached usage cannot clear a known source sync before a fresh response arri
   await loading;
   assert.deepEqual(board.result().renderedUsage, [9, 15]);
   assert.equal(isWrappedSyncing(board.result().currentData), false);
+});
+
+const providerButtons = (html) => [...html.matchAll(/class="seg provider-option [^"]*"[^>]*data-provider="([^"]+)"/g)]
+  .map(([, provider]) => provider);
+
+test("the dashboard header shows only All and connected providers after a usage response", async () => {
+  const board = dashboard({
+    data: null, view: "usage", provider: "zcode",
+    usage: [{ ...committedUsage, provider: "zcode", available_providers: ["codex", "zcode"] }]
+  });
+  await board.run("refresh()");
+  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex", "zcode"]);
+  assert.match(board.app.innerHTML, /data-provider="zcode" aria-pressed="true"/);
+});
+
+test("unknown fresh availability preserves the selected scope even when an older backend returned All", async () => {
+  const board = dashboard({
+    data: null, view: "usage", provider: "zcode",
+    usage: [{ ...committedUsage, provider: "all" }]
+  });
+  board.run("syncUrl()");
+  await board.run("refresh()");
+  assert.equal(board.result().activeProvider, "zcode");
+  assert.deepEqual(board.result().usageScopes, ["zcode"]);
+  assert.equal(board.result().urls.length, 1);
+  assert.match(board.result().urls[0], /provider=zcode/);
+  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex", "claude", "opencode", "antigravity", "zcode"]);
+  assert.match(board.app.innerHTML, /data-provider="zcode" aria-pressed="true"/);
+});
+
+for (const background of [false, true]) {
+  test(`${background ? "background refresh" : "initial load"} fetches All once after an authoritative provider removal`, async () => {
+    let respondToSelected;
+    const selected = new Promise((resolve) => { respondToSelected = resolve; });
+    const board = dashboard({
+      data: background ? { ...committedUsage, provider: "zcode", available_providers: ["zcode"] } : null,
+      provider: "zcode", view: "usage",
+      cachedUsage: { ...committedUsage, provider: "zcode", available_providers: [], sessions: 4 },
+      usage: [selected, { ...committedUsage, provider: "all", available_providers: [], sessions: 40 }]
+    });
+    board.run("syncUrl()");
+    const loading = board.run(`refresh({ background: ${background} })`);
+    assert.equal(board.result().activeProvider, "zcode");
+    assert.deepEqual(board.result().usageScopes, ["zcode"]);
+    assert.equal(board.result().urls.length, 1);
+
+    respondToSelected({ ...committedUsage, provider: "zcode", available_providers: [], sessions: 7 });
+    await loading;
+
+    const result = board.result();
+    assert.deepEqual(result.usageScopes, ["zcode", "all"]);
+    assert.deepEqual(result.renderedUsage, [4, 40]);
+    assert.equal(result.currentData.provider, "all");
+    assert.equal(result.activeProvider, "all");
+    assert.equal(result.urls.length, 2);
+    assert.match(result.urls[1], /provider=all/);
+    assert.equal(result.requestPage, 1);
+    assert.equal(result.requestSnapshot, null);
+    assert.equal(result.dailyUsagePage, 1);
+    assert.equal(result.modelUsagePage, 1);
+    assert.deepEqual(result.expandedModels, []);
+    assert.deepEqual(providerButtons(board.app.innerHTML), ["all"]);
+  });
+}
+
+test("a failed All fallback reports the error without retrying the scope switch", async () => {
+  const board = dashboard({
+    data: null, provider: "zcode", view: "usage",
+    usage: [{ ...committedUsage, provider: "zcode", available_providers: [] }, 503]
+  });
+  const loading = board.run("refresh()");
+  await new Promise(setImmediate);
+  assert.deepEqual(board.result().usageScopes, ["zcode", "all"]);
+  assert.equal(board.nextDelay(), undefined);
+  await loading;
+  assert.match(board.app.innerHTML, /MeterMesh · ALL[\s\S]*HTTP 503/);
+  assert.deepEqual(board.result().renderedUsage, []);
+});
+
+test("a late availability response for an aborted request cannot move the new selection to All", async () => {
+  let respondToFirst;
+  const first = new Promise((resolve) => { respondToFirst = resolve; });
+  const board = dashboard({
+    data: null, provider: "zcode", view: "usage",
+    usage: [first, { ...committedUsage, provider: "codex", available_providers: ["codex", "zcode"] }]
+  });
+  const loading = board.run("refresh()");
+  await board.run('activeProvider = "codex"; syncUrl(); refresh()');
+  respondToFirst({ ...committedUsage, provider: "zcode", available_providers: [], sessions: 7 });
+  await loading;
+  assert.deepEqual(board.result().usageScopes, ["zcode", "codex"]);
+  assert.deepEqual(board.result().renderedUsage, [15]);
+  assert.equal(board.result().activeProvider, "codex");
+  assert.equal(board.result().currentData.provider, "codex");
+});
+
+test("a pending Settings response completing during fallback to All defers render until All resolves", async () => {
+  let respondToSettings;
+  let respondToAll;
+  const pendingSettings = new Promise((resolve) => { respondToSettings = resolve; });
+  const pendingAll = new Promise((resolve) => { respondToAll = resolve; });
+  const board = dashboard({
+    data: { ...committedUsage, provider: "zcode" },
+    provider: "zcode",
+    view: "usage",
+    usage: [{ ...committedUsage, provider: "zcode", available_providers: ["codex"] }, pendingAll],
+    settings: pendingSettings
+  });
+
+  const opening = board.run("openSettings()");
+  const refreshing = board.run("refresh()");
+  await new Promise(setImmediate);
+  assert.equal(board.result().currentData, null);
+  assert.deepEqual(board.result().usageScopes, ["zcode", "all"]);
+
+  respondToSettings({ revision: 3, unibase: { current_operation: activeOperation } });
+  await opening;
+  assert.equal(board.result().currentData, null);
+  assert.equal(board.result().settingsLoading, false);
+  assert.equal(board.result().settingsData.revision, 3);
+  assert.equal(board.result().settingsError, null);
+  assert.deepEqual(board.result().renderedUsage, [15]);
+
+  respondToAll({ ...committedUsage, provider: "all", available_providers: ["codex"], sessions: 42 });
+  await refreshing;
+  assert.equal(board.result().currentData.provider, "all");
+  assert.equal(board.result().currentData.operation.operation_id, activeOperation.operation_id);
+  assert.deepEqual(board.result().renderedUsage, [15, 42]);
 });
 
 test("initial load retries transient network and HTTP errors and shows startup status", async () => {

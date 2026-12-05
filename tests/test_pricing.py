@@ -89,6 +89,53 @@ class PricingTests(unittest.TestCase):
                 )
                 self.assertEqual(fallback[model]["cache_creation_input_token_cost_above_1hr"], hour)
 
+    def test_folded_zcode_lookup_preserves_original_keys_and_vendor_precedence(self):
+        catalog = dict.fromkeys((
+            "zai/glm-5.4", "zai/glm-5.3-flash", "openai/glm-5", "zai/glm-5",
+            "foo/Bar", "openai/bar", "GLM-5.4-exact", "openai/glm-5.4-exact",
+        ))
+        for model, expected in (
+            ("GLM-5.4", "zai/glm-5.4"), ("GLM-5.3-Flash", "zai/glm-5.3-flash"),
+            ("ZAI/GLM-5", "zai/glm-5"), ("openai/GLM-5", "openai/glm-5"),
+            ("zai/glm-5-20261201", "zai/glm-5"), ("ZAI/GLM-5-20261201", "zai/glm-5"),
+            ("FOO/BAR-20261201[1M]", "foo/Bar"), ("GLM-5.4-exact", "GLM-5.4-exact"),
+            ("GLM-99", None),
+        ):
+            with self.subTest(model=model):
+                self.assertEqual(dashboard_api.model_price_key(model, catalog), expected)
+        rates_catalog = {
+            "models": {
+                "openai/glm-5": {"input_cost_per_token": 1, "output_cost_per_token": 1},
+                "zai/glm-5": {"input_cost_per_token": 2, "output_cost_per_token": 2},
+            },
+            "fallback": {},
+        }
+        self.assertEqual(dashboard_api.model_token_rates("zai/glm-5-20261201", rates_catalog)[0], 2)
+        self.assertEqual(dashboard_api.model_token_rates("ZAI/GLM-5-20261201", rates_catalog)[0], 2)
+        self.assertEqual(dashboard_api.model_token_rates("openai/glm-5-20261201", rates_catalog)[0], 1)
+        mixed_catalog = {
+            "models": {
+                "openai/glm-5": {"input_cost_per_token": 1, "output_cost_per_token": 1},
+                "ZAI/GLM-5": {"input_cost_per_token": 3, "output_cost_per_token": 3},
+            },
+            "fallback": {},
+        }
+        self.assertEqual(dashboard_api.model_price_key("zai/glm-5-20261201", mixed_catalog["models"]), "ZAI/GLM-5")
+        self.assertEqual(dashboard_api.model_token_rates("zai/glm-5-20261201", mixed_catalog)[0], 3)
+        del catalog["zai/glm-5.4"]
+        catalog["zhipu/glm-5.4"] = None
+        self.assertEqual(dashboard_api.model_price_key("GLM-5.4", catalog), "zhipu/glm-5.4")
+
+    def test_refresh_replaces_folded_lookup_without_changing_previous_catalog(self):
+        self.fetch.side_effect = [
+            response({"zai/glm-5.4": {"input_cost_per_token": 1}}),
+            response({"Zhipu/GLM-5.4": {"input_cost_per_token": 2}}),
+        ]
+        original = dashboard_api.load_pricing()
+        refreshed = dashboard_api.load_pricing(force=True)
+        self.assertEqual(dashboard_api.model_token_rates("GLM-5.4", original)[0], 1)
+        self.assertEqual(dashboard_api.model_token_rates("GLM-5.4", refreshed)[0], 2)
+
     def test_cache_write_hour_rate_uses_catalog_or_twice_input(self):
         price = {"input_cost_per_token": 2, "cache_creation_input_token_cost": 2.5}
         pricing = {"models": {"test": price}, "fallback": {}}
@@ -472,17 +519,24 @@ class PricingTests(unittest.TestCase):
 
         startup.thread.return_value.start.side_effect = warmup
         startup.server.return_value.serve_forever.side_effect = serve
+        zcode_path = self.cache_path.with_name("custom-zcode.sqlite")
         with (
-            patch.object(sys, "argv", ["dashboard_api.py", "--unibase-db", str(handler.unibase_path), "--port", "0"]),
+            patch.object(sys, "argv", [
+                "dashboard_api.py", "--unibase-db", str(handler.unibase_path),
+                "--zcode-db", str(zcode_path), "--port", "0",
+            ]),
             patch.object(dashboard_api, "DashboardHandler", StartupHandler),
             patch.object(dashboard_api, "ThreadingHTTPServer", startup.server),
             patch.object(dashboard_api.threading, "Thread", startup.thread),
-            patch.object(dashboard_api, "bootstrap_unibase"),
-            patch.object(dashboard_api, "schedule_enabled_sources_refresh"),
-            patch.object(dashboard_api, "start_source_refresh_scheduler"),
+            patch.object(dashboard_api, "bootstrap_unibase") as bootstrap,
+            patch.object(dashboard_api, "schedule_enabled_sources_refresh") as schedule_initial,
+            patch.object(dashboard_api, "start_source_refresh_scheduler") as schedule_periodic,
         ):
             dashboard_api.main()
 
+        self.assertEqual(StartupHandler.zcode_db_path, zcode_path)
+        for callback in (bootstrap, schedule_initial, schedule_periodic):
+            self.assertEqual(callback.call_args.kwargs["zcode_live_db"], zcode_path)
         startup.thread.assert_called_once_with(
             target=dashboard_api.load_pricing, name="metermesh-pricing-warmup", daemon=True,
         )

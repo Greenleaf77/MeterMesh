@@ -11,6 +11,11 @@
 
 set -euo pipefail
 
+set --
+if [[ -n "${ZCODE_USAGE_DB:-}" ]]; then
+  set -- --zcode-db "${ZCODE_USAGE_DB}"
+fi
+
 exec python3 /app/docker/server.py \
   --host 0.0.0.0 \
   --port 8765 \
@@ -18,4 +23,5 @@ exec python3 /app/docker/server.py \
   --db              "${CODEX_USAGE_DB}" \
   --claude-projects "${CLAUDE_PROJECTS_DIR}" \
   --opencode-db     "${OPENCODE_USAGE_DB}" \
-  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}"
+  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}" \
+  "$@"

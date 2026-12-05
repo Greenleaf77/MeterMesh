@@ -17,7 +17,7 @@ class AllProviderTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         with self.db.connect() as conn:
             conn.execute("update app_settings set merge_models_across_providers = 0")
-        for provider in ("codex", "claude", "opencode", "antigravity"):
+        for provider in ("codex", "claude", "opencode", "antigravity", "zcode"):
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/unused"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -126,6 +126,18 @@ class AllProviderTests(unittest.TestCase):
         diagnostic = {"events": 1, "sources": 1, "stale_sources": 0, "error_sources": 0}
         self.assertEqual(all_data["diagnostics"]["provider_breakdown"]["antigravity"], diagnostic)
         self.assertEqual(scoped["diagnostics"]["provider_breakdown"], {"antigravity": diagnostic})
+
+    def test_zcode_usage_uses_catalog_rate_in_provider_and_all_scopes(self):
+        self.add_event("zcode", 100, 0, 0, 5, None, "unavailable", model="GLM-5.4", semantics="zcode_recorded")
+        self.db.rebuild_active_events()
+        self.pricing["models"] = {"zai/glm-5.4": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}
+        scoped = self.load("zcode")
+        self.assertEqual(scoped["provider_label"], "ZCode")
+        self.assertEqual(scoped["totals"]["total_tokens"], 105)
+        self.assertAlmostEqual(scoped["cost"]["estimated"], 0.00011)
+        all_data = self.load()
+        self.assertIn("ZCode · GLM-5.4", {row["model"] for row in all_data["models"]})
+        self.assertEqual(all_data["provider_breakdown"]["zcode"]["events"], 1)
 
     def test_chart_models_do_not_expose_persisted_color_slots(self):
         data = self.load("all")

@@ -19,6 +19,9 @@ services:
       CLAUDE_PROJECTS_DIR: ${HOME}/.claude/projects
       OPENCODE_USAGE_DB: ${HOME}/.local/share/opencode/opencode.db
       ANTIGRAVITY_DATA_DIR: ${HOME}/.gemini/antigravity
+      # Optional ZCode overrides; bind mount the corresponding storage directory below.
+      # ZCODE_STORAGE_DIR: ${HOME}/.zcode
+      # ZCODE_USAGE_DB: ${HOME}/.zcode/cli/db/db.sqlite
     volumes:
       - metermesh-unibase:/data/unibase
       - type: bind
@@ -43,6 +46,13 @@ services:
       # - type: bind
       #   source: ${HOME:?HOME must be set}/.gemini/antigravity
       #   target: ${HOME:?HOME must be set}/.gemini/antigravity
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+      # Uncomment to index an existing ZCode installation.
+      # - type: bind
+      #   source: ${HOME:?HOME must be set}/.zcode
+      #   target: ${HOME:?HOME must be set}/.zcode
       #   read_only: true
       #   bind:
       #     create_host_path: false

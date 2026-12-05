@@ -25,7 +25,7 @@ class WrappedTests(unittest.TestCase):
         }
         self.event_count = 0
         self.failed_event_keys = []
-        for provider in ("codex", "claude", "opencode", "antigravity"):
+        for provider in ("codex", "claude", "opencode", "antigravity", "zcode"):
             self.db.register_source(DiscoveredSource(
                 provider, provider, "live", Path("/unused"), "live", provider,
                 True, 1000, None, None, "ready",
@@ -281,6 +281,17 @@ class WrappedTests(unittest.TestCase):
         with self.db.connect() as conn:
             conn.execute("update app_settings set merge_models_across_providers = 0, revision = revision + 1")
         self.assertEqual(self.wrapped()["models"]["distinct_count"], 3)
+
+    def test_wrapped_includes_zcode_in_all_and_provider_scopes(self):
+        self.event("2026-02-01T12:00:00+00:00", model="GLM-5.4", provider="zcode", input_tokens=12, read=5, output=3)
+        self.event("2026-02-02T12:00:00+00:00", provider="codex", output=2)
+        scoped = self.wrapped(provider="zcode")
+        self.assertEqual(scoped["meta"]["provider_label"], "ZCode")
+        self.assertEqual(scoped["opener"]["total_requests"], 1)
+        providers = self.wrapped()["providers"]
+        self.assertEqual([(item["provider"], item["label"]) for item in providers["items"]],
+                         [("zcode", "ZCode"), ("codex", "Codex")])
+        self.assertEqual(providers["monthly"][1]["totals_by_provider"]["zcode"], 20)
 
     def test_top_five_cost_rank_and_recorded_cost(self):
         for rank, model in enumerate(("a", "b", "c", "d", "e", "f")):

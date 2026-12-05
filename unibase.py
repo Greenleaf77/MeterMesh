@@ -16,9 +16,9 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
-PROVIDERS = ("codex", "claude", "opencode", "antigravity")
+PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode")
 ANTIGRAVITY_TRANSCRIPT_GLOB = "brain/*/.system_generated/logs/transcript.jsonl"
 SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 400}
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
@@ -132,6 +132,13 @@ def default_opencode_data_dir(environ: dict[str, str] | None = None) -> Path:
     return (Path(xdg_data_home).expanduser() if xdg_data_home else Path.home() / ".local" / "share") / "opencode"
 
 
+def default_zcode_db_path(environ: dict[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    storage_dir = env.get("ZCODE_STORAGE_DIR")
+    root = Path(storage_dir).expanduser() if storage_dir else Path.home() / ".zcode"
+    return root / "cli" / "db" / "db.sqlite"
+
+
 def default_antigravity_data_dir(environ: dict[str, str] | None = None) -> Path:
     env = os.environ if environ is None else environ
     configured = env.get("ANTIGRAVITY_DATA_DIR")
@@ -197,7 +204,7 @@ def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
 SOURCES_SCHEMA = """
 create table {table_name} (
     source_id text primary key,
-    provider text not null check (provider in ('codex', 'claude', 'opencode', 'antigravity')),
+    provider text not null check (provider in ('codex', 'claude', 'opencode', 'antigravity', 'zcode')),
     kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
     root_path text not null,
     claude_projects_path text,
@@ -717,6 +724,30 @@ class Unibase:
                         conn.execute("alter table sources add column claude_projects_path text")
                     conn.execute("pragma user_version = 13")
                     conn.commit()
+                    version = 13
+                if version == 13:
+                    conn.execute("pragma foreign_keys = off")
+                    try:
+                        conn.execute("begin immediate")
+                        conn.execute(SOURCES_SCHEMA.format(table_name="sources_new"))
+                        columns = """
+                            source_id, provider, kind, root_path, claude_projects_path, relative_name,
+                            label, enabled, priority, snapshot_id, snapshot_date, discovery_status, stale,
+                            last_successful_generation, file_count, event_count, last_successful_scan,
+                            error, inventory_signature, stable_inventory_count, created_at, updated_at
+                        """
+                        conn.execute(f"insert into sources_new({columns}) select {columns} from sources")
+                        conn.execute("drop table sources")
+                        conn.execute("alter table sources_new rename to sources")
+                        conn.execute("pragma user_version = 14")
+                        if conn.execute("pragma foreign_key_check").fetchone() is not None:
+                            raise RuntimeError("Unibase schema migration left invalid foreign keys")
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.execute("pragma foreign_keys = on")
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:
@@ -882,6 +913,12 @@ class Unibase:
                     snapshot_id = excluded.snapshot_id,
                     snapshot_date = excluded.snapshot_date,
                     discovery_status = excluded.discovery_status,
+                    stale = case
+                        when sources.kind = 'legacy_backup' and sources.provider in ('opencode', 'zcode')
+                            and sources.last_successful_scan is not null
+                            and sources.inventory_signature is not excluded.inventory_signature then 1
+                        else sources.stale
+                    end,
                     inventory_signature = excluded.inventory_signature,
                     stable_inventory_count = excluded.stable_inventory_count,
                     updated_at = excluded.updated_at
@@ -1555,7 +1592,7 @@ def _eligible_paths(provider: str, root: Path) -> list[Path]:
         return claude_usage_files(root)
     if provider == "antigravity":
         return sorted(path for path in root.glob(ANTIGRAVITY_TRANSCRIPT_GLOB) if path.is_file())
-    db = root / "opencode.db"
+    db = root / ("db.sqlite" if provider == "zcode" else "opencode.db")
     return [db] if db.is_file() else []
 
 
@@ -1566,7 +1603,14 @@ def _inventory_signature(provider: str, root: Path) -> str | None:
     inventory = []
     for path in paths:
         stat = path.stat()
-        inventory.append((path.relative_to(root).as_posix(), stat.st_size, stat.st_mtime_ns))
+        rel_name = path.relative_to(root).as_posix()
+        inventory.append((rel_name, stat.st_size, stat.st_mtime_ns))
+        if provider in {"opencode", "zcode"}:
+            try:
+                wal_stat = path.with_name(path.name + "-wal").stat()
+            except FileNotFoundError:
+                continue
+            inventory.append((rel_name + "-wal", wal_stat.st_size, wal_stat.st_mtime_ns))
     return hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -1579,13 +1623,15 @@ def _legacy_roots(provider: str, child: Path) -> list[Path]:
     elif provider == "antigravity":
         for name in ("antigravity", "antigravity-cli"):
             candidates.extend((child / name, child / ".gemini" / name))
+    elif provider == "zcode":
+        candidates.extend((child / "zcode", child / "cli" / "db", child / ".zcode" / "cli" / "db"))
     else:
         candidates.extend((child / "opencode", child / ".local" / "share" / "opencode"))
     return [candidate for candidate in candidates if _eligible_paths(provider, candidate)]
 
 
 def discover_backup_sources(provider: str, add_stat_dir: Path) -> list[DiscoveredSource]:
-    if provider == "antigravity":
+    if provider in {"antigravity", "zcode"}:
         if not add_stat_dir.is_dir():
             return []
     else:
@@ -1652,6 +1698,7 @@ def register_default_sources(
     claude_projects_path: Path | None = None,
     opencode_root: Path | None = None,
     antigravity_root: Path | None = None,
+    zcode_root: Path | None = None,
 ) -> list[dict]:
     if claude_projects_path is not None:
         claude_projects_path = claude_projects_path.expanduser()
@@ -1663,9 +1710,10 @@ def register_default_sources(
         "claude": (claude_root or Path.home() / ".claude").expanduser(),
         "opencode": (opencode_root or default_opencode_data_dir()).expanduser(),
         "antigravity": (antigravity_root or default_antigravity_data_dir()).expanduser(),
+        "zcode": (zcode_root or default_zcode_db_path().parent).expanduser(),
     }
     for provider, root in roots.items():
-        if provider != "antigravity":
+        if provider not in {"antigravity", "zcode"}:
             try:
                 root.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
@@ -1673,8 +1721,9 @@ def register_default_sources(
                     raise
         add_stat = root / "add_stat"
         live_root = root
+        label = "Live ZCode" if provider == "zcode" else f"Live {provider.title()}"
         source = DiscoveredSource(
-            stable_id(provider, "live"), provider, "live", live_root, "live", f"Live {provider.title()}",
+            stable_id(provider, "live"), provider, "live", live_root, "live", label,
             True, SOURCE_PRIORITIES["live"], None, None, "not_indexed",
             claude_projects_path=claude_projects_path if provider == "claude" else None,
         )

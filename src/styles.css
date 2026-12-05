@@ -314,6 +314,10 @@ h2 {
   color: var(--violet);
 }
 
+:root[data-provider="zcode"] .provider-option.active .provider-option-logo {
+  color: var(--blue);
+}
+
 .settings-trigger {
   display: inline-flex;
   min-height: 38px;
@@ -1369,6 +1373,7 @@ th.num .table-sort-trigger {
 .health-provider-card[data-provider="claude"] { --provider-health-color: var(--amber); }
 .health-provider-card[data-provider="opencode"] { --provider-health-color: var(--cyan); }
 .health-provider-card[data-provider="antigravity"] { --provider-health-color: var(--violet); }
+.health-provider-card[data-provider="zcode"] { --provider-health-color: var(--blue); }
 
 .health-provider-head {
   display: flex;
@@ -1474,6 +1479,7 @@ th.num .table-sort-trigger {
 .health-source-logo.provider-claude { --provider-health-color: var(--amber); }
 .health-source-logo.provider-opencode { --provider-health-color: var(--cyan); }
 .health-source-logo.provider-antigravity { --provider-health-color: var(--violet); }
+.health-source-logo.provider-zcode { --provider-health-color: var(--blue); }
 
 .health-source-provider-logo {
   width: 15px;
@@ -1633,6 +1639,10 @@ th.num .table-sort-trigger {
 
 .request-provider.provider-antigravity {
   color: color-mix(in srgb, var(--violet) 85%, var(--chalk));
+}
+
+.request-provider.provider-zcode {
+  color: var(--blue);
 }
 
 .request-values {

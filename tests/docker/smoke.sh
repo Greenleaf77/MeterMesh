@@ -33,11 +33,13 @@ ADD_STAT_DIRS=(
   "$FIXTURES_HOME/.codex/add_stat"
   "$FIXTURES_HOME/.claude/add_stat"
   "$FIXTURES_HOME/.local/share/opencode/add_stat"
+  "$FIXTURES_HOME/.zcode/cli/db/add_stat"
 )
 SOURCE_DIRS=(
   "$FIXTURES_HOME/.codex"
   "$FIXTURES_HOME/.claude"
   "$FIXTURES_HOME/.local/share/opencode"
+  "$FIXTURES_HOME/.zcode"
 )
 MISSING_SOURCE="$FIXTURES_HOME/.local/share/opencode"
 MISSING_SOURCE_BACKUP="$FIXTURES_HOME/.local/share/opencode.smoke-missing"
@@ -61,7 +63,7 @@ host_mode() { # path -> octal permission bits of a host file
 
 compose() { # runs compose with the fixtures HOME + host UID/GID
   HOME="$FIXTURES_HOME" METERMESH_UID="$UID_VAL" METERMESH_GID="$GID_VAL" \
-    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$SCRIPT_DIR/compose.zcode.yml" "$@"
 }
 
 teardown() {
@@ -71,7 +73,9 @@ teardown() {
   # Leave the fixtures exactly as committed: no generated dbs, no add_stat.
   rm -rf "${ADD_STAT_DIRS[@]}"
   rm -f "$FIXTURES_HOME/.codex/state_5.sqlite" \
-        "$FIXTURES_HOME/.local/share/opencode/opencode.db"
+        "$FIXTURES_HOME/.local/share/opencode/opencode.db" \
+        "$FIXTURES_HOME/.zcode/cli/db/db.sqlite"
+  rmdir "$FIXTURES_HOME/.zcode/cli/db" "$FIXTURES_HOME/.zcode/cli" "$FIXTURES_HOME/.zcode" 2>/dev/null || true
   if [ -d "$MISSING_SOURCE_BACKUP" ] && [ ! -e "$MISSING_SOURCE" ]; then
     mv "$MISSING_SOURCE_BACKUP" "$MISSING_SOURCE"
   fi
@@ -295,6 +299,11 @@ check_eq "3002" "$CLAUDE_OUTPUT" "claude output_tokens"
 # the compose file does not mount -> resync fails.
 check_eq "5001" "$OPENCODE_INPUT" "opencode input_tokens"
 check_eq "5002" "$OPENCODE_OUTPUT" "opencode output_tokens"
+
+# catches: missing ZCode bind/default discovery, or the API listing an unmounted provider.
+check_eq "6001" "$ZCODE_INPUT" "zcode input_tokens"
+check_eq "6002" "$ZCODE_OUTPUT" "zcode output_tokens"
+check_eq "codex,claude,opencode,zcode" "$AVAILABLE_PROVIDERS" "only mounted providers are available"
 
 # --------------------------------------------------------------------------
 # These are NOT platform-gated. The Unibase index lives on a named volume, and a

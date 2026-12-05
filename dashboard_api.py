@@ -55,6 +55,8 @@ from unibase import (
     resolve_unibase_path,
     sanitize_error,
 )
+from zcode_usage import PARSER_VERSION as ZCODE_PARSER_VERSION
+from zcode_usage import import_zcode_source, resolve_zcode_db
 
 
 DEFAULT_DB = Path.home() / ".codex" / "state_5.sqlite"
@@ -67,7 +69,7 @@ ACTIVITY_IDLE_TIMEOUT_SECONDS = 10 * 60
 AUTO_REVIEW_MODEL = "codex-auto-review"
 WRAPPED_ENABLED = True
 PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
-PRICING_PROVIDER_PREFIXES = ("openai/", "anthropic/", "gemini/", "google/", "vertex_ai/")
+PRICING_PROVIDER_PREFIXES = ("openai/", "anthropic/", "gemini/", "google/", "vertex_ai/", "zai/", "zhipu/")
 PRICING_CACHE_SECONDS = 600
 PRICING_FALLBACK_RETRY_SECONDS = 30
 PRICING_TIMEOUT_SECONDS = 8.0
@@ -378,6 +380,17 @@ def _valid_pricing_models(models: object) -> bool:
     return True
 
 
+def _folded_price_keys(models: dict) -> dict[str, str]:
+    keys = {}
+    for key in models:
+        if isinstance(key, str):
+            keys.setdefault(key.casefold(), key)
+    return keys
+
+
+FALLBACK_PRICE_KEYS = _folded_price_keys(FALLBACK_PRICING)
+
+
 def _read_pricing_disk_cache(path: Path) -> dict | None:
     if not stat.S_ISREG(path.lstat().st_mode):
         return None
@@ -449,7 +462,9 @@ def _offline_pricing(path: Path | None) -> dict:
                     "source": "LiteLLM cached",
                     "loaded_at": catalog.get("loaded_at") if isinstance(catalog.get("loaded_at"), str) else None,
                     "models": catalog["models"],
+                    "model_price_keys": _folded_price_keys(catalog["models"]),
                     "fallback": FALLBACK_PRICING,
+                    "fallback_price_keys": FALLBACK_PRICE_KEYS,
                     "error": None,
                     "catalog_version": version,
                 }
@@ -463,7 +478,8 @@ def _offline_pricing(path: Path | None) -> dict:
 
     return {
         "source": "bundled fallback", "loaded_at": None, "models": FALLBACK_PRICING,
-        "fallback": FALLBACK_PRICING, "error": None, "catalog_version": "bundled",
+        "model_price_keys": FALLBACK_PRICE_KEYS, "fallback": FALLBACK_PRICING,
+        "fallback_price_keys": FALLBACK_PRICE_KEYS, "error": None, "catalog_version": "bundled",
     }
 
 
@@ -528,12 +544,18 @@ def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force
                 loaded_at = None
         if not isinstance(loaded_at, str) or not loaded_at:
             loaded_at = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        models = catalog["models"]
+        folded_keys = catalog.get("model_price_keys")
+        if folded_keys is None:
+            folded_keys = FALLBACK_PRICE_KEYS if models is FALLBACK_PRICING else _folded_price_keys(models)
         pricing = {
             "source": source,
             "url": PRICING_URL,
             "loaded_at": loaded_at,
-            "models": catalog["models"],
+            "models": models,
+            "model_price_keys": folded_keys,
             "fallback": FALLBACK_PRICING,
+            "fallback_price_keys": FALLBACK_PRICE_KEYS,
             "error": error,
             "catalog_version": time.monotonic_ns(),
         }
@@ -553,24 +575,54 @@ def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force
         return pricing
 
 
-def model_price_key(model: str, pricing_models: dict) -> str | None:
-    if model in pricing_models:
-        return model
-    base_model = model
-    for prefix in PRICING_PROVIDER_PREFIXES:
-        if base_model.startswith(prefix):
-            base_model = base_model.removeprefix(prefix)
-            break
-    no_context = re.sub(r"\[\d+[mk]\]$", "", base_model, flags=re.I)
+def _model_price_names(model: str) -> tuple[str, str, str]:
+    no_context = re.sub(r"\[\d+[mk]\]$", "", model, flags=re.I)
     no_date = re.sub(r"-\d{8}$", "", no_context)
-    for name in dict.fromkeys((
+    return model, no_context, no_date
+
+
+def _normalized_model_names(base_model: str) -> tuple[str, ...]:
+    _, no_context, no_date = _model_price_names(base_model)
+    return tuple(dict.fromkeys((
         base_model, normalize_antigravity_model(base_model),
         no_context, normalize_antigravity_model(no_context), no_date, normalize_antigravity_model(no_date),
-    )):
+    )))
+
+
+def _model_price_candidates(base_model: str):
+    for name in _normalized_model_names(base_model):
         for prefix in ("", *PRICING_PROVIDER_PREFIXES):
-            candidate = f"{prefix}{name}"
+            yield f"{prefix}{name}"
+
+
+def model_price_key(model: str, pricing_models: dict, *, folded_keys: dict[str, str] | None = None) -> str | None:
+    if model in pricing_models:
+        return model
+    vendor, separator, bare_model = model.partition("/")
+    if vendor and separator and bare_model:
+        for name in _normalized_model_names(bare_model):
+            candidate = f"{vendor}/{name}"
             if candidate in pricing_models:
                 return candidate
+        if folded_keys is None:
+            folded_keys = _folded_price_keys(pricing_models)
+        for name in _normalized_model_names(bare_model):
+            key = folded_keys.get(f"{vendor}/{name}".casefold())
+            if key is not None:
+                return key
+    base_model = bare_model if vendor and separator and bare_model and f"{vendor}/" in PRICING_PROVIDER_PREFIXES else model
+    for candidate in _model_price_candidates(base_model):
+        if candidate in pricing_models:
+            return candidate
+
+    if folded_keys is None:
+        folded_keys = _folded_price_keys(pricing_models)
+    if vendor and separator and bare_model:
+        base_model = bare_model
+    for candidate in _model_price_candidates(base_model):
+        key = folded_keys.get(candidate.casefold())
+        if key is not None:
+            return key
     return None
 
 
@@ -584,10 +636,10 @@ def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, f
     """Return the standard four rates followed by the 1-hour cache write rate."""
     models = pricing["models"]
     fallback = pricing["fallback"]
-    price_key = model_price_key(model, models)
+    price_key = model_price_key(model, models, folded_keys=pricing.get("model_price_keys"))
     price_source = models
     if price_key is None:
-        price_key = model_price_key(model, fallback)
+        price_key = model_price_key(model, fallback, folded_keys=pricing.get("fallback_price_keys"))
         price_source = fallback
     if price_key is None:
         return None
@@ -1374,6 +1426,7 @@ def load_usage(
 
 PROVIDER_LABELS = {
     "all": "All", "codex": "Codex", "claude": "Claude", "opencode": "OpenCode", "antigravity": "Antigravity",
+    "zcode": "ZCode",
 }
 AGGREGATE_KEYS = (
     "input_tokens",
@@ -1433,6 +1486,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
             "claude_metadata": "Claude metadata",
             "claude_message_dedup": "Claude metadata",
             "opencode_recorded": "Recorded by OpenCode",
+            "zcode_recorded": "Recorded by ZCode",
             "antigravity_transcript": "Antigravity transcript",
         }.get(row["semantics"], str(row["semantics"])),
     }
@@ -2449,6 +2503,7 @@ def source_parser_outdated(database: Unibase, source: dict) -> bool:
         "claude": CLAUDE_PARSER_VERSION,
         "opencode": OPENCODE_PARSER_VERSION,
         "antigravity": ANTIGRAVITY_PARSER_VERSION,
+        "zcode": ZCODE_PARSER_VERSION,
     }[source["provider"]]
     with database.connect(readonly=True) as conn:
         return conn.execute(
@@ -2535,6 +2590,8 @@ def import_registered_source(
     require_codex_state_inventory: bool = False,
     force_full_scan: bool = False,
     non_destructive: bool = False,
+    *,
+    zcode_live_db: Path | None = None,
 ) -> None:
     with OPERATION_LOCKS.acquire("maintenance"):
         if database.settings()["state"] == "reset_empty":
@@ -2565,6 +2622,14 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
+                elif source["provider"] == "zcode":
+                    import_zcode_source(
+                        database,
+                        source,
+                        db_override=zcode_live_db if source["kind"] == "live" else None,
+                        force_full_scan=force_full_scan,
+                        non_destructive=non_destructive,
+                    )
                 else:
                     override = opencode_live_db if source["kind"] == "live" else None
                     import_opencode_source(
@@ -2579,29 +2644,86 @@ def import_registered_source(
             raise
 
 
+def source_markers_exist(
+    source: dict,
+    *,
+    opencode_live_db: Path | None = None,
+    codex_state_db: Path | None = None,
+    zcode_live_db: Path | None = None,
+) -> bool:
+    root = Path(source["root_path"])
+    provider = source["provider"]
+    if provider == "codex":
+        return (codex_state_db or root / "state_5.sqlite").is_file() or any(
+            (root / directory).is_dir() for directory in ("sessions", "archived_sessions")
+        )
+    if provider == "claude":
+        return claude_source_projects(source).is_dir()
+    if provider == "antigravity":
+        return any(path.is_dir() for path in (root / "brain", root / "conversations", *default_antigravity_extra_roots(root)))
+    if provider == "zcode":
+        return (zcode_live_db or root / "db.sqlite").is_file()
+    return (opencode_live_db or root / "opencode.db").is_file()
+
+
+def available_providers(
+    database: Unibase,
+    *,
+    opencode_live_db: Path | None = None,
+    codex_state_db: Path | None = None,
+    zcode_live_db: Path | None = None,
+) -> list[str]:
+    available = set()
+    with database.connect(readonly=True) as conn:
+        conn.execute("begin")
+        sources = conn.execute("""
+            select sources.*, exists(
+                select 1 from source_files where source_files.source_id = sources.source_id
+            ) as has_source_files
+            from sources where enabled
+        """).fetchall()
+        for source in sources:
+            status = source["discovery_status"]
+            if source["kind"] == "live":
+                connected = (
+                    source["file_count"] or source["event_count"] or source["has_source_files"]
+                    or status == "error" or source["stale"]
+                    or source_markers_exist(
+                        dict(source), opencode_live_db=opencode_live_db, codex_state_db=codex_state_db,
+                        zcode_live_db=zcode_live_db,
+                    )
+                )
+            else:
+                connected = status not in {"not_installed", "incomplete", "ambiguous"}
+            if connected:
+                available.add(source["provider"])
+        return [
+            provider for provider in SOURCE_PROVIDERS
+            if provider in available or conn.execute(
+                "select 1 from active_events where provider = ? limit 1", (provider,),
+            ).fetchone()
+        ]
+
+
 def enabled_sources_for_import(
     database: Unibase,
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
+    *,
+    zcode_live_db: Path | None = None,
 ) -> list[dict]:
     sources = []
     for source in database.sources():
         if not source["enabled"]:
             continue
         if source["kind"] == "live":
-            root = Path(source["root_path"])
-            if source["provider"] == "codex":
-                markers = [codex_state_db or root / "state_5.sqlite", root / "sessions", root / "archived_sessions"]
-            elif source["provider"] == "claude":
-                markers = [claude_source_projects(source)]
-            elif source["provider"] == "antigravity":
-                markers = [root / "brain", root / "conversations", *default_antigravity_extra_roots(root)]
-            else:
-                markers = [opencode_live_db or root / "opencode.db"]
             # An absent installation is optional; a disappearing indexed source
             # is an error. Check before a staging reset erases file checkpoints.
             if (
-                not any(path.exists() for path in markers)
+                not source_markers_exist(
+                    source, opencode_live_db=opencode_live_db, codex_state_db=codex_state_db,
+                    zcode_live_db=zcode_live_db,
+                )
                 and not source["file_count"]
                 and not source["event_count"]
                 and not database.source_file_keys(source["source_id"])
@@ -2625,9 +2747,11 @@ def refresh_enabled_sources(
     claude_root: Path | None = None,
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
+    zcode_live_db: Path | None = None,
     force_full_scan: bool = False,
 ) -> None:
     started_at = time.perf_counter()
+    zcode_live_db = zcode_live_db or resolve_zcode_db()
     database = Unibase(unibase_path)
     errors = []
     try:
@@ -2644,8 +2768,9 @@ def refresh_enabled_sources(
                 claude_projects_path=claude_projects_path,
                 opencode_root=opencode_live_db.parent if opencode_live_db else None,
                 antigravity_root=antigravity_root,
+                zcode_root=zcode_live_db.parent,
             )
-            sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db)
+            sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
             print(
                 f"[MeterMesh timing] source discovery: {(time.perf_counter() - discovery_started_at) * 1000:.0f} ms; "
                 f"registered={len(sources)}",
@@ -2677,12 +2802,13 @@ def refresh_enabled_sources(
                         opencode_live_db,
                         codex_state_db,
                         force_full_scan=source_force_full_scan,
+                        zcode_live_db=zcode_live_db,
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(
                         f"[MeterMesh timing] source import {source_name}: "
                         f"{(time.perf_counter() - source_started_at) * 1000:.0f} ms; "
-                        f"error={exc.__class__.__name__}: {exc}",
+                        f"error={exc.__class__.__name__}: {sanitize_error(exc)}",
                         flush=True,
                     )
                     errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
@@ -2754,6 +2880,7 @@ def schedule_enabled_sources_refresh(
     claude_root: Path | None = None,
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
+    zcode_live_db: Path | None = None,
     reason: str,
     force_full_scan: bool = False,
     respect_cooldown: bool = False,
@@ -2791,6 +2918,7 @@ def schedule_enabled_sources_refresh(
                 claude_root=claude_root,
                 claude_projects_path=claude_projects_path,
                 antigravity_root=antigravity_root,
+                zcode_live_db=zcode_live_db,
                 force_full_scan=force_full_scan,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2822,6 +2950,7 @@ def start_source_refresh_scheduler(
     claude_root: Path | None = None,
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
+    zcode_live_db: Path | None = None,
 ) -> None:
     def worker() -> None:
         time.sleep(SOURCE_REFRESH_SCHEDULER_POLL_SECONDS)
@@ -2836,6 +2965,7 @@ def start_source_refresh_scheduler(
                     claude_root=claude_root,
                     claude_projects_path=claude_projects_path,
                     antigravity_root=antigravity_root,
+                    zcode_live_db=zcode_live_db,
                     reason="periodic",
                     respect_cooldown=True,
                 )
@@ -2860,13 +2990,15 @@ def resync_worker(
     operation_id: str,
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
+    *,
+    zcode_live_db: Path | None = None,
 ) -> None:
     database = Unibase(main_path)
     errors = []
     try:
         if database.settings()["state"] == "reset_empty":
             raise RuntimeError("Cannot resync an empty Unibase; use Reset to rebuild it")
-        enabled_sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db)
+        enabled_sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
         total = len(enabled_sources)
         database.update_operation(operation_id, state="running", current=0, total=total)
         for index, source in enumerate(enabled_sources, 1):
@@ -2878,6 +3010,7 @@ def resync_worker(
                     codex_state_db,
                     force_full_scan=True,
                     non_destructive=True,
+                    zcode_live_db=zcode_live_db,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
@@ -2903,13 +3036,15 @@ def reset_worker(
     operation_id: str,
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
+    *,
+    zcode_live_db: Path | None = None,
 ) -> None:
     main = Unibase(main_path)
     staging_path = main_path.with_name(f".{main_path.name}.{operation_id}.staging")
     try:
         main.update_operation(operation_id, state="running", current=0, total=0)
         codex_live_requires_state = codex_state_db is not None
-        enabled_sources = enabled_sources_for_import(main, opencode_live_db, codex_state_db)
+        enabled_sources = enabled_sources_for_import(main, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
         if staging_path.exists():
             staging_path.unlink()
         with (
@@ -2931,6 +3066,7 @@ def reset_worker(
                 codex_state_db,
                 require_codex_state_inventory=codex_live_requires_state,
                 force_full_scan=True,
+                zcode_live_db=zcode_live_db,
             )
             main.update_operation(operation_id, state="running", current=index, total=total)
         if not staging.integrity_check():
@@ -3397,6 +3533,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     claude_projects_path: Path = DEFAULT_CLAUDE_PROJECTS
     claude_db_path: Path = DEFAULT_CLAUDE_DB
     opencode_db_path: Path = resolve_opencode_db()
+    zcode_db_path: Path = resolve_zcode_db()
     antigravity_dir_path: Path = resolve_antigravity_dir()
     unibase_path: Path | None = None
 
@@ -3568,6 +3705,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         USAGE_RESPONSE_CACHE.popitem(last=False)
             payload["sync"] = sync
             payload["fresh_at"] = fresh_at
+            payload["available_providers"] = available_providers(
+                database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
+                zcode_live_db=self.zcode_db_path,
+            )
             payload["operation"] = active_operation
             return payload
         return load_usage(
@@ -3731,6 +3872,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     claude_projects_path=self.claude_projects_path,
                     opencode_root=self.opencode_db_path.parent,
                     antigravity_root=self.antigravity_dir_path,
+                    zcode_root=self.zcode_db_path.parent,
                 )
                 print(
                     f"[MeterMesh timing] settings source discovery: "
@@ -3793,6 +3935,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     codex_state_db=self.db_path,
                     claude_projects_path=self.claude_projects_path,
                     antigravity_root=self.antigravity_dir_path,
+                    zcode_live_db=self.zcode_db_path,
                     reason="settings update",
                 )
             self.send_json(200, settings_payload(self.unibase_path))
@@ -3846,6 +3989,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 codex_state_db=self.db_path,
                 claude_projects_path=self.claude_projects_path,
                 antigravity_root=self.antigravity_dir_path,
+                zcode_live_db=self.zcode_db_path,
                 reason="manual incremental refresh",
             )
             if not scheduled:
@@ -3874,6 +4018,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=reset_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
+                kwargs={"zcode_live_db": self.zcode_db_path},
                 name=f"metermesh-reset-{operation_id}",
                 daemon=True,
             ).start()
@@ -3900,6 +4045,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=resync_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
+                kwargs={"zcode_live_db": self.zcode_db_path},
                 name=f"metermesh-resync-{operation_id}",
                 daemon=True,
             ).start()
@@ -4008,6 +4154,8 @@ def bootstrap_unibase(
     claude_projects_path: Path,
     opencode_db_path: Path,
     antigravity_root: Path | None = None,
+    *,
+    zcode_live_db: Path | None = None,
 ) -> Unibase:
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
@@ -4018,6 +4166,7 @@ def bootstrap_unibase(
         claude_projects_path=claude_projects_path,
         opencode_root=opencode_db_path.parent,
         antigravity_root=antigravity_root,
+        zcode_root=(zcode_live_db or resolve_zcode_db()).parent,
     )
     if database.settings()["state"] == "reset_empty":
         print(
@@ -4050,6 +4199,7 @@ def main() -> None:
         default=Path(os.environ.get("CLAUDE_USAGE_DB", DEFAULT_CLAUDE_DB)),
     )
     parser.add_argument("--opencode-db", type=Path, default=resolve_opencode_db())
+    parser.add_argument("--zcode-db", type=Path, default=resolve_zcode_db())
     parser.add_argument("--antigravity-dir", type=Path, default=resolve_antigravity_dir())
     parser.add_argument("--unibase-db", type=Path, default=resolve_unibase_path())
     parser.add_argument("--host", default="127.0.0.1")
@@ -4067,6 +4217,7 @@ def main() -> None:
     DashboardHandler.claude_projects_path = args.claude_projects.expanduser()
     DashboardHandler.claude_db_path = args.claude_db.expanduser()
     DashboardHandler.opencode_db_path = args.opencode_db.expanduser()
+    DashboardHandler.zcode_db_path = args.zcode_db.expanduser()
     DashboardHandler.antigravity_dir_path = args.antigravity_dir.expanduser()
     DashboardHandler.unibase_path = args.unibase_db.expanduser()
     if "--claude-db" in os.sys.argv or os.environ.get("CLAUDE_USAGE_DB"):
@@ -4081,6 +4232,7 @@ def main() -> None:
         DashboardHandler.claude_projects_path,
         DashboardHandler.opencode_db_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
+        zcode_live_db=DashboardHandler.zcode_db_path,
     )
     PRICING_DISK_CACHE_PATH = DashboardHandler.unibase_path.parent / "pricing-cache.json"
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
@@ -4091,6 +4243,7 @@ def main() -> None:
     print(f"Claude source: {DashboardHandler.claude_projects_path}")
     print(f"OpenCode source: {DashboardHandler.opencode_db_path}")
     print(f"Antigravity source: {DashboardHandler.antigravity_dir_path}")
+    print(f"ZCode source: {DashboardHandler.zcode_db_path}")
     schedule_enabled_sources_refresh(
         DashboardHandler.unibase_path,
         DashboardHandler.opencode_db_path,
@@ -4098,6 +4251,7 @@ def main() -> None:
         codex_state_db=DashboardHandler.db_path,
         claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
+        zcode_live_db=DashboardHandler.zcode_db_path,
         reason="startup",
     )
     start_source_refresh_scheduler(
@@ -4107,6 +4261,7 @@ def main() -> None:
         codex_state_db=DashboardHandler.db_path,
         claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
+        zcode_live_db=DashboardHandler.zcode_db_path,
     )
     try:
         server.serve_forever()

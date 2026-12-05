@@ -44,6 +44,8 @@ class SettingsApiTests(unittest.TestCase):
         Handler.claude_projects_path = self.root / ".claude" / "projects"
         Handler.opencode_db_path = self.root / "opencode" / "opencode.db"
         Handler.antigravity_dir_path = self.root / ".gemini" / "antigravity"
+        Handler.zcode_db_path = self.root / ".zcode" / "custom.sqlite"
+        self.zcode_db_path = Handler.zcode_db_path
         self.antigravity_root = Handler.antigravity_dir_path
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -80,6 +82,8 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(payload["sources"]["codex"][0]["size_bytes"], 2 * 1024 * 1024)
         self.assertIsNone(payload["unibase"]["fresh_at"])
         self.assertEqual([source["label"] for source in payload["sources"]["antigravity"]], ["Live Antigravity"])
+        self.assertEqual([source["label"] for source in payload["sources"]["zcode"]], ["Live ZCode"])
+        self.assertFalse(self.zcode_db_path.parent.exists())
         self.assertNotIn("ignore_failed_requests", payload)
         self.assertNotIn("ignore_codex_auto_review", payload)
         self.assertNotIn("experimental_codex_deduplication", payload)
@@ -107,6 +111,7 @@ class SettingsApiTests(unittest.TestCase):
 
             status, conflict = self.request("/api/settings", "POST", body)
         self.assertEqual(schedule.call_args.kwargs["antigravity_root"], self.antigravity_root)
+        self.assertEqual(schedule.call_args.kwargs["zcode_live_db"], self.zcode_db_path)
         self.assertEqual(status, 409)
         self.assertIn("error", conflict)
 
@@ -293,6 +298,7 @@ class SettingsApiTests(unittest.TestCase):
         self.assertNotIn("force_full_scan", schedule.call_args.kwargs)
         self.assertEqual(schedule.call_args.kwargs["reason"], "manual incremental refresh")
         self.assertEqual(schedule.call_args.kwargs["antigravity_root"], self.antigravity_root)
+        self.assertEqual(schedule.call_args.kwargs["zcode_live_db"], self.zcode_db_path)
 
     def test_manual_refresh_conflicts_when_refresh_is_already_running(self):
         running = {"state": "running", "reason": "periodic", "error": None}

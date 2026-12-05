@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -242,6 +243,145 @@ class OpenCodeUsageTests(unittest.TestCase):
                 self.assertEqual(event["cost_usd"], cost if recorded else None)
                 self.assertEqual(event["cost_kind"], "recorded" if recorded else "unavailable")
 
+    def test_camel_case_ids_preserve_v1_and_v2_message_identity(self):
+        self.create_v2_schema()
+        primary = message_data(model="old", input_tokens=2)
+        self.add_message("v1", primary)
+        self.add_v2_message("v2", primary)
+        self.import_source()
+        original = {row["event_key"]: row["stream_key"] for row in self.unibase.active_event_rows("opencode")}
+        checkpoint = self.unibase.file_checkpoints(self.source.source_id)
+
+        lower = {**primary, "modelID": "", "providerID": "", "modelId": "Camel-V1", "providerId": "zai-api"}
+        self.add_message("v1", lower)
+        self.source_conn.execute("delete from session_message")
+        self.add_v2_message("v2", {**lower, "modelId": "Camel-V2", "model": {
+            "id": "", "providerID": "", "providerId": "nested-vendor",
+        }}, nested_model=False)
+        self.import_source()
+
+        rows = self.unibase.active_event_rows("opencode")
+        self.assertEqual({row["model"]: row["native_provider_id"] for row in rows}, {
+            "Camel-V1": "zai-api", "Camel-V2": "nested-vendor",
+        })
+        self.assertEqual({row["event_key"]: row["stream_key"] for row in rows}, original)
+        self.assertEqual(self.unibase.file_checkpoints(self.source.source_id).keys(), checkpoint.keys())
+        v3_schema = {
+            table: sorted(row[1] for row in self.source_conn.execute(f"pragma table_info({table})"))
+            for table in ("message", "session", "session_message", "session_v2")
+        }
+        fingerprint = hashlib.sha256(json.dumps({**v3_schema, "json": True, "parser": 3}, sort_keys=True).encode()).hexdigest()
+        with self.unibase.connect(readonly=True) as conn:
+            row = conn.execute("select parser_version, schema_fingerprint from source_files").fetchone()
+        self.assertEqual(tuple(row), (4, fingerprint))
+
+    def test_blank_id_camel_case_message_preserves_v3_fallback_identity_on_resync(self):
+        when = 1_784_203_200_000
+        self.add_message(
+            "",
+            {
+                "role": "assistant",
+                "modelId": "GLM-5",
+                "providerId": "zai",
+                "time": {"completed": when},
+                "tokens": {"input": 10, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0,
+            },
+            session_id="blank-sess",
+            updated=when,
+        )
+        stream_key = unibase.stable_id("opencode", "session", "blank-sess")
+        expected_v3_key = unibase.stable_id(
+            "opencode",
+            "message",
+            json.dumps(
+                {
+                    "stream": stream_key,
+                    "time": when,
+                    "provider": "opencode",
+                    "model": "(unknown)",
+                    "tokens": [10, 0, 0, 0, 0],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        # Seed a v3 event with the exact pre-upgrade fallback identity.
+        source_file_id = self.unibase.upsert_source_file(
+            self.source.source_id,
+            f'file:{unibase.stable_id("opencode", "source-file", "opencode.db")}',
+            "opencode_sqlite",
+            size=1, mtime_ns=1, scan_generation=1, parser_version=3,
+        )
+        self.unibase.add_events(self.source.source_id, source_file_id, [{
+            "provider": "opencode", "event_key": expected_v3_key, "stream_key": stream_key,
+            "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": when // 1000,
+            "model": "(unknown)", "native_provider_id": "opencode", "semantics": "opencode_recorded",
+            "classification": "usage_update", "input_tokens": 10, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+            "cost_usd": None, "cost_kind": "unavailable",
+        }], 1)
+        self.unibase.reconcile_source_files(self.source.source_id, 1, {
+            f'file:{unibase.stable_id("opencode", "source-file", "opencode.db")}'
+        })
+
+        # Additive Resync (non_destructive=True) must not double-count.
+        self.import_source(non_destructive=True)
+        rows = self.unibase.active_event_rows("opencode")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["event_key"], expected_v3_key)
+        self.assertEqual(rows[0]["model"], "GLM-5")
+        self.assertEqual(rows[0]["native_provider_id"], "zai")
+
+        # Also verify blank-ID v2 message with whitespace model.id="  " and modelID="glm"
+        # preserves v3's "(unknown)" identity hash while displaying "glm" on Resync.
+        self.create_v2_schema()
+        self.source_conn.execute("delete from message")
+        self.source_conn.execute(
+            """
+            insert into session_message(id, session_id, type, seq, time_created, time_updated, data)
+            values ('', 'blank-sess', 'assistant', 1, ?, ?, ?)
+            """,
+            (when - 1000, when, json.dumps({
+                "model": {"id": "  ", "providerID": "  "},
+                "modelID": "glm",
+                "providerID": "zai-api",
+                "time": {"completed": when},
+                "tokens": {"input": 10, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                "cost": 0,
+            })),
+        )
+        self.source_conn.commit()
+        self.import_source(non_destructive=True)
+        rows = self.unibase.active_event_rows("opencode")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["event_key"], expected_v3_key)
+        self.assertEqual(rows[0]["input_tokens"], 10)
+        self.assertEqual(rows[0]["model"], "glm")
+        self.assertEqual(rows[0]["native_provider_id"], "zai-api")
+
+    def test_session_aggregate_with_enabled_backup_is_not_compared_globally(self):
+        self.add_message("live", message_data(input_tokens=5))
+        self.source_conn.execute("insert into session values ('live', null, null, 5, 0, 0, 0, 0, 0)")
+        self.source_conn.commit()
+        backup_path = self.root / "backup.db"
+        backup_conn = create_database(backup_path)
+        backup_conn.execute("insert into message values ('backup', 'other', 1, 1, ?)", (
+            json.dumps(message_data(input_tokens=8)),
+        ))
+        backup_conn.commit()
+        backup_conn.close()
+        self.unibase.register_source(unibase.DiscoveredSource(
+            "backup", "opencode", "normalized_backup", self.root, "backup", "Backup",
+            True, 10, None, None, "ready",
+        ))
+        opencode_usage.import_opencode_source(
+            self.unibase, next(row for row in self.unibase.sources() if row["source_id"] == "backup"), backup_path,
+        )
+        result = self.import_source()
+        self.assertEqual(result["events"], 2)
+        self.assertIsNone(result["session_aggregate_mismatch"])
+
     def test_committed_wal_row_is_visible_read_only(self):
         self.source_conn.execute("pragma wal_autocheckpoint = 0")
         self.add_message("wal-message", message_data(input_tokens=7))
@@ -309,7 +449,7 @@ class OpenCodeUsageTests(unittest.TestCase):
 
         self.assertEqual(result["processed_records"], 2)
         with self.unibase.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("select parser_version from source_files").fetchone()[0], 3)
+            self.assertEqual(conn.execute("select parser_version from source_files").fetchone()[0], 4)
 
     def test_late_update_and_deletion_reconciliation(self):
         self.add_message("message-1", message_data(input_tokens=5), updated=1784203200000)
