@@ -11,7 +11,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import dashboard_api
-from unibase import DiscoveredSource, Unibase
+from unibase import PROVIDERS, DiscoveredSource, Unibase
 
 
 class WrappedTests(unittest.TestCase):
@@ -25,7 +25,7 @@ class WrappedTests(unittest.TestCase):
         }
         self.event_count = 0
         self.failed_event_keys = []
-        for provider in ("codex", "claude", "opencode", "antigravity", "zcode"):
+        for provider in PROVIDERS:
             self.db.register_source(DiscoveredSource(
                 provider, provider, "live", Path("/unused"), "live", provider,
                 True, 1000, None, None, "ready",
@@ -292,6 +292,19 @@ class WrappedTests(unittest.TestCase):
         self.assertEqual([(item["provider"], item["label"]) for item in providers["items"]],
                          [("zcode", "ZCode"), ("codex", "Codex")])
         self.assertEqual(providers["monthly"][1]["totals_by_provider"]["zcode"], 20)
+
+    def test_cliproxy_sessions_are_inferred_across_models_and_match_usage(self):
+        for time, model in (("00:00", "vendor/model:free"), ("10:00", "openrouter/free"), ("20:01", "other")):
+            self.event(f"2026-02-01T12:{time}+00:00", model=model, provider="cliproxy", stream=time, output=5)
+        wrapped = self.wrapped(provider="cliproxy")
+        usage = dashboard_api.load_unibase_usage(
+            self.path, provider="cliproxy", chart_range="all", pricing={**self.pricing, "url": ""},
+        )
+        self.assertEqual(wrapped["meta"]["provider_label"], "CLIProxy")
+        self.assertEqual(wrapped["opener"]["total_requests"], 3)
+        self.assertEqual(wrapped["opener"]["total_sessions"], 2)
+        self.assertEqual(wrapped["opener"]["total_sessions"], usage["totals"]["sessions"])
+        self.assertEqual(self.wrapped()["providers"]["items"][0]["provider"], "cliproxy")
 
     def test_top_five_cost_rank_and_recorded_cost(self):
         for rank, model in enumerate(("a", "b", "c", "d", "e", "f")):

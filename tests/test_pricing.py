@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import dashboard_api
-from unibase import Unibase
+from unibase import DiscoveredSource, Unibase
 
 
 MODELS = {"gpt-5.5": {"input_cost_per_token": 0.009}}
@@ -125,6 +125,36 @@ class PricingTests(unittest.TestCase):
         del catalog["zai/glm-5.4"]
         catalog["zhipu/glm-5.4"] = None
         self.assertEqual(dashboard_api.model_price_key("GLM-5.4", catalog), "zhipu/glm-5.4")
+
+    def test_free_model_rates_and_usage_missing_prices(self):
+        pricing = {"models": {}, "fallback": {}, "source": "fixture", "url": "", "loaded_at": "now", "error": None}
+        models = ("vendor/test:FREE", "openrouter/free")
+        database = Unibase(self.cache_path.with_name("unibase.sqlite3"))
+        database.register_source(DiscoveredSource(
+            "source", "codex", "live", self.cache_path.parent, "live", "Live Codex",
+            True, 1000, None, None, "ready",
+        ))
+        for index, model in enumerate((*models, "other-unknown")):
+            if model in models:
+                self.assertEqual(dashboard_api.model_token_rates_with_1h_cache(f" {model} ", pricing), (0.0,) * 5)
+            event = {
+                "provider": "codex", "event_key": str(index), "stream_key": "stream",
+                "timestamp_utc": "2026-12-05T10:00:00Z", "occurred_at": 1796464800, "model": model,
+                "semantics": "exact", "classification": "usage_update", "input_tokens": 100,
+                "output_tokens": 10, "cache_read_input_tokens": 5,
+            }
+            if model in models:
+                self.assertEqual(dashboard_api.token_cost_usd(event, pricing), (0.0, None))
+            database.add_event("source", None, event, 1)
+        database.rebuild_active_events()
+        payload = dashboard_api.load_unibase_usage(database.path, "all", chart_range="all", pricing=pricing)
+        self.assertEqual(payload["pricing"]["missing_models"], ["other-unknown"])
+        self.assertEqual(payload["cost"]["estimated"], 0.0)
+        self.assertEqual(payload["cost"]["unavailable"], 1)
+
+        for key in ("models", "fallback"):
+            override = {**pricing, key: {"openrouter/free": {"input_cost_per_token": 2e-6}}}
+            self.assertEqual(dashboard_api.model_token_rates("openrouter/free", override)[0], 2e-6)
 
     def test_refresh_replaces_folded_lookup_without_changing_previous_catalog(self):
         self.fetch.side_effect = [
@@ -520,10 +550,11 @@ class PricingTests(unittest.TestCase):
         startup.thread.return_value.start.side_effect = warmup
         startup.server.return_value.serve_forever.side_effect = serve
         zcode_path = self.cache_path.with_name("custom-zcode.sqlite")
+        cliproxy_path = self.cache_path.with_name("custom-cliproxy.db")
         with (
             patch.object(sys, "argv", [
                 "dashboard_api.py", "--unibase-db", str(handler.unibase_path),
-                "--zcode-db", str(zcode_path), "--port", "0",
+                "--zcode-db", str(zcode_path), "--cliproxy-db", str(cliproxy_path), "--port", "0",
             ]),
             patch.object(dashboard_api, "DashboardHandler", StartupHandler),
             patch.object(dashboard_api, "ThreadingHTTPServer", startup.server),
@@ -535,8 +566,10 @@ class PricingTests(unittest.TestCase):
             dashboard_api.main()
 
         self.assertEqual(StartupHandler.zcode_db_path, zcode_path)
+        self.assertEqual(StartupHandler.cliproxy_db_path, cliproxy_path)
         for callback in (bootstrap, schedule_initial, schedule_periodic):
             self.assertEqual(callback.call_args.kwargs["zcode_live_db"], zcode_path)
+            self.assertEqual(callback.call_args.kwargs["cliproxy_live_db"], cliproxy_path)
         startup.thread.assert_called_once_with(
             target=dashboard_api.load_pricing, name="metermesh-pricing-warmup", daemon=True,
         )

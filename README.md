@@ -1,12 +1,12 @@
 # MeterMesh
 
-MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, OpenCode, Antigravity, and ZCode. It incrementally imports usage metadata into one app-owned SQLite index named **Unibase**, deduplicates overlapping live and backup sources, and serves Usage, Requests, and Data Health from committed SQL projections.
+MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, OpenCode, Antigravity, ZCode, and CLIProxy. It incrementally imports usage metadata into one app-owned SQLite index named **Unibase**, deduplicates overlapping live and backup sources, and serves Usage, Requests, and Data Health from committed SQL projections.
 
 ![MeterMesh 2.4.2 dashboard showing the All provider scope, Tokens over time, and Models](docs/screenshot-v2.4.2.png)
 
 ## Highlights
 
-- The header selector shows **All** and connected providers. **Settings → General → Sources** lists all five supported providers, including those marked **Not installed**.
+- The header selector shows **All** and connected providers. **Settings → General → Sources** lists all six supported providers, including those marked **Not installed**.
 - Usage charts and provider-qualified model totals, with matching model names merged by default in the All scope.
 - Dynamic chart colors that assign the strongest base colors to the current leading models before tonal variants.
 - Independent visualization ranges with daily, weekly, and monthly token buckets.
@@ -44,6 +44,7 @@ Antigravity: ~/.gemini/antigravity                           (Desktop/IDE)
              ~/.t3/userdata/providers/antigravity/*/antigravity-acp (T3 Code ACP)
 ZCode:       ~/.zcode/cli/db/db.sqlite
              or $ZCODE_STORAGE_DIR/cli/db/db.sqlite
+CLIProxy:    ~/.cliproxy/app.db (cpa-usage-keeper SQLite database and WAL sidecars)
 ```
 
 For the live Codex source, MeterMesh also imports valid absolute rollout paths registered in `state_5.sqlite`. Direct runs automatically include additional Codex profiles such as `~/.codex-work/sessions` without storing their raw paths in Unibase. Docker runs must mount each additional profile at the same absolute path, as described below.
@@ -60,6 +61,7 @@ CLAUDE_PROJECTS_DIR / --claude-projects
 OPENCODE_USAGE_DB / --opencode-db
 ANTIGRAVITY_DATA_DIR / --antigravity-dir
 ZCODE_USAGE_DB / --zcode-db
+CLIPROXY_USAGE_DB / --cliproxy-db
 ```
 
 `--claude-db` remains accepted for one transition release but does not select the Unibase path.
@@ -74,11 +76,14 @@ MeterMesh discovers backups in each provider's `add_stat/` directory:
 <opencode-data-dir>/add_stat/
 <antigravity-data-dir>/add_stat/
 <zcode-db-parent>/add_stat/
+<cliproxy-db-parent>/add_stat/
 ```
 
 Create the Antigravity `add_stat/` directory yourself if you want to add backups. MeterMesh does not create it during discovery.
 
 For ZCode, create `add_stat/` next to the configured `db.sqlite` if you want to add backups (default: `~/.zcode/cli/db/add_stat/`). MeterMesh creates neither `~/.zcode` nor the ZCode `add_stat/` directory.
+
+For CLIProxy, create `add_stat/` next to the configured database if you want to add backups (default: `~/.cliproxy/add_stat/`). Discovery leaves `~/.cliproxy` and `add_stat/` absent when they do not already exist.
 
 Recommended immutable snapshot layout:
 
@@ -119,11 +124,19 @@ ordinary session files, while importing available new data. Full rebuild still
 requires a complete inventory. Providers with no installation or indexed history
 are skipped; a missing previously indexed source remains an error.
 
+## CLIProxy Accounting
+
+MeterMesh infers proxy activity sessions from request timing: a gap of more than 10 minutes starts a new session. Models ending in `:free` and the `openrouter/free` model default to zero estimated cost unless pricing explicitly overrides them.
+
+If a locally indexed Codex or Claude Code client routes requests through CLIProxy and both sources are enabled, **All** counts the local and proxy records separately. Use the individual provider scopes to view either side.
+
 ## Privacy
 
 Unibase stores usage metadata, hashed stream/event identities, token components, model/provider identifiers, cost semantics, and source provenance. It does not store prompts, responses, tool output, cwd, attachments, project paths, session titles, credentials, auth tokens, or account identity.
 
 ZCode imports retain normalized usage metadata. Account or plan suffixes in provider identifiers and raw usage, message, and provider metadata payloads are not retained.
+
+CLIProxy imports use strict column-level, read-only access to `usage_events`. MeterMesh reads token counts, model names, timestamps, vendor metadata, and event keys used for deduplication. It never reads `cpa_api_keys`, `usage_identities`, `auth_sessions`, `redis_usage_inboxes`, `api_group_key`, `source`, `auth_index`, `endpoint`, or raw `request_id`.
 
 Requests and Settings APIs omit raw provider IDs and absolute source paths. Source errors are sanitized.
 
@@ -184,6 +197,7 @@ Provider sources are bind-mounted **read-only** at the *same absolute path* they
 | `~/.local/share/opencode` | identical | `OPENCODE_USAGE_DB=$HOME/.local/share/opencode/opencode.db` | OpenCode live source + `add_stat/` backups |
 | `~/.gemini/antigravity` (optional) | identical | `ANTIGRAVITY_DATA_DIR=$HOME/.gemini/antigravity` | Antigravity Desktop/IDE transcripts + `add_stat/` backups |
 | `~/.zcode` (optional) | identical | Auto-detected, or `ZCODE_USAGE_DB=$HOME/.zcode/cli/db/db.sqlite` | ZCode live database + `cli/db/add_stat/` backups |
+| `~/.cliproxy` (optional) | identical | Auto-detected, or `CLIPROXY_USAGE_DB=$HOME/.cliproxy/app.db` | CLIProxy Usage Keeper database, SQLite WAL sidecars, and `add_stat/` backups |
 | — (named volume) | `/data/unibase` | `METERMESH_UNIBASE_DB=/data/unibase/unibase.sqlite3` | Rebuildable index and only persistent app data |
 
 Mounting at identical paths is deliberate. Codex's `state_5.sqlite` records each session's rollout file as an **absolute** host path (`/home/you/.codex/sessions/…`). Mounted anywhere else, those paths would not resolve inside the container. Compose therefore reads `$HOME` from your shell and refuses to start if it is unset.
@@ -191,6 +205,8 @@ Mounting at identical paths is deliberate. Codex's `state_5.sqlite` records each
 To index Antigravity Desktop/IDE, uncomment the optional read-only bind mount in `docker-compose.yml` if the host directory exists. For CLI or T3 Code ACP history, add same-path read-only bind mounts for the existing CLI source or individual ACP directories you want to index. No Antigravity directory is required to start the container.
 
 To index ZCode, uncomment its optional read-only bind mount in `docker-compose.yml` if `~/.zcode` exists. For a custom location, mount the existing storage directory at the same absolute path and set `ZCODE_STORAGE_DIR` or `ZCODE_USAGE_DB` in the container. No ZCode directory is required to start the container.
+
+To index CLIProxy, uncomment its optional read-only bind mount in `docker-compose.yml` if `~/.cliproxy` exists. Mount the keeper directory so SQLite can see `app.db` alongside `app.db-wal` and `app.db-shm` when present. For a custom location, mount the existing directory at the same absolute path and set `CLIPROXY_USAGE_DB` in the container. No CLIProxy directory is required to start the container.
 
 If a read-only source has no `add_stat/` directory, backup discovery continues with the live source only. Existing snapshots remain visible through the read-only bind; MeterMesh never creates or writes `add_stat/` inside the container.
 
@@ -283,13 +299,13 @@ docker compose build                               # rebuild image
 docker compose up -d                               # recreate container
 ```
 
-Unibase and the source bind mounts survive the rebuild. MeterMesh 2.4.0 migrates existing Unibase indexes to schema v12 automatically. Use **Full reindex** in Settings if you need to rebuild the index from its sources.
+Unibase and the source bind mounts survive the rebuild. MeterMesh migrates existing Unibase indexes to schema v15 automatically. Use **Full reindex** in Settings if you need to rebuild the index from its sources.
 
 - Run `docker compose build --pull` periodically to refresh the pinned base images against security patches, independent of MeterMesh releases.
 
 #### Smoke test
 
-`tests/docker/smoke.sh` builds the image and runs it against throwaway fixtures — private `0700` sources, no pre-existing `add_stat/`, a Codex `state_5.sqlite` holding absolute rollout paths, and a read-only ZCode database mount. It checks the indexed token totals and the connected-provider list:
+`tests/docker/smoke.sh` builds the image and runs it against throwaway fixtures: private `0700` sources, no pre-existing `add_stat/`, a Codex `state_5.sqlite` holding absolute rollout paths, and read-only ZCode and CLIProxy mounts. It checks indexed token totals (including a CLIProxy event committed only to the WAL) and the connected-provider list:
 
 ```bash
 tests/docker/smoke.sh
@@ -317,7 +333,7 @@ POST /api/unibase/reindex
 GET  /api/unibase/status
 ```
 
-The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, `provider=antigravity`, or `provider=zcode` to select a single provider. Usage responses include `available_providers`, the list of connected providers.
+The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, `provider=antigravity`, `provider=zcode`, or `provider=cliproxy` to select a single provider. Usage responses include `available_providers`, the list of connected providers.
 
 Active time accepts `workdays=1`. When enabled, configured non-working weekdays are excluded from totals and averages but remain visible as dimmed chart activity. The persistent **Workdays only** toggle switches the visualization back to all calendar days.
 

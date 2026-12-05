@@ -52,9 +52,10 @@ const diagnostics = {
     { provider: "claude", enabled: true, status: "ready", stale: true },
     { provider: "opencode", enabled: false, status: "not_installed" },
     { provider: "antigravity", enabled: true, status: "not_installed" },
-    { provider: "zcode", label: "ZCode local", enabled: true, status: "ready", event_count: 7 }
+    { provider: "zcode", label: "ZCode local", enabled: true, status: "ready", event_count: 7 },
+    { provider: "cliproxy", label: "CLIProxy local", enabled: true, status: "not_installed" }
   ],
-  provider_breakdown: { opencode: { events: 3 }, antigravity: { events: 0 }, zcode: { events: 7 } }
+  provider_breakdown: { opencode: { events: 3 }, antigravity: { events: 0 }, zcode: { events: 7 }, cliproxy: { events: 0 } }
 };
 
 test("All Data Health shows connected, error, stale, and historical providers without absent empty cards", () => {
@@ -68,11 +69,38 @@ test("All Data Health shows connected, error, stale, and historical providers wi
   assert.match(cards.zcode, /class="health-provider-value">7</);
   assert.match(cards.zcode, /1\/1 sources ready/);
   assert.match(html, /class="health-source-logo provider-zcode"/);
+  assert.doesNotMatch(html, /class="health-source-logo provider-cliproxy"/);
+  assert.doesNotMatch(html, /class="health-source-logo provider-antigravity"/);
+  assert.doesNotMatch(html, /CLIProxy local/);
+  assert.match(html, /4 registered total/);
+  assert.match(html, /3 enabled · 4 registered/);
 });
 
 test("single-provider Data Health only renders its own card", () => {
   const cards = healthCards(renderHealth({ provider: "zcode", available_providers: ["codex", "zcode"] }, diagnostics));
   assert.deepEqual(Object.keys(cards), ["zcode"]);
+});
+
+const cliProxyDiagnostics = {
+  sources: [...diagnostics.sources.slice(0, -1), {
+    provider: "cliproxy", label: "CLIProxy local", enabled: true, status: "ready", event_count: 12
+  }],
+  provider_breakdown: { ...diagnostics.provider_breakdown, cliproxy: { events: 12 } }
+};
+
+test("All Data Health renders connected CLIProxy usage with its source logo", () => {
+  const html = renderHealth({ provider: "all", available_providers: ["zcode", "cliproxy"] }, cliProxyDiagnostics);
+  const { cliproxy } = healthCards(html);
+  assert.ok(cliproxy);
+  assert.match(cliproxy, /<strong>CLIPROXY<\/strong>/);
+  assert.match(cliproxy, /class="health-provider-value">12</);
+  assert.match(cliproxy, /1\/1 sources ready/);
+  assert.match(html, /class="health-source-logo provider-cliproxy"/);
+});
+
+test("CLIProxy Data Health scope renders only its own coverage card", () => {
+  const html = renderHealth({ provider: "cliproxy", available_providers: ["zcode", "cliproxy"] }, cliProxyDiagnostics);
+  assert.deepEqual(Object.keys(healthCards(html)), ["cliproxy"]);
 });
 
 test("All Data Health with unknown availability still renders every provider and its logo", () => {
@@ -81,12 +109,12 @@ test("All Data Health with unknown availability still renders every provider and
     provider_breakdown: { antigravity: { events: 7 } }
   });
   const cards = healthCards(html);
-  assert.deepEqual(Object.keys(cards), ["codex", "claude", "opencode", "antigravity", "zcode"]);
+  assert.deepEqual(Object.keys(cards), ["codex", "claude", "opencode", "antigravity", "zcode", "cliproxy"]);
   const card = cards.antigravity;
   assert.match(card, /class="health-provider-value">7</);
   assert.match(card, /1\/1 sources ready/);
   const logoPaths = [...html.matchAll(/class="provider-logo health-provider-logo"[^>]*><path d="([^"]+)"/g)];
-  assert.equal(logoPaths.length, 5);
-  assert.equal(new Set(logoPaths.map((match) => match[1])).size, 5);
+  assert.equal(logoPaths.length, 6);
+  assert.equal(new Set(logoPaths.map((match) => match[1])).size, 6);
   assert.match(html, /class="health-source-logo provider-antigravity"/);
 });

@@ -13,4 +13,7 @@ docs
 .env.*
 *.sqlite
 *.sqlite3
+**/app.db
+**/app.db-wal
+**/app.db-shm
 Start MeterMesh.command

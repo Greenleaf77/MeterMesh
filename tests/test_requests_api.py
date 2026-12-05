@@ -15,7 +15,7 @@ class RequestsApiTests(unittest.TestCase):
         self.addCleanup(self.temp_dir.cleanup)
         self.path = Path(self.temp_dir.name) / "unibase.sqlite3"
         self.db = unibase.Unibase(self.path)
-        for provider in ("codex", "claude", "opencode", "antigravity", "zcode"):
+        for provider in unibase.PROVIDERS:
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/private/source"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -40,6 +40,7 @@ class RequestsApiTests(unittest.TestCase):
             "semantics": {
                 "codex": "exact", "claude": "claude_metadata", "opencode": "opencode_recorded",
                 "antigravity": "antigravity_transcript", "zcode": "zcode_recorded",
+                "cliproxy": "cliproxy_keeper",
             }[provider],
             "classification": "usage_update",
             "input_tokens": index + 1,
@@ -184,16 +185,21 @@ class RequestsApiTests(unittest.TestCase):
         self.add_event(3, "2026-07-16T12:02:00Z", provider="opencode")
         self.add_event(4, "2026-07-16T12:03:00Z", provider="antigravity", model="gemini-4-neon-high")
         self.add_event(5, "2026-07-16T12:04:00Z", provider="zcode", model="GLM-5.4")
+        self.add_event(6, "2026-07-16T12:05:00.123456789Z", provider="cliproxy", model="openrouter/free")
         self.db.rebuild_active_events()
 
         payload = self.load(provider="all")
         encoded = json.dumps(payload)
 
-        self.assertEqual({item["provider"] for item in payload["items"]}, {"codex", "claude", "opencode", "antigravity", "zcode"})
+        self.assertEqual({item["provider"] for item in payload["items"]}, set(unibase.PROVIDERS))
         zcode = self.load(provider="zcode")
         item, = zcode["items"]
         self.assertEqual(item["event_label"], "Recorded by ZCode")
         self.assertEqual(item["cost_kind"], "unavailable")
+        item, = self.load(provider="cliproxy")["items"]
+        self.assertEqual(item["event_label"], "Recorded by CLIProxy")
+        self.assertEqual(item["timestamp"], "2026-07-16T12:05:00.123456789Z")
+        self.assertEqual((item["cost"], item["cost_kind"]), (0.0, "estimated"))
         antigravity = self.load(provider="antigravity")
         self.assertEqual(antigravity["provider"], "antigravity")
         self.assertEqual(len(antigravity["items"]), 1)

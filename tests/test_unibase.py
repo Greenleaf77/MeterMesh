@@ -123,7 +123,9 @@ class UnibaseFoundationTests(unittest.TestCase):
             True, 1000, None, None, "not_indexed",
         )
         with database.connect() as conn:
-            conn.executescript(unibase.MIGRATION_1.replace(", 'antigravity'", "").replace(", 'zcode'", ""))
+            conn.executescript(
+                unibase.MIGRATION_1.replace(", 'antigravity'", "").replace(", 'zcode'", "").replace(", 'cliproxy'", "")
+            )
             conn.execute("insert into app_settings(id, created_at, updated_at) values (1, 'now', 'now')")
             conn.execute("pragma user_version = 11")
         with self.assertRaises(sqlite3.IntegrityError):
@@ -154,7 +156,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated = unibase.Unibase(database.path)
 
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 14)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
@@ -216,21 +218,31 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated.rebuild_active_events()
         self.assertEqual(migrated.active_event_rows()[0]["cache_write_1h_tokens"], 4)
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 14)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
 
-    def test_version_thirteen_preserves_all_source_and_provenance_fields(self):
-        path = self.root / "v13.sqlite3"
+    def check_source_constraint_migration(self, version):
+        path = self.root / f"v{version}.sqlite3"
         database = unibase.Unibase(path, migrate=False)
         with database.connect() as conn:
-            conn.executescript(unibase.MIGRATION_1.replace(", 'zcode'", ""))
+            schema = unibase.MIGRATION_1.replace(", 'cliproxy'", "")
+            if version == 13:
+                schema = schema.replace(", 'zcode'", "")
+            conn.executescript(schema)
             conn.execute("insert into app_settings(id, created_at, updated_at) values (1, 'now', 'now')")
-            conn.execute("pragma user_version = 13")
+            conn.execute(f"pragma user_version = {version}")
         source = unibase.DiscoveredSource(
             "claude-backup", "claude", "legacy_backup", self.root, "backup", "Backup",
             False, 10, None, None, "ready", "inventory", claude_projects_path=self.root / "custom",
         )
         database.register_source(source)
+        database.register_source(source)
+        cliproxy = unibase.DiscoveredSource(
+            "cliproxy-live", "cliproxy", "live", self.root, "live", "Live CLIProxy",
+            True, 1000, None, None, "not_indexed",
+        )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
+            database.register_source(cliproxy)
         file_id = database.upsert_source_file(
             source.source_id, "file:transcript", "claude_transcript", size=42, mtime_ns=12,
             complete_offset=42, scan_generation=1, change_cursor="checkpoint",
@@ -241,7 +253,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             "model": "claude-test", "semantics": "claude_metadata",
             "classification": "usage_update", "input_tokens": 9,
         }, 1)
-        tables = ("sources", "source_files", "event_occurrences")
+        tables = ("sources", "source_files", "event_occurrences", "event_variants", "canonical_events")
         with database.connect(readonly=True) as conn:
             before = {table: [dict(row) for row in conn.execute(f"select * from {table}")] for table in tables}
         self.assertTrue(all(before.values()))
@@ -249,17 +261,27 @@ class UnibaseFoundationTests(unittest.TestCase):
         upgraded = unibase.Unibase(path)
 
         with upgraded.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 14)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
                 self.assertEqual([dict(row) for row in conn.execute(f"select * from {table}")], before[table])
-        upgraded.register_source(unibase.DiscoveredSource(
-            "zcode-live", "zcode", "live", self.root, "live", "Live ZCode",
-            True, 1000, None, None, "not_indexed",
-        ))
+        upgraded.register_source(cliproxy)
+        self.assertEqual(upgraded.sources("cliproxy")[0]["source_id"], cliproxy.source_id)
+        if version == 13:
+            upgraded.register_source(unibase.DiscoveredSource(
+                "zcode-live", "zcode", "live", self.root, "live", "Live ZCode",
+                True, 1000, None, None, "not_indexed",
+            ))
+
+    def test_version_thirteen_preserves_all_source_and_provenance_fields(self):
+        self.check_source_constraint_migration(13)
+
+    def test_version_fourteen_preserves_all_source_and_provenance_fields(self):
+        self.check_source_constraint_migration(14)
 
     def test_sqlite_backup_requires_two_stable_observations_after_wal_changes(self):
-        for provider, filename in (("opencode", "opencode.db"), ("zcode", "db.sqlite")):
+        for provider, filename in (("opencode", "opencode.db"), ("zcode", "db.sqlite"), ("cliproxy", "app.db")):
             with self.subTest(provider=provider):
                 add_stat = self.root / provider / "add_stat"
                 backup = add_stat / "backup"
@@ -271,18 +293,48 @@ class UnibaseFoundationTests(unittest.TestCase):
                     self.db.register_source(unibase.discover_backup_sources(provider, add_stat)[0])
                 first, = self.db.sources(provider)
                 self.assertEqual(first["stable_inventory_count"], 2)
+                with self.db.connect() as conn:
+                    conn.execute("update sources set last_successful_scan = 'now' where provider = ?", (provider,))
                 wal.write_bytes(b"second")
                 self.db.register_source(unibase.discover_backup_sources(provider, add_stat)[0])
                 changed, = self.db.sources(provider)
                 self.assertNotEqual(changed["inventory_signature"], first["inventory_signature"])
                 self.assertEqual(changed["stable_inventory_count"], 1)
+                self.assertTrue(changed["stale"])
                 self.db.register_source(unibase.discover_backup_sources(provider, add_stat)[0])
                 self.assertEqual(self.db.sources(provider)[0]["stable_inventory_count"], 2)
+
+    def test_cliproxy_discovery_recognizes_keeper_and_normalized_backup_roots(self):
+        add_stat = self.root / ".cliproxy" / "add_stat"
+        for name in ("direct", "cliproxy", ".cliproxy", "keeper"):
+            root = add_stat / name
+            if name != "direct":
+                root /= name
+            root.mkdir(parents=True)
+            (root / "app.db").touch()
+        normalized = add_stat / "normalized" / "custom-root"
+        normalized.mkdir(parents=True)
+        (normalized / "app.db").touch()
+        (normalized.parent / "snapshot.json").write_text(json.dumps({
+            "format": unibase.SNAPSHOT_FORMAT, "version": 1, "provider": "cliproxy",
+            "id": "snapshot", "root": "custom-root",
+        }), encoding="utf-8")
+
+        sources = {row.relative_name: row for row in unibase.discover_backup_sources("cliproxy", add_stat)}
+        self.assertEqual({name: source.root_path for name, source in sources.items()}, {
+            "direct": add_stat / "direct",
+            "cliproxy": add_stat / "cliproxy" / "cliproxy",
+            ".cliproxy": add_stat / ".cliproxy" / ".cliproxy",
+            "keeper": add_stat / "keeper" / "keeper",
+            "normalized": normalized.resolve(),
+        })
+        self.assertEqual(sources["normalized"].kind, "normalized_backup")
+        self.assertTrue(all(not source.enabled for source in sources.values()))
 
     def test_version_fourteen_foreign_key_failure_rolls_back_source_rebuild(self):
         database = unibase.Unibase(self.root / "invalid-v13.sqlite3", migrate=False)
         with database.connect() as conn:
-            conn.executescript(unibase.MIGRATION_1.replace(", 'zcode'", ""))
+            conn.executescript(unibase.MIGRATION_1.replace(", 'zcode'", "").replace(", 'cliproxy'", ""))
             conn.execute("insert into app_settings(id, created_at, updated_at) values (1, 'now', 'now')")
             conn.execute("pragma user_version = 13")
         database.register_source(unibase.DiscoveredSource(
@@ -302,6 +354,40 @@ class UnibaseFoundationTests(unittest.TestCase):
             schema = conn.execute("select sql from sqlite_master where name = 'sources'").fetchone()[0]
             self.assertNotIn("'zcode'", schema)
             self.assertEqual(conn.execute("select count(*) from source_files").fetchone()[0], 1)
+
+    def test_version_fifteen_foreign_key_failure_leaves_the_v14_schema_and_children(self):
+        database = unibase.Unibase(self.root / "invalid-v14.sqlite3", migrate=False)
+        with database.connect() as conn:
+            conn.executescript(unibase.MIGRATION_1.replace(", 'cliproxy'", ""))
+            conn.execute("pragma user_version = 14")
+        database.register_source(unibase.DiscoveredSource(
+            "claude-live", "claude", "live", self.root, "live", "Live Claude",
+            True, 1000, None, None, "ready", claude_projects_path=self.root / "projects",
+        ))
+        file_id = database.upsert_source_file("claude-live", "file:usage", "claude_transcript", size=10, mtime_ns=1)
+        with database.connect() as conn:
+            conn.execute("pragma foreign_keys = off")
+            conn.execute("update source_files set source_id = 'missing'")
+
+        with self.assertRaisesRegex(RuntimeError, "invalid foreign keys"):
+            unibase.Unibase(database.path)
+
+        with database.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 14)
+            schema = conn.execute("select sql from sqlite_master where name = 'sources'").fetchone()[0]
+            self.assertNotIn("'cliproxy'", schema)
+            self.assertEqual(conn.execute("select claude_projects_path from sources").fetchone()[0], str(self.root / "projects"))
+            self.assertEqual(tuple(conn.execute("select source_file_id, source_id from source_files").fetchone()),
+                             (file_id, "missing"))
+
+    def test_readonly_source_uri_preserves_reserved_filename_characters(self):
+        path = self.root / "usage#with?percent%.db"
+        with sqlite3.connect(path, factory=unibase.ClosingConnection) as conn:
+            conn.execute("create table usage(value integer)")
+            conn.execute("insert into usage values (17)")
+        with unibase.open_source_sqlite_readonly(path) as conn:
+            self.assertEqual(conn.execute("select value from usage").fetchone()[0], 17)
+        self.assertEqual(set(self.root.glob("usage*")), {path})
 
     def test_existing_database_can_skip_migration_for_read_paths(self):
         with patch.object(unibase.Unibase, "migrate") as migrate:

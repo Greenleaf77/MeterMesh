@@ -22,6 +22,8 @@ services:
       # Optional ZCode overrides; bind mount the corresponding storage directory below.
       # ZCODE_STORAGE_DIR: ${HOME}/.zcode
       # ZCODE_USAGE_DB: ${HOME}/.zcode/cli/db/db.sqlite
+      # Optional CLIProxy override; bind mount its directory (including SQLite sidecars) below.
+      # CLIPROXY_USAGE_DB: ${HOME}/.cliproxy/app.db
     volumes:
       - metermesh-unibase:/data/unibase
       - type: bind
@@ -53,6 +55,13 @@ services:
       # - type: bind
       #   source: ${HOME:?HOME must be set}/.zcode
       #   target: ${HOME:?HOME must be set}/.zcode
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+      # Uncomment to index an existing CLIProxy Usage Keeper database.
+      # - type: bind
+      #   source: ${HOME:?HOME must be set}/.cliproxy
+      #   target: ${HOME:?HOME must be set}/.cliproxy
       #   read_only: true
       #   bind:
       #     create_host_path: false

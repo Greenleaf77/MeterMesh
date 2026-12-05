@@ -12,12 +12,10 @@ from __future__ import annotations
 import json
 import sys
 
-# Recorded in the state_5.sqlite fixture. Wins only when the host-absolute
-# rollout_path resolves inside the container.
+# Recorded in the state_5.sqlite fixture and used by the ordinary rollout,
+# which has no historical model of its own.
 STATE_MODEL = "smoke-codex-state-model"
-# Recorded in the rollout JSONL session_meta. import_codex_source() falls back to
-# this when the state-db lookup misses, so seeing it means the same-path mount
-# is broken.
+# Recorded in the archived rollout's session_meta; takes precedence over state.
 META_MODEL = "smoke-codex-meta-model"
 
 ARCHIVE_DAY = "2026-01-02"  # rollout reachable ONLY via the absolute state path
@@ -49,15 +47,16 @@ def main() -> None:
     state_model_key = model_key("codex", STATE_MODEL)
     meta_model_key = model_key("codex", META_MODEL)
     zcode = models.get(model_key("zcode", "smoke-zcode-model"), {})
+    cliproxy_wal = models.get(model_key("cliproxy", "smoke-cliproxy-wal-model"), {})
     available = usage.get("available_providers")
 
     out: list[tuple[str, object]] = [
         ("AVAILABLE_PROVIDERS", ",".join(available) if isinstance(available, list) else "-"),
         ("CODEX_STATE_MODEL", int(state_model_key in models)),
         ("CODEX_META_MODEL", int(meta_model_key in models)),
-        ("ARCHIVE_INPUT", day_field(models, state_model_key, ARCHIVE_DAY, "input_tokens")),
-        ("ARCHIVE_OUTPUT", day_field(models, state_model_key, ARCHIVE_DAY, "output_tokens")),
-        ("ARCHIVE_REASONING", day_field(models, state_model_key, ARCHIVE_DAY, "reasoning_output_tokens")),
+        ("ARCHIVE_INPUT", day_field(models, meta_model_key, ARCHIVE_DAY, "input_tokens")),
+        ("ARCHIVE_OUTPUT", day_field(models, meta_model_key, ARCHIVE_DAY, "output_tokens")),
+        ("ARCHIVE_REASONING", day_field(models, meta_model_key, ARCHIVE_DAY, "reasoning_output_tokens")),
         ("SESSIONS_INPUT", day_field(models, state_model_key, SESSIONS_DAY, "input_tokens")),
         ("CLAUDE_INPUT", models.get(model_key("claude", "smoke-claude-model"), {}).get("input_tokens", "-")),
         ("CLAUDE_OUTPUT", models.get(model_key("claude", "smoke-claude-model"), {}).get("output_tokens", "-")),
@@ -65,6 +64,8 @@ def main() -> None:
         ("OPENCODE_OUTPUT", models.get(model_key("opencode", "smoke-opencode-model"), {}).get("output_tokens", "-")),
         ("ZCODE_INPUT", zcode.get("input_tokens", "-")),
         ("ZCODE_OUTPUT", zcode.get("output_tokens", "-")),
+        ("CLIPROXY_WAL_INPUT", cliproxy_wal.get("input_tokens", "-")),
+        ("CLIPROXY_WAL_OUTPUT", cliproxy_wal.get("output_tokens", "-")),
     ]
 
     codex_sources = settings.get("sources", {}).get("codex", [])

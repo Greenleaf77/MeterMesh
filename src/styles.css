@@ -21,6 +21,7 @@
   --violet: #bf5af2;
   --amber: #ff9f0a;
   --coral: #ff453a;
+  --rose: #ff6482;
   --heat-0: #1b1b1f;
   --heat-1: #123320;
   --heat-2: #1a5c35;
@@ -280,13 +281,24 @@ h2 {
   width: max-content;
   max-width: 100%;
   flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.provider-switch::-webkit-scrollbar {
+  display: none;
 }
 
 .provider-option {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   justify-content: center;
   gap: 6px;
+}
+
+.provider-option:focus-visible {
+  outline-offset: -2px;
 }
 
 .provider-option-logo {
@@ -316,6 +328,10 @@ h2 {
 
 :root[data-provider="zcode"] .provider-option.active .provider-option-logo {
   color: var(--blue);
+}
+
+:root[data-provider="cliproxy"] .provider-option.active .provider-option-logo {
+  color: var(--rose);
 }
 
 .settings-trigger {
@@ -1374,6 +1390,7 @@ th.num .table-sort-trigger {
 .health-provider-card[data-provider="opencode"] { --provider-health-color: var(--cyan); }
 .health-provider-card[data-provider="antigravity"] { --provider-health-color: var(--violet); }
 .health-provider-card[data-provider="zcode"] { --provider-health-color: var(--blue); }
+.health-provider-card[data-provider="cliproxy"] { --provider-health-color: var(--rose); }
 
 .health-provider-head {
   display: flex;
@@ -1480,6 +1497,7 @@ th.num .table-sort-trigger {
 .health-source-logo.provider-opencode { --provider-health-color: var(--cyan); }
 .health-source-logo.provider-antigravity { --provider-health-color: var(--violet); }
 .health-source-logo.provider-zcode { --provider-health-color: var(--blue); }
+.health-source-logo.provider-cliproxy { --provider-health-color: var(--rose); }
 
 .health-source-provider-logo {
   width: 15px;
@@ -1643,6 +1661,10 @@ th.num .table-sort-trigger {
 
 .request-provider.provider-zcode {
   color: var(--blue);
+}
+
+.request-provider.provider-cliproxy {
+  color: var(--rose);
 }
 
 .request-values {
@@ -3056,14 +3078,14 @@ td.empty,
 @media (max-width: 560px) {
   .provider-switch {
     width: 100%;
+    justify-content: safe center;
   }
 
   .provider-option {
-    flex: 1 0 auto;
     flex-direction: column;
     gap: 3px;
-    padding-inline: 3px;
-    font-size: clamp(9px, 2.3vw, 11px);
+    padding-inline: 6px;
+    font-size: 11px;
     letter-spacing: 0;
   }
 }

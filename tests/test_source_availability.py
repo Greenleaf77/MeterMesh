@@ -28,8 +28,10 @@ class SourceAvailabilityTests(unittest.TestCase):
         self.opencode = self.root / "opencode" / "custom-usage.sqlite"
         self.antigravity = self.root / ".gemini" / "antigravity"
         self.zcode = self.root / "zcode" / "custom.sqlite"
+        self.cliproxy = self.root / ".cliproxy" / "custom#keeper?usage.db"
 
     def refresh(self, **kwargs):
+        kwargs.setdefault("cliproxy_live_db", self.cliproxy)
         dashboard_api.refresh_enabled_sources(
             self.path, self.opencode, codex_root=self.codex,
             codex_state_db=self.state, claude_root=self.claude,
@@ -96,6 +98,7 @@ class SourceAvailabilityTests(unittest.TestCase):
         self.assertEqual(sources["opencode"]["discovery_status"], "not_installed")
         self.assertEqual(sources["antigravity"]["discovery_status"], "not_installed")
         self.assertEqual(sources["zcode"]["discovery_status"], "not_installed")
+        self.assertEqual(sources["cliproxy"]["discovery_status"], "not_installed")
         self.assertIsNotNone(dashboard_api.unibase_freshness(self.db))
 
     def test_antigravity_imports_cli_history_without_primary_installation(self):
@@ -202,6 +205,43 @@ class SourceAvailabilityTests(unittest.TestCase):
         dashboard_api.reset_worker(self.path, operation, self.opencode, self.state, zcode_live_db=self.zcode)
         self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "failed")
         self.assertEqual(self.db.active_event_count("zcode"), 1)
+
+    def test_cliproxy_custom_basename_through_refresh_resync_reset_and_disappearance(self):
+        with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, {"CLIPROXY_USAGE_DB": ""}):
+            self.refresh(cliproxy_live_db=None)
+        self.assertFalse(self.cliproxy.parent.exists())
+        availability = {"cliproxy_live_db": self.cliproxy}
+        self.assertNotIn("cliproxy", dashboard_api.available_providers(self.db, **availability))
+        self.cliproxy.parent.mkdir()
+        with closing(sqlite3.connect(self.cliproxy)) as conn, conn:
+            conn.execute("create table usage_events(id integer primary key, timestamp text, model text, input_tokens, output_tokens)")
+            conn.execute("insert into usage_events values (1, '2026-12-05T10:00:00Z', 'gpt-6.1-terra', 17, 3)")
+        self.assertIn("cliproxy", dashboard_api.available_providers(self.db, **availability))
+        self.refresh()
+        source, = self.db.sources("cliproxy")
+        self.assertEqual(source["label"], "Live CLIProxy")
+        self.assertEqual(source["discovery_status"], "ready")
+        self.assertFalse(dashboard_api.source_parser_outdated(self.db, source))
+        with self.db.connect() as conn:
+            conn.execute("update source_files set parser_version = 0 where source_id = ?", (source["source_id"],))
+        self.assertTrue(dashboard_api.source_parser_outdated(self.db, source))
+        self.assertEqual(self.db.active_event_count("cliproxy"), 1)
+        self.assertFalse((self.cliproxy.parent / "add_stat").exists())
+
+        for action, worker in (("resync", dashboard_api.resync_worker), ("reset", dashboard_api.reset_worker)):
+            operation = self.db.create_operation(action)
+            worker(self.path, operation, self.opencode, self.state, **availability)
+            self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "succeeded")
+            self.assertEqual(self.db.active_event_count("cliproxy"), 1)
+
+        self.cliproxy.unlink()
+        with self.assertRaisesRegex(RuntimeError, "cliproxy"):
+            self.refresh()
+        self.assertIn("cliproxy", dashboard_api.available_providers(self.db, **availability))
+        operation = self.db.create_operation("reset")
+        dashboard_api.reset_worker(self.path, operation, self.opencode, self.state, **availability)
+        self.assertEqual(self.db.operation_status(operation)["operation"]["state"], "failed")
+        self.assertEqual(self.db.active_event_count("cliproxy"), 1)
 
     def test_available_providers_include_markers_usable_backup_and_prior_error(self):
         self.state.unlink()

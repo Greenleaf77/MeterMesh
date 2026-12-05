@@ -1,0 +1,10 @@
+services:
+  metermesh:
+    volumes:
+      # Mount the keeper database alongside its WAL and SHM files.
+      - type: bind
+        source: ${HOME:?HOME must be set}/.cliproxy
+        target: ${HOME:?HOME must be set}/.cliproxy
+        read_only: true
+        bind:
+          create_host_path: false

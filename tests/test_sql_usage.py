@@ -169,6 +169,14 @@ class SqlUsageTests(unittest.TestCase):
             native_provider_id="zai-api", input_tokens=11, semantics="zcode_recorded",
         )
         self.add_event(
+            "cliproxy", "p1", "p1", "2026-07-16T19:40:00Z", "vendor/model:free",
+            native_provider_id="openrouter", input_tokens=13, output_tokens=4, semantics="cliproxy_keeper",
+        )
+        self.add_event(
+            "cliproxy", "p2", "p2", "2026-07-16T19:50:00Z", "gpt-5.5",
+            native_provider_id="codex", input_tokens=19, cache_read=5, semantics="cliproxy_keeper",
+        )
+        self.add_event(
             "codex", "auto", "auto", "2026-07-16T20:00:00Z", dashboard_api.AUTO_REVIEW_MODEL,
             input_tokens=999, output_tokens=999,
         )
@@ -207,7 +215,8 @@ class SqlUsageTests(unittest.TestCase):
             "peak_day_tokens": actual["peak_day_tokens"],
         }
         self.assertEqual(round_floats(actual_subset), round_floats(expected))
-        self.assertEqual(actual["diagnostics"]["summary"]["deduplicated_usage_updates"], 7)
+        self.assertEqual(actual["diagnostics"]["summary"]["deduplicated_usage_updates"], 9)
+        self.assertEqual(actual["provider_breakdown"]["cliproxy"]["sessions"], 1)
         self.assertEqual(actual["diagnostics"]["summary"]["counter_resets"], 1)
         self.assertEqual(
             actual["diagnostics"]["summary"]["deduplicated_tokens"],

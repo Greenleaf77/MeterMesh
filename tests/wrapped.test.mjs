@@ -102,6 +102,27 @@ test("ZCode is branded in Wrapped scopes, provider charts, and model rankings", 
   assert.match(slides.find(({ id }) => id === "models").html, /<small>ZCode<\/small>/);
 });
 
+test("CLIProxy is branded in Wrapped scopes, provider charts, model rankings, and records", () => {
+  const slides = Object.fromEntries(buildWrappedSlides({
+    ...slidePayload,
+    providers: {
+      items: [...slidePayload.providers.items, { provider: "cliproxy", label: "CLIProxy", requests: 100, share_pct: 10 }],
+      monthly: [{ label: "Jan", totals_by_provider: { cliproxy: 100 }, dominant_provider: "cliproxy" }]
+    },
+    models: { distinct_count: 1, top: [{ provider: "cliproxy", model: "example/model", total_with_cached_tokens: 100 }] },
+    records: {
+      heaviest_request: { day: "2026-01-02", provider: "cliproxy", model: "example/model", total_with_cached_tokens: 100 }
+    }
+  }, { provider: "cliproxy", scope: "cliproxy" }).map(({ id, html }) => [id, html]));
+
+  assert.match(slides.cover, /data-wrapped-provider="cliproxy" aria-pressed="true">CLIProxy/);
+  assert.match(slides.providers, /--provider-color:#ff9eb5">\s*<span>CLIProxy<\/span>/);
+  assert.match(slides.providers, /CLIProxy led/);
+  assert.match(slides.providers, /background:#ff9eb5/);
+  assert.match(slides.models, /<small>CLIProxy<\/small>/);
+  assert.match(slides.records, /CLIProxy · example\/model/);
+});
+
 test("skips provider competition, unavailable value and absent cache/reasoning", () => {
   const slides = buildWrappedSlides({
     ...slidePayload,
@@ -666,6 +687,12 @@ test("the share card fits a long model name beside a large right-aligned token c
   assert.ok(tokens);
   assert.ok(model.x + model.width + 24 <= tokens.x - tokens.width);
   assert.ok(ctx.measurements < 100, `took ${ctx.measurements} text measurements`);
+});
+
+test("the Wrapped share card displays the CLIProxy scope label", () => {
+  const ctx = canvasContext();
+  assert.ok(drawShareCard({ getContext: () => ctx }, { ...summary, provider_label: "CLIProxy" }));
+  assert.ok(ctx.textRuns.some(({ text }) => text === "CLIProxy"));
 });
 
 test("PNG export draws at 1080×1920 and removes the link and object URL", async (t) => {

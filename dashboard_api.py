@@ -37,6 +37,8 @@ from antigravity_usage import (
 from claude_usage import DEFAULT_CLAUDE_DB, DEFAULT_CLAUDE_PROJECTS, PARSER_VERSION as CLAUDE_PARSER_VERSION
 from claude_usage import index_claude_usage, load_claude_events
 from claude_usage import claude_source_projects, import_claude_source
+from cliproxy_usage import PARSER_VERSION as CLIPROXY_PARSER_VERSION
+from cliproxy_usage import import_cliproxy_source, resolve_cliproxy_db
 from codex_usage import PARSER_VERSION as CODEX_PARSER_VERSION
 from codex_usage import import_codex_source
 from codex_usage import scan_rollout_deduplicated_usage as scan_codex_rollout
@@ -632,6 +634,11 @@ def model_token_rates(model: str, pricing: dict) -> tuple[float, float, float, f
     return rates[:4] if rates is not None else None
 
 
+def is_free_model(model: str) -> bool:
+    folded = str(model or "").strip().casefold()
+    return folded == "openrouter/free" or folded.endswith(":free")
+
+
 def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, float, float, float, float] | None:
     """Return the standard four rates followed by the 1-hour cache write rate."""
     models = pricing["models"]
@@ -642,6 +649,8 @@ def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, f
         price_key = model_price_key(model, fallback, folded_keys=pricing.get("fallback_price_keys"))
         price_source = fallback
     if price_key is None:
+        if is_free_model(model):
+            return (0.0, 0.0, 0.0, 0.0, 0.0)
         return None
 
     model_price = price_source[price_key]
@@ -1426,7 +1435,7 @@ def load_usage(
 
 PROVIDER_LABELS = {
     "all": "All", "codex": "Codex", "claude": "Claude", "opencode": "OpenCode", "antigravity": "Antigravity",
-    "zcode": "ZCode",
+    "zcode": "ZCode", "cliproxy": "CLIProxy",
 }
 AGGREGATE_KEYS = (
     "input_tokens",
@@ -1487,6 +1496,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
             "claude_message_dedup": "Claude metadata",
             "opencode_recorded": "Recorded by OpenCode",
             "zcode_recorded": "Recorded by ZCode",
+            "cliproxy_keeper": "Recorded by CLIProxy",
             "antigravity_transcript": "Antigravity transcript",
         }.get(row["semantics"], str(row["semantics"])),
     }
@@ -2031,7 +2041,7 @@ def load_unibase_usage(
     }
     missing_models = set()
     for model in repriced_models:
-        if model_price_key(model, pricing["models"]) is None and model_price_key(model, pricing["fallback"]) is None:
+        if model_token_rates_with_1h_cache(model, pricing) is None:
             missing_models.add(model)
     cost_breakdown = {"recorded": 0.0, "estimated": 0.0, "unavailable": 0}
     for row in groups:
@@ -2504,6 +2514,7 @@ def source_parser_outdated(database: Unibase, source: dict) -> bool:
         "opencode": OPENCODE_PARSER_VERSION,
         "antigravity": ANTIGRAVITY_PARSER_VERSION,
         "zcode": ZCODE_PARSER_VERSION,
+        "cliproxy": CLIPROXY_PARSER_VERSION,
     }[source["provider"]]
     with database.connect(readonly=True) as conn:
         return conn.execute(
@@ -2592,6 +2603,7 @@ def import_registered_source(
     non_destructive: bool = False,
     *,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> None:
     with OPERATION_LOCKS.acquire("maintenance"):
         if database.settings()["state"] == "reset_empty":
@@ -2630,6 +2642,14 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
+                elif source["provider"] == "cliproxy":
+                    import_cliproxy_source(
+                        database,
+                        source,
+                        db_override=cliproxy_live_db if source["kind"] == "live" else None,
+                        force_full_scan=force_full_scan,
+                        non_destructive=non_destructive,
+                    )
                 else:
                     override = opencode_live_db if source["kind"] == "live" else None
                     import_opencode_source(
@@ -2650,6 +2670,7 @@ def source_markers_exist(
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> bool:
     root = Path(source["root_path"])
     provider = source["provider"]
@@ -2663,6 +2684,8 @@ def source_markers_exist(
         return any(path.is_dir() for path in (root / "brain", root / "conversations", *default_antigravity_extra_roots(root)))
     if provider == "zcode":
         return (zcode_live_db or root / "db.sqlite").is_file()
+    if provider == "cliproxy":
+        return (cliproxy_live_db or root / "app.db").is_file()
     return (opencode_live_db or root / "opencode.db").is_file()
 
 
@@ -2672,6 +2695,7 @@ def available_providers(
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> list[str]:
     available = set()
     with database.connect(readonly=True) as conn:
@@ -2691,6 +2715,7 @@ def available_providers(
                     or source_markers_exist(
                         dict(source), opencode_live_db=opencode_live_db, codex_state_db=codex_state_db,
                         zcode_live_db=zcode_live_db,
+                        cliproxy_live_db=cliproxy_live_db,
                     )
                 )
             else:
@@ -2711,6 +2736,7 @@ def enabled_sources_for_import(
     codex_state_db: Path | None = None,
     *,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> list[dict]:
     sources = []
     for source in database.sources():
@@ -2723,6 +2749,7 @@ def enabled_sources_for_import(
                 not source_markers_exist(
                     source, opencode_live_db=opencode_live_db, codex_state_db=codex_state_db,
                     zcode_live_db=zcode_live_db,
+                    cliproxy_live_db=cliproxy_live_db,
                 )
                 and not source["file_count"]
                 and not source["event_count"]
@@ -2748,10 +2775,12 @@ def refresh_enabled_sources(
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
     force_full_scan: bool = False,
 ) -> None:
     started_at = time.perf_counter()
     zcode_live_db = zcode_live_db or resolve_zcode_db()
+    cliproxy_live_db = cliproxy_live_db or resolve_cliproxy_db()
     database = Unibase(unibase_path)
     errors = []
     try:
@@ -2769,8 +2798,12 @@ def refresh_enabled_sources(
                 opencode_root=opencode_live_db.parent if opencode_live_db else None,
                 antigravity_root=antigravity_root,
                 zcode_root=zcode_live_db.parent,
+                cliproxy_root=cliproxy_live_db.parent,
             )
-            sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
+            sources = enabled_sources_for_import(
+                database, opencode_live_db, codex_state_db,
+                zcode_live_db=zcode_live_db, cliproxy_live_db=cliproxy_live_db,
+            )
             print(
                 f"[MeterMesh timing] source discovery: {(time.perf_counter() - discovery_started_at) * 1000:.0f} ms; "
                 f"registered={len(sources)}",
@@ -2803,6 +2836,7 @@ def refresh_enabled_sources(
                         codex_state_db,
                         force_full_scan=source_force_full_scan,
                         zcode_live_db=zcode_live_db,
+                        cliproxy_live_db=cliproxy_live_db,
                     )
                 except Exception as exc:  # noqa: BLE001
                     print(
@@ -2881,6 +2915,7 @@ def schedule_enabled_sources_refresh(
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
     reason: str,
     force_full_scan: bool = False,
     respect_cooldown: bool = False,
@@ -2919,6 +2954,7 @@ def schedule_enabled_sources_refresh(
                 claude_projects_path=claude_projects_path,
                 antigravity_root=antigravity_root,
                 zcode_live_db=zcode_live_db,
+                cliproxy_live_db=cliproxy_live_db,
                 force_full_scan=force_full_scan,
             )
         except Exception as exc:  # noqa: BLE001
@@ -2951,6 +2987,7 @@ def start_source_refresh_scheduler(
     claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> None:
     def worker() -> None:
         time.sleep(SOURCE_REFRESH_SCHEDULER_POLL_SECONDS)
@@ -2966,6 +3003,7 @@ def start_source_refresh_scheduler(
                     claude_projects_path=claude_projects_path,
                     antigravity_root=antigravity_root,
                     zcode_live_db=zcode_live_db,
+                    cliproxy_live_db=cliproxy_live_db,
                     reason="periodic",
                     respect_cooldown=True,
                 )
@@ -2992,13 +3030,16 @@ def resync_worker(
     codex_state_db: Path | None = None,
     *,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> None:
     database = Unibase(main_path)
     errors = []
     try:
         if database.settings()["state"] == "reset_empty":
             raise RuntimeError("Cannot resync an empty Unibase; use Reset to rebuild it")
-        enabled_sources = enabled_sources_for_import(database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
+        enabled_sources = enabled_sources_for_import(
+            database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db, cliproxy_live_db=cliproxy_live_db,
+        )
         total = len(enabled_sources)
         database.update_operation(operation_id, state="running", current=0, total=total)
         for index, source in enumerate(enabled_sources, 1):
@@ -3011,6 +3052,7 @@ def resync_worker(
                     force_full_scan=True,
                     non_destructive=True,
                     zcode_live_db=zcode_live_db,
+                    cliproxy_live_db=cliproxy_live_db,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors.append(f'{source["provider"]}: {sanitize_error(exc)}')
@@ -3038,13 +3080,16 @@ def reset_worker(
     codex_state_db: Path | None = None,
     *,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> None:
     main = Unibase(main_path)
     staging_path = main_path.with_name(f".{main_path.name}.{operation_id}.staging")
     try:
         main.update_operation(operation_id, state="running", current=0, total=0)
         codex_live_requires_state = codex_state_db is not None
-        enabled_sources = enabled_sources_for_import(main, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db)
+        enabled_sources = enabled_sources_for_import(
+            main, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db, cliproxy_live_db=cliproxy_live_db,
+        )
         if staging_path.exists():
             staging_path.unlink()
         with (
@@ -3067,6 +3112,7 @@ def reset_worker(
                 require_codex_state_inventory=codex_live_requires_state,
                 force_full_scan=True,
                 zcode_live_db=zcode_live_db,
+                cliproxy_live_db=cliproxy_live_db,
             )
             main.update_operation(operation_id, state="running", current=index, total=total)
         if not staging.integrity_check():
@@ -3534,6 +3580,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     claude_db_path: Path = DEFAULT_CLAUDE_DB
     opencode_db_path: Path = resolve_opencode_db()
     zcode_db_path: Path = resolve_zcode_db()
+    cliproxy_db_path: Path = resolve_cliproxy_db()
     antigravity_dir_path: Path = resolve_antigravity_dir()
     unibase_path: Path | None = None
 
@@ -3708,6 +3755,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload["available_providers"] = available_providers(
                 database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
                 zcode_live_db=self.zcode_db_path,
+                cliproxy_live_db=self.cliproxy_db_path,
             )
             payload["operation"] = active_operation
             return payload
@@ -3873,6 +3921,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     opencode_root=self.opencode_db_path.parent,
                     antigravity_root=self.antigravity_dir_path,
                     zcode_root=self.zcode_db_path.parent,
+                    cliproxy_root=self.cliproxy_db_path.parent,
                 )
                 print(
                     f"[MeterMesh timing] settings source discovery: "
@@ -3936,6 +3985,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     claude_projects_path=self.claude_projects_path,
                     antigravity_root=self.antigravity_dir_path,
                     zcode_live_db=self.zcode_db_path,
+                    cliproxy_live_db=self.cliproxy_db_path,
                     reason="settings update",
                 )
             self.send_json(200, settings_payload(self.unibase_path))
@@ -3990,6 +4040,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 claude_projects_path=self.claude_projects_path,
                 antigravity_root=self.antigravity_dir_path,
                 zcode_live_db=self.zcode_db_path,
+                cliproxy_live_db=self.cliproxy_db_path,
                 reason="manual incremental refresh",
             )
             if not scheduled:
@@ -4018,7 +4069,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=reset_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
-                kwargs={"zcode_live_db": self.zcode_db_path},
+                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path},
                 name=f"metermesh-reset-{operation_id}",
                 daemon=True,
             ).start()
@@ -4045,7 +4096,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=resync_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
-                kwargs={"zcode_live_db": self.zcode_db_path},
+                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path},
                 name=f"metermesh-resync-{operation_id}",
                 daemon=True,
             ).start()
@@ -4156,6 +4207,7 @@ def bootstrap_unibase(
     antigravity_root: Path | None = None,
     *,
     zcode_live_db: Path | None = None,
+    cliproxy_live_db: Path | None = None,
 ) -> Unibase:
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
@@ -4167,6 +4219,7 @@ def bootstrap_unibase(
         opencode_root=opencode_db_path.parent,
         antigravity_root=antigravity_root,
         zcode_root=(zcode_live_db or resolve_zcode_db()).parent,
+        cliproxy_root=(cliproxy_live_db or resolve_cliproxy_db()).parent,
     )
     if database.settings()["state"] == "reset_empty":
         print(
@@ -4200,6 +4253,7 @@ def main() -> None:
     )
     parser.add_argument("--opencode-db", type=Path, default=resolve_opencode_db())
     parser.add_argument("--zcode-db", type=Path, default=resolve_zcode_db())
+    parser.add_argument("--cliproxy-db", type=Path, default=resolve_cliproxy_db())
     parser.add_argument("--antigravity-dir", type=Path, default=resolve_antigravity_dir())
     parser.add_argument("--unibase-db", type=Path, default=resolve_unibase_path())
     parser.add_argument("--host", default="127.0.0.1")
@@ -4218,6 +4272,7 @@ def main() -> None:
     DashboardHandler.claude_db_path = args.claude_db.expanduser()
     DashboardHandler.opencode_db_path = args.opencode_db.expanduser()
     DashboardHandler.zcode_db_path = args.zcode_db.expanduser()
+    DashboardHandler.cliproxy_db_path = args.cliproxy_db.expanduser()
     DashboardHandler.antigravity_dir_path = args.antigravity_dir.expanduser()
     DashboardHandler.unibase_path = args.unibase_db.expanduser()
     if "--claude-db" in os.sys.argv or os.environ.get("CLAUDE_USAGE_DB"):
@@ -4233,6 +4288,7 @@ def main() -> None:
         DashboardHandler.opencode_db_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
         zcode_live_db=DashboardHandler.zcode_db_path,
+        cliproxy_live_db=DashboardHandler.cliproxy_db_path,
     )
     PRICING_DISK_CACHE_PATH = DashboardHandler.unibase_path.parent / "pricing-cache.json"
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
@@ -4244,6 +4300,7 @@ def main() -> None:
     print(f"OpenCode source: {DashboardHandler.opencode_db_path}")
     print(f"Antigravity source: {DashboardHandler.antigravity_dir_path}")
     print(f"ZCode source: {DashboardHandler.zcode_db_path}")
+    print(f"CLIProxy source: {DashboardHandler.cliproxy_db_path}")
     schedule_enabled_sources_refresh(
         DashboardHandler.unibase_path,
         DashboardHandler.opencode_db_path,
@@ -4252,6 +4309,7 @@ def main() -> None:
         claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
         zcode_live_db=DashboardHandler.zcode_db_path,
+        cliproxy_live_db=DashboardHandler.cliproxy_db_path,
         reason="startup",
     )
     start_source_refresh_scheduler(
@@ -4262,6 +4320,7 @@ def main() -> None:
         claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
         zcode_live_db=DashboardHandler.zcode_db_path,
+        cliproxy_live_db=DashboardHandler.cliproxy_db_path,
     )
     try:
         server.serve_forever()

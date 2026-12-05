@@ -48,7 +48,7 @@ test("Settings uses General and Models tabs", () => {
 test("General exposes All-provider model merging", () => {
   assert.match(source, /id="settings-merge-models"/);
   assert.match(source, /Merge matching models in "All" mode/);
-  assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, Antigravity, and ZCode/);
+  assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, Antigravity, ZCode, and CLIProxy/);
   assert.match(source, /merge_models_across_providers/);
 });
 
@@ -67,12 +67,12 @@ test("source choices are compact wrapping rows without horizontal scrolling", ()
   assert.match(styles, /\.settings-source-list\s*\{[^}]*flex-wrap:\s*wrap/s);
 });
 
-test("General lists all five source groups, including an uninstalled ZCode source", () => {
+test("General lists all six source groups, including an uninstalled CLIProxy source", () => {
   const renderer = source.slice(source.indexOf("function renderSourceGroup("), source.indexOf("async function openSettings("));
   const html = vm.runInNewContext(`${renderer}renderSettingsDialog()`, {
     providerOptions, settingsOpen: true, settingsActiveTab: "general",
     settingsData: {
-      sources: { zcode: [{ source_id: "zcode-live", label: "Live ZCode", original: true, status: "not_installed" }] },
+      sources: { cliproxy: [{ source_id: "cliproxy-live", label: "Live CLIProxy", original: true, status: "not_installed" }] },
       unibase: { counts: {} }
     },
     settingsDraft: { sources: [], non_working_weekdays: [] },
@@ -82,9 +82,23 @@ test("General lists all five source groups, including an uninstalled ZCode sourc
   });
   assert.deepEqual(
     [...html.matchAll(/class="settings-source-group">\s*<h3>([^<]+)/g)].map(([, label]) => label),
-    ["CODEX", "CLAUDE", "OPENCODE", "ANTIGRAVITY", "ZCODE"]
+    ["CODEX", "CLAUDE", "OPENCODE", "ANTIGRAVITY", "ZCODE", "CLIPROXY"]
   );
-  assert.match(html, /Live ZCode[\s\S]*class="source-status status-not_installed">Not installed/);
+  assert.match(html, /Live CLIProxy[\s\S]*class="source-status status-not_installed">Not installed/);
+});
+
+test("the seven-tab provider switch can scroll without shrinking or clipping the leading tabs", () => {
+  const switchRule = styles.match(/\.provider-switch\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(switchRule, /max-width:\s*100%/);
+  assert.match(switchRule, /flex-wrap:\s*nowrap/);
+  assert.match(switchRule, /overflow-x:\s*auto/);
+  assert.match(switchRule, /scrollbar-width:\s*none/);
+  assert.match(styles, /\.provider-switch::-webkit-scrollbar\s*\{[^}]*display:\s*none/);
+  assert.match(styles, /\.provider-option\s*\{[^}]*flex:\s*0 0 auto/);
+
+  const mobile = styles.split("@media (max-width: 560px)")[1]?.split("@media")[0] ?? "";
+  assert.match(mobile, /\.provider-switch\s*\{[^}]*justify-content:\s*safe center/);
+  assert.doesNotMatch(mobile, /\.provider-option\s*\{[^}]*\bflex:/);
 });
 
 test("legacy CODEX preferences are removed from Settings", () => {

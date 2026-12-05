@@ -17,7 +17,7 @@ class AllProviderTests(unittest.TestCase):
         self.db = unibase.Unibase(self.path)
         with self.db.connect() as conn:
             conn.execute("update app_settings set merge_models_across_providers = 0")
-        for provider in ("codex", "claude", "opencode", "antigravity", "zcode"):
+        for provider in unibase.PROVIDERS:
             self.db.register_source(unibase.DiscoveredSource(
                 f"{provider}-live", provider, "live", Path("/unused"), "live", f"Live {provider}",
                 True, 1000, None, None, "ready",
@@ -138,6 +138,21 @@ class AllProviderTests(unittest.TestCase):
         all_data = self.load()
         self.assertIn("ZCode · GLM-5.4", {row["model"] for row in all_data["models"]})
         self.assertEqual(all_data["provider_breakdown"]["zcode"]["events"], 1)
+
+    def test_cliproxy_scope_and_all_count_inferred_sessions(self):
+        for key, model in (("chat", "vendor/chat:free"), ("image", "gpt-image-2")):
+            self.add_event("cliproxy", 10, 2, 0, 3, None, "unavailable",
+                           event_key=key, model=model, semantics="cliproxy_keeper")
+        self.db.rebuild_active_events()
+
+        scoped = self.load("cliproxy")
+        self.assertEqual(scoped["provider_label"], "CLIProxy")
+        self.assertEqual(scoped["totals"]["sessions"], 1)
+        self.assertEqual(scoped["totals"]["total_with_cached_tokens"], 30)
+        all_data = self.load()
+        self.assertEqual(all_data["totals"]["sessions"], 4)
+        self.assertEqual(all_data["provider_breakdown"]["cliproxy"]["events"], 2)
+        self.assertIn("CLIProxy · gpt-image-2", {row["model"] for row in all_data["models"]})
 
     def test_chart_models_do_not_expose_persisted_color_slots(self):
         data = self.load("all")

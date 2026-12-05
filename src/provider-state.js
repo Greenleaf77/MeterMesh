@@ -4,7 +4,8 @@ export const providerOptions = [
   { value: "claude", label: "CLAUDE" },
   { value: "opencode", label: "OPENCODE" },
   { value: "antigravity", label: "ANTIGRAVITY" },
-  { value: "zcode", label: "ZCODE" }
+  { value: "zcode", label: "ZCODE" },
+  { value: "cliproxy", label: "CLIPROXY" }
 ];
 
 export function normalizeProvider(value) {

@@ -6,10 +6,11 @@ import * as providerState from "../src/provider-state.js";
 const { normalizeProvider, providerOptions } = providerState;
 const providerValues = (options) => options.map(({ value }) => value);
 
-test("provider selector order is All, Codex, Claude, OpenCode, Antigravity, ZCode", () => {
-  assert.deepEqual(providerValues(providerOptions), ["all", "codex", "claude", "opencode", "antigravity", "zcode"]);
+test("provider selector order is All, Codex, Claude, OpenCode, Antigravity, ZCode, CLIProxy", () => {
+  assert.deepEqual(providerValues(providerOptions), ["all", "codex", "claude", "opencode", "antigravity", "zcode", "cliproxy"]);
   assert.equal(normalizeProvider("antigravity"), "antigravity");
   assert.equal(normalizeProvider("zcode"), "zcode");
+  assert.equal(normalizeProvider("cliproxy"), "cliproxy");
 });
 
 test("missing and invalid providers normalize to All", () => {
@@ -24,6 +25,7 @@ test("the header uses canonical order and always offers All, even without any co
   assert.deepEqual(visibleProviderOptions(undefined), providerOptions);
   assert.deepEqual(providerValues(visibleProviderOptions([])), ["all"]);
   assert.deepEqual(providerValues(visibleProviderOptions(["zcode", "unknown", "codex", "zcode"])), ["all", "codex", "zcode"]);
+  assert.deepEqual(providerValues(visibleProviderOptions(["cliproxy", "claude"])), ["all", "claude", "cliproxy"]);
 });
 
 test("fallback requires known availability that excludes the selected non-All provider", () => {
@@ -33,5 +35,7 @@ test("fallback requires known availability that excludes the selected non-All pr
   assert.equal(shouldFallbackUnavailableProvider("zcode", ["zcode"]), false);
   assert.equal(shouldFallbackUnavailableProvider("zcode", ["codex"]), true);
   assert.equal(shouldFallbackUnavailableProvider("zcode", []), true);
+  assert.equal(shouldFallbackUnavailableProvider("cliproxy", ["cliproxy"]), false);
+  assert.equal(shouldFallbackUnavailableProvider("cliproxy", ["codex"]), true);
   assert.equal(shouldFallbackUnavailableProvider("all", []), false);
 });

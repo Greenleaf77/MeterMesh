@@ -34,12 +34,14 @@ ADD_STAT_DIRS=(
   "$FIXTURES_HOME/.claude/add_stat"
   "$FIXTURES_HOME/.local/share/opencode/add_stat"
   "$FIXTURES_HOME/.zcode/cli/db/add_stat"
+  "$FIXTURES_HOME/.cliproxy/add_stat"
 )
 SOURCE_DIRS=(
   "$FIXTURES_HOME/.codex"
   "$FIXTURES_HOME/.claude"
   "$FIXTURES_HOME/.local/share/opencode"
   "$FIXTURES_HOME/.zcode"
+  "$FIXTURES_HOME/.cliproxy"
 )
 MISSING_SOURCE="$FIXTURES_HOME/.local/share/opencode"
 MISSING_SOURCE_BACKUP="$FIXTURES_HOME/.local/share/opencode.smoke-missing"
@@ -63,7 +65,8 @@ host_mode() { # path -> octal permission bits of a host file
 
 compose() { # runs compose with the fixtures HOME + host UID/GID
   HOME="$FIXTURES_HOME" METERMESH_UID="$UID_VAL" METERMESH_GID="$GID_VAL" \
-    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" -f "$SCRIPT_DIR/compose.zcode.yml" "$@"
+    docker compose -p "$PROJECT" -f "$COMPOSE_FILE" \
+      -f "$SCRIPT_DIR/compose.zcode.yml" -f "$SCRIPT_DIR/compose.cliproxy.yml" "$@"
 }
 
 teardown() {
@@ -74,8 +77,10 @@ teardown() {
   rm -rf "${ADD_STAT_DIRS[@]}"
   rm -f "$FIXTURES_HOME/.codex/state_5.sqlite" \
         "$FIXTURES_HOME/.local/share/opencode/opencode.db" \
-        "$FIXTURES_HOME/.zcode/cli/db/db.sqlite"
+        "$FIXTURES_HOME/.zcode/cli/db/db.sqlite" \
+        "$FIXTURES_HOME/.cliproxy/app.db"{,-wal,-shm}
   rmdir "$FIXTURES_HOME/.zcode/cli/db" "$FIXTURES_HOME/.zcode/cli" "$FIXTURES_HOME/.zcode" 2>/dev/null || true
+  rmdir "$FIXTURES_HOME/.cliproxy" 2>/dev/null || true
   if [ -d "$MISSING_SOURCE_BACKUP" ] && [ ! -e "$MISSING_SOURCE" ]; then
     mv "$MISSING_SOURCE_BACKUP" "$MISSING_SOURCE"
   fi
@@ -259,12 +264,10 @@ check_eq "9001" "$ARCHIVE_INPUT" "archive rollout input_tokens (absolute path re
 check_eq "9102" "$ARCHIVE_OUTPUT" "archive rollout output_tokens"
 check_eq "9103" "$ARCHIVE_REASONING" "archive rollout reasoning_tokens"
 
-# catches: the same mount revert, independently of the row above.
-# import_codex_source() prefers state_5.sqlite's model and falls back to the
-# JSONL session_meta model when the absolute path misses. Verified against the
-# mutation: model_key flips to codex:smoke-codex-meta-model.
-check_eq "1" "$CODEX_STATE_MODEL" "codex model came from state_5.sqlite"
-check_eq "0" "$CODEX_META_MODEL" "codex model did NOT fall back to rollout metadata"
+# catches: dropping state-db model lookup or letting it overwrite a historical
+# model recorded in the archived rollout.
+check_eq "1" "$CODEX_STATE_MODEL" "ordinary Codex rollout used its state_5.sqlite model"
+check_eq "1" "$CODEX_META_MODEL" "archived Codex rollout retained its historical model"
 
 # catches: the mount revert leaving only the glob-discovered rollout (files=1).
 check_eq "2" "$CODEX_FILES" "codex indexed both rollouts"
@@ -300,10 +303,14 @@ check_eq "3002" "$CLAUDE_OUTPUT" "claude output_tokens"
 check_eq "5001" "$OPENCODE_INPUT" "opencode input_tokens"
 check_eq "5002" "$OPENCODE_OUTPUT" "opencode output_tokens"
 
-# catches: missing ZCode bind/default discovery, or the API listing an unmounted provider.
+# catches: missing ZCode bind/default discovery.
 check_eq "6001" "$ZCODE_INPUT" "zcode input_tokens"
 check_eq "6002" "$ZCODE_OUTPUT" "zcode output_tokens"
-check_eq "codex,claude,opencode,zcode" "$AVAILABLE_PROVIDERS" "only mounted providers are available"
+
+# catches: missing CLIProxy bind/default discovery or a reader that skips the WAL.
+check_eq "8001" "$CLIPROXY_WAL_INPUT" "CLIProxy WAL-only input_tokens"
+check_eq "8002" "$CLIPROXY_WAL_OUTPUT" "CLIProxy WAL-only output_tokens"
+check_eq "codex,claude,opencode,zcode,cliproxy" "$AVAILABLE_PROVIDERS" "only mounted providers are available"
 
 # --------------------------------------------------------------------------
 # These are NOT platform-gated. The Unibase index lives on a named volume, and a

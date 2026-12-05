@@ -11,7 +11,10 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
-from unibase import Unibase, default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error, stable_id
+from unibase import (
+    Unibase, default_opencode_data_dir, open_source_sqlite_readonly, sanitize_error,
+    sqlite_source_checkpoint, sqlite_source_signature, stable_id,
+)
 
 
 PARSER_VERSION = 4
@@ -392,28 +395,6 @@ def _read_message_updates(
     return events, all_event_keys, latest_update, legacy_inventory
 
 
-def _file_signature(stat: os.stat_result) -> list[int]:
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-
-
-def _source_signature(path: Path, db_stat: os.stat_result) -> list[list[int] | None]:
-    try:
-        wal_signature = _file_signature(path.with_name(path.name + "-wal").stat())
-    except FileNotFoundError:
-        wal_signature = None
-    return [_file_signature(db_stat), wal_signature]
-
-
-def _read_checkpoint(previous: dict | None, parser_version: int) -> dict:
-    if not previous or previous["parser_version"] != parser_version:
-        return {}
-    try:
-        checkpoint = json.loads(previous["change_cursor"] or "null")
-    except (TypeError, ValueError):
-        return {}
-    return checkpoint if isinstance(checkpoint, dict) else {}
-
-
 def _session_token_totals(conn: sqlite3.Connection, capabilities: dict) -> list | None:
     for table in ("session_v2", "session"):
         if SESSION_AGGREGATE_COLUMNS.issubset(capabilities[table]):
@@ -469,9 +450,9 @@ def import_usage_sqlite_source(
     try:
         with unibase.source_transaction():
             previous = unibase.file_checkpoint(source_id, relative_path)
-            checkpoint = _read_checkpoint(previous, parser_version)
+            checkpoint = sqlite_source_checkpoint(previous, parser_version)
             stat = db_path.stat()
-            signature = _source_signature(db_path, stat)
+            signature = sqlite_source_signature(db_path, stat)
             file_identity = f"{stat.st_dev}:{stat.st_ino}"
             scan_generation = unibase.begin_source_scan(source_id)
             unchanged = (
@@ -529,7 +510,7 @@ def import_usage_sqlite_source(
                 # A concurrent source commit may postdate the read snapshot.
                 # Cache only signatures that held across the read.
                 stable_signature = (
-                    signature if not non_destructive and signature == _source_signature(db_path, db_path.stat()) else None
+                    signature if not non_destructive and signature == sqlite_source_signature(db_path, db_path.stat()) else None
                 )
                 cursor = {
                     "time_updated": latest_update,

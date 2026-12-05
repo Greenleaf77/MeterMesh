@@ -3,16 +3,18 @@
 
 state_5.sqlite stores host-ABSOLUTE rollout paths, so it only becomes valid once
 we know where this repo is checked out. Committing a pre-baked copy would bake in
-somebody else's absolute path. The OpenCode and ZCode databases are generated
-here to keep binary fixtures out of git.
+somebody else's absolute path. The OpenCode, ZCode, and CLIProxy databases are
+generated here to keep binary fixtures out of git.
 
 Usage: make_fixtures.py <fixtures-home>
 """
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import sys
+import tempfile
 from contextlib import closing
 from pathlib import Path
 
@@ -30,10 +32,8 @@ ARCHIVE_ROLLOUT = (
     "rollout-2026-01-02T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
 )
 
-# Differs from the "smoke-codex-meta-model" recorded in the rollout JSONL's
-# session_meta. import_codex_source() prefers the state-db model and falls back to
-# the JSONL model when the absolute path fails to resolve, so the indexed model
-# name tells us which lookup actually won.
+# The ordinary rollout has no historical model, so it uses the state-db model.
+# The archived rollout has a historical model that takes precedence.
 STATE_MODEL = "smoke-codex-state-model"
 
 
@@ -85,6 +85,31 @@ def write_usage_db(db_path: Path, provider: str, input_tokens: int, output_token
     return db_path
 
 
+def write_cliproxy_db(db_path: Path) -> Path:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=db_path.parent) as workdir:
+        writer_db = Path(workdir) / db_path.name
+        with closing(sqlite3.connect(writer_db)) as conn:
+            conn.execute("pragma journal_mode = wal")
+            conn.execute("pragma wal_autocheckpoint = 0")
+            conn.execute(
+                "create table usage_events (id integer primary key, timestamp text, model text,"
+                " provider text, input_tokens integer, output_tokens integer)"
+            )
+            conn.execute("pragma wal_checkpoint(truncate)").fetchone()
+            with conn:
+                conn.execute(
+                    "insert into usage_events values (?, ?, ?, ?, ?, ?)",
+                    (1, "2026-01-03T00:00:00Z", "smoke-cliproxy-wal-model", "openrouter", 8001, 8002),
+                )
+            # Copy the idle writer's files before close checkpoints and removes the sidecars.
+            for suffix in ("", "-wal", "-shm"):
+                source = writer_db.with_name(writer_db.name + suffix)
+                target = db_path.with_name(db_path.name + suffix)
+                shutil.copyfile(source, target)
+    return db_path
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} <fixtures-home>")
@@ -97,6 +122,7 @@ def main() -> None:
     print(f"generated {write_codex_state(home)}")
     print(f"generated {write_usage_db(home / '.local/share/opencode/opencode.db', 'opencode', 5001, 5002)}")
     print(f"generated {write_usage_db(home / '.zcode/cli/db/db.sqlite', 'zcode', 6001, 6002)}")
+    print(f"generated {write_cliproxy_db(home / '.cliproxy/app.db')}")
 
 
 if __name__ == "__main__":

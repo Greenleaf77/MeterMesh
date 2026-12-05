@@ -11,17 +11,20 @@
 
 set -euo pipefail
 
-set --
+args=(
+  --host 0.0.0.0
+  --port 8765
+  --unibase-db      "${METERMESH_UNIBASE_DB}"
+  --db              "${CODEX_USAGE_DB}"
+  --claude-projects "${CLAUDE_PROJECTS_DIR}"
+  --opencode-db     "${OPENCODE_USAGE_DB}"
+  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}"
+)
 if [[ -n "${ZCODE_USAGE_DB:-}" ]]; then
-  set -- --zcode-db "${ZCODE_USAGE_DB}"
+  args+=(--zcode-db "${ZCODE_USAGE_DB}")
+fi
+if [[ -n "${CLIPROXY_USAGE_DB:-}" ]]; then
+  args+=(--cliproxy-db "${CLIPROXY_USAGE_DB}")
 fi
 
-exec python3 /app/docker/server.py \
-  --host 0.0.0.0 \
-  --port 8765 \
-  --unibase-db      "${METERMESH_UNIBASE_DB}" \
-  --db              "${CODEX_USAGE_DB}" \
-  --claude-projects "${CLAUDE_PROJECTS_DIR}" \
-  --opencode-db     "${OPENCODE_USAGE_DB}" \
-  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}" \
-  "$@"
+exec python3 /app/docker/server.py "${args[@]}"

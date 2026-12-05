@@ -438,8 +438,31 @@ test("unknown fresh availability preserves the selected scope even when an older
   assert.deepEqual(board.result().usageScopes, ["zcode"]);
   assert.equal(board.result().urls.length, 1);
   assert.match(board.result().urls[0], /provider=zcode/);
-  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex", "claude", "opencode", "antigravity", "zcode"]);
+  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex", "claude", "opencode", "antigravity", "zcode", "cliproxy"]);
   assert.match(board.app.innerHTML, /data-provider="zcode" aria-pressed="true"/);
+});
+
+test("removing the selected CLIProxy source falls back to All and updates the header", async () => {
+  const board = dashboard({
+    data: null, view: "usage",
+    usage: [
+      { ...committedUsage, provider: "cliproxy", available_providers: ["cliproxy", "codex"] },
+      { ...committedUsage, provider: "cliproxy", available_providers: ["codex"] },
+      { ...committedUsage, provider: "all", available_providers: ["codex"] }
+    ]
+  });
+  board.run('selectProvider(normalizeProvider("cliproxy"))');
+  await board.run("refresh()");
+  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex", "cliproxy"]);
+  assert.match(board.app.innerHTML, /data-provider="cliproxy" aria-pressed="true"/);
+
+  await board.run("refresh({ background: true })");
+  const result = board.result();
+  assert.deepEqual(result.usageScopes, ["cliproxy", "cliproxy", "all"]);
+  assert.equal(result.activeProvider, "all");
+  assert.match(result.urls.at(-1), /provider=all/);
+  assert.deepEqual(providerButtons(board.app.innerHTML), ["all", "codex"]);
+  assert.match(board.app.innerHTML, /data-provider="all" aria-pressed="true"/);
 });
 
 for (const background of [false, true]) {
