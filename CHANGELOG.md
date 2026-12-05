@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0 - 2026-12-05
+
+- Added MeterMesh 2026 Wrapped, an offline story of up to 12 slides with 12-month calendars, a 24-hour clock, a Time-Zone Twin globe, Provider Arena, cache and reasoning insights, and 1080×1920 PNG export. Set `METERMESH_WRAPPED_ENABLED=0` to disable it.
+- Added a sync guard during Unibase scans and operations, and a Cover action to retry live pricing via `POST /api/pricing/refresh` when Wrapped uses bundled fallback rates.
+- Added Claude Code v2.1.3xx log compatibility, including nested subagent logs, non-destructive deduplication on resync, and a Unibase v13 migration.
+- Added Claude 5.x offline rates and separate Anthropic prompt-cache write pricing for 5-minute (`1.25×`) and 1-hour (`2.0×`) writes.
+
 ## 2.4.2 - 2026-11-30
 
 - Refreshed the dark dashboard interface with a neutral space-black palette, frosted toolbar and modals, luminous layered bento metric tiles with glass icon medallions and subtle top specular highlights, and refined macOS-style segmented controls and toggle switches while preserving all existing content, hover tooltips, model highlighting, and sorting behavior.
