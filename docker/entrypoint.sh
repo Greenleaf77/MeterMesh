@@ -11,20 +11,50 @@
 
 set -euo pipefail
 
+provider_args=()
+if [[ -n "${METERMESH_UNIBASE_DB:-}" ]]; then
+  provider_args+=(--unibase-db "${METERMESH_UNIBASE_DB}")
+fi
+if [[ -n "${CODEX_USAGE_DB:-}" ]]; then
+  provider_args+=(--db "${CODEX_USAGE_DB}")
+fi
+if [[ -n "${CLAUDE_PROJECTS_DIR:-}" ]]; then
+  provider_args+=(--claude-projects "${CLAUDE_PROJECTS_DIR}")
+fi
+if [[ -n "${OPENCODE_USAGE_DB:-}" ]]; then
+  provider_args+=(--opencode-db "${OPENCODE_USAGE_DB}")
+fi
+if [[ -n "${ANTIGRAVITY_DATA_DIR:-}" ]]; then
+  provider_args+=(--antigravity-dir "${ANTIGRAVITY_DATA_DIR}")
+fi
+if [[ -n "${ZCODE_USAGE_DB:-}" ]]; then
+  provider_args+=(--zcode-db "${ZCODE_USAGE_DB}")
+fi
+if [[ -n "${CLIPROXY_USAGE_DB:-}" ]]; then
+  provider_args+=(--cliproxy-db "${CLIPROXY_USAGE_DB}")
+fi
+
+if [[ "${1:-}" == "export" ]]; then
+  shift
+  exec python3 /app/dashboard_api.py export "${provider_args[@]}" "$@"
+fi
+
 args=(
   --host 0.0.0.0
   --port 8765
-  --unibase-db      "${METERMESH_UNIBASE_DB}"
-  --db              "${CODEX_USAGE_DB}"
-  --claude-projects "${CLAUDE_PROJECTS_DIR}"
-  --opencode-db     "${OPENCODE_USAGE_DB}"
-  --antigravity-dir "${ANTIGRAVITY_DATA_DIR:-${HOME}/.gemini/antigravity}"
+  "${provider_args[@]}"
 )
-if [[ -n "${ZCODE_USAGE_DB:-}" ]]; then
-  args+=(--zcode-db "${ZCODE_USAGE_DB}")
+if [[ -n "${METERMESH_SYNC_DIR:-}" ]]; then
+  args+=(--sync-dir "${METERMESH_SYNC_DIR}")
 fi
-if [[ -n "${CLIPROXY_USAGE_DB:-}" ]]; then
-  args+=(--cliproxy-db "${CLIPROXY_USAGE_DB}")
+if [[ -n "${METERMESH_EXPORT_DIR:-}" ]]; then
+  args+=(--export-dir "${METERMESH_EXPORT_DIR}")
+fi
+if [[ -n "${METERMESH_HOST_ID:-}" ]]; then
+  args+=(--host-id "${METERMESH_HOST_ID}")
+fi
+if [[ -n "${METERMESH_HOST_NAME:-}" ]]; then
+  args+=(--host-name "${METERMESH_HOST_NAME}")
 fi
 
-exec python3 /app/docker/server.py "${args[@]}"
+exec python3 /app/docker/server.py "${args[@]}" "$@"

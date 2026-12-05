@@ -10,7 +10,7 @@ let activeDialog;
 
 const isLiteLLMPricing = (source) => source === "LiteLLM live" || source === "LiteLLM cached";
 
-export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPricingRefreshed } = {}) {
+export function openWrappedOverlay({ provider = "all", host = "all", remoteVersionsKey = "", timezone = "UTC", onPricingRefreshed } = {}) {
   if (!WRAPPED_ENABLED) return;
   if (activeDialog) {
     if (activeDialog.open) activeDialog.querySelector("[data-wrapped-close]").focus();
@@ -18,6 +18,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   }
 
   provider = normalizeProvider(provider);
+  const hostScope = typeof host === "string" && /^(all|local|[a-z0-9][a-z0-9_-]{1,63})$/.test(host) ? host : "all";
   const dialog = document.createElement("dialog");
   dialog.className = "ww-dialog";
   dialog.setAttribute("aria-label", `MeterMesh ${WRAPPED_YEAR} Wrapped`);
@@ -169,7 +170,12 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
 
   function wrappedUrl(providerScope) {
     const query = new URLSearchParams({ year: String(WRAPPED_YEAR), provider: providerScope, timezone });
+    if (hostScope !== "all") query.set("host", hostScope);
     return `/api/wrapped?${query}`;
+  }
+
+  function cacheKeyFor(providerScope) {
+    return `${hostScope}:${remoteVersionsKey}:${providerScope}`;
   }
 
   function cancelPricingRetry() {
@@ -232,7 +238,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       return;
     }
     pricingRequest = null;
-    payloads.set(scope, result);
+    payloads.set(cacheKeyFor(scope), result);
     payload = result;
     pricingRefreshed = pricing.live === true && result.meta.pricing_source === "LiteLLM live";
     renderPricing("[data-wrapped-next]");
@@ -247,7 +253,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     fetchController?.abort();
     scope = nextScope;
     index = 0;
-    payload = payloads.get(scope);
+    payload = payloads.get(cacheKeyFor(scope));
     status = payload ? "ready" : "loading";
     render({ keepScopeFocus: focusScope });
     if (payload) return;
@@ -266,7 +272,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       if (!response.ok) throw new Error("Wrapped request failed");
       const result = await response.json();
       if (isStale()) return;
-      payloads.set(scope, result);
+      payloads.set(cacheKeyFor(scope), result);
       payload = result;
       status = "ready";
     } catch {
