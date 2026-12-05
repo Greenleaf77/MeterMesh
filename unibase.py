@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity")
 ANTIGRAVITY_TRANSCRIPT_GLOB = "brain/*/.system_generated/logs/transcript.jsonl"
@@ -154,6 +154,23 @@ def stable_id(*parts: object) -> str:
     return digest[:24]
 
 
+def event_payload_hash(event: dict) -> str:
+    payload = {
+        key: event.get(key)
+        for key in (
+            "stream_key", "timestamp_utc", "model", "native_provider_id", "semantics",
+            "classification", "input_tokens", "cache_read_tokens", "cache_write_tokens",
+            "output_tokens", "reasoning_tokens", "cost_usd", "cost_kind",
+        )
+    }
+    # Keep existing hashes for variants with no additional metadata.
+    if event.get("cache_write_1h_tokens"):
+        payload["cache_write_1h_tokens"] = int(event["cache_write_1h_tokens"])
+    if event.get("claude_message_complete"):
+        payload["claude_message_complete"] = True
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def safe_display_label(value: object, fallback: str) -> str:
     text = str(value or fallback).replace("\r", " ").replace("\n", " ").strip()
     if "/" in text or "\\" in text:
@@ -183,6 +200,7 @@ create table {table_name} (
     provider text not null check (provider in ('codex', 'claude', 'opencode', 'antigravity')),
     kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
     root_path text not null,
+    claude_projects_path text,
     relative_name text not null,
     label text not null,
     enabled integer not null,
@@ -306,8 +324,10 @@ create table event_variants (
     input_tokens integer not null default 0,
     cache_read_tokens integer not null default 0,
     cache_write_tokens integer not null default 0,
+    cache_write_1h_tokens integer not null default 0,
     output_tokens integer not null default 0,
     reasoning_tokens integer not null default 0,
+    claude_message_complete integer not null default 0,
     cost_usd real,
     cost_kind text not null default 'unavailable',
     failed integer not null default 0,
@@ -352,6 +372,7 @@ create table active_events (
     input_tokens integer not null,
     cache_read_tokens integer not null,
     cache_write_tokens integer not null,
+    cache_write_1h_tokens integer not null default 0,
     output_tokens integer not null,
     reasoning_tokens integer not null,
     cost_usd real,
@@ -422,6 +443,7 @@ class DiscoveredSource:
     snapshot_date: str | None
     status: str
     inventory_signature: str | None = None
+    claude_projects_path: Path | None = None
 
 
 class Unibase:
@@ -680,6 +702,21 @@ class Unibase:
                         conn.execute("pragma foreign_keys = on")
                     if conn.execute("pragma foreign_key_check").fetchall():
                         raise RuntimeError("Unibase schema migration left invalid foreign keys")
+                    version = 12
+                if version == 12:
+                    conn.execute("begin immediate")
+                    for table, column in (
+                        ("event_variants", "cache_write_1h_tokens"),
+                        ("event_variants", "claude_message_complete"),
+                        ("active_events", "cache_write_1h_tokens"),
+                    ):
+                        columns = {row[1] for row in conn.execute(f"pragma table_info({table})")}
+                        if column not in columns:
+                            conn.execute(f"alter table {table} add column {column} integer not null default 0")
+                    if "claude_projects_path" not in {row[1] for row in conn.execute("pragma table_info(sources)")}:
+                        conn.execute("alter table sources add column claude_projects_path text")
+                    conn.execute("pragma user_version = 13")
+                    conn.commit()
 
     def settings(self) -> dict:
         with self.connect(readonly=True) as conn:
@@ -834,10 +871,11 @@ class Unibase:
                 insert into sources(
                     source_id, provider, kind, root_path, relative_name, label, enabled, priority,
                     snapshot_id, snapshot_date, discovery_status, inventory_signature,
-                    stable_inventory_count, created_at, updated_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stable_inventory_count, created_at, updated_at, claude_projects_path
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(source_id) do update set
                     root_path = excluded.root_path,
+                    claude_projects_path = excluded.claude_projects_path,
                     relative_name = excluded.relative_name,
                     label = excluded.label,
                     priority = excluded.priority,
@@ -864,6 +902,7 @@ class Unibase:
                     stable_count,
                     now,
                     now,
+                    str(source.claude_projects_path) if source.claude_projects_path is not None else None,
                 ),
             )
 
@@ -1024,26 +1063,8 @@ class Unibase:
     ) -> int:
         provider = str(event["provider"])
         event_key = str(event["event_key"])
-        payload = {
-            key: event.get(key)
-            for key in (
-                "stream_key",
-                "timestamp_utc",
-                "model",
-                "native_provider_id",
-                "semantics",
-                "classification",
-                "input_tokens",
-                "cache_read_tokens",
-                "cache_write_tokens",
-                "output_tokens",
-                "reasoning_tokens",
-                "cost_usd",
-                "cost_kind",
-            )
-        }
-        payload_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        model = str(payload["model"] or "").strip()
+        payload_hash = event_payload_hash(event)
+        model = str(event["model"] or "").strip()
         if model and model.lower() != "(unknown)":
             now = utc_now()
             conn.execute(
@@ -1058,28 +1079,31 @@ class Unibase:
                 insert into event_variants(
                     provider, event_key, stream_key, timestamp_utc, occurred_at, model,
                     native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
-                    cache_write_tokens, output_tokens, reasoning_tokens, cost_usd, cost_kind,
+                    cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                    claude_message_complete, cost_usd, cost_kind,
                     payload_hash, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 on conflict(provider, event_key, payload_hash) do nothing
                 """,
                 (
                     provider,
                     event_key,
-                    payload["stream_key"],
-                    payload["timestamp_utc"],
+                    event["stream_key"],
+                    event["timestamp_utc"],
                     int(event["occurred_at"]),
-                    payload["model"],
-                    payload["native_provider_id"],
-                    payload["semantics"],
-                    payload["classification"],
-                    int(payload["input_tokens"] or 0),
-                    int(payload["cache_read_tokens"] or 0),
-                    int(payload["cache_write_tokens"] or 0),
-                    int(payload["output_tokens"] or 0),
-                    int(payload["reasoning_tokens"] or 0),
-                    payload["cost_usd"],
-                    payload["cost_kind"] or "unavailable",
+                    event["model"],
+                    event.get("native_provider_id"),
+                    event["semantics"],
+                    event["classification"],
+                    int(event.get("input_tokens") or 0),
+                    int(event.get("cache_read_tokens") or 0),
+                    int(event.get("cache_write_tokens") or 0),
+                    int(event.get("cache_write_1h_tokens") or 0),
+                    int(event.get("output_tokens") or 0),
+                    int(event.get("reasoning_tokens") or 0),
+                    int(bool(event.get("claude_message_complete"))),
+                    event.get("cost_usd"),
+                    event.get("cost_kind") or "unavailable",
                     payload_hash,
                     utc_now(),
                 ),
@@ -1288,14 +1312,28 @@ class Unibase:
                         select ranked_sources.*,
                                 row_number() over (
                                     partition by provider, event_key
-                                    order by case when semantics = 'codex_global_dedup' then occurred_at end asc,
+                                    order by case when semantics = 'claude_message_dedup' then claude_message_complete end desc,
+                                             case when semantics = 'claude_message_dedup' then output_tokens end desc,
+                                              case when semantics = 'claude_message_dedup'
+                                                   then input_tokens + cache_read_tokens + cache_write_tokens end desc,
+                                              case when semantics = 'claude_message_dedup' then reasoning_tokens end desc,
+                                              case when semantics = 'claude_message_dedup' then cache_write_1h_tokens end desc,
+                                              case when semantics = 'claude_message_dedup' then occurred_at end asc,
+                                              case when semantics = 'claude_message_dedup'
+                                                   then instr(timestamp_utc, '.') > 0 end asc,
+                                              case when semantics = 'claude_message_dedup' then timestamp_utc end asc,
+                                             case when semantics = 'codex_global_dedup' then occurred_at end asc,
                                              case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
                                              priority desc, snapshot_date desc, stable_source_id asc,
+                                             case when semantics = 'claude_message_dedup' then payload_hash end asc,
                                              scan_generation desc, payload_hash asc
                                 ) variant_rank,
-                               count(*) over (partition by provider, event_key) variant_count
+                               count(*) over event_group variant_count,
+                               min(model) over event_group != max(model) over event_group
+                               or min(stream_key) over event_group != max(stream_key) over event_group identity_conflict
                         from ranked_sources
                         where source_rank = 1
+                        window event_group as (partition by provider, event_key)
                     )
                     select * from ranked_variants where variant_rank = 1
                     """
@@ -1329,6 +1367,8 @@ class Unibase:
                     set selected_variant_id = winner.event_variant_id,
                         conflict_state = case
                             when winner.semantics = 'codex_global_dedup' then 'clean'
+                            when winner.semantics = 'claude_message_dedup'
+                                 then case when winner.identity_conflict then 'conflict' else 'clean' end
                             when winner.variant_count > 1 then 'conflict'
                             else 'clean'
                         end
@@ -1341,13 +1381,14 @@ class Unibase:
                     insert into active_events(
                         canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
                         timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
-                        input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reasoning_tokens,
+                        input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                        output_tokens, reasoning_tokens,
                         cost_usd, cost_kind
                     )
                     select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
                            winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
                            winner.model, winner.native_provider_id, winner.semantics, winner.classification,
-                            winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens,
+                            winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens, winner.cache_write_1h_tokens,
                             winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
                     from active_event_winners winner
                     join canonical_events canonical
@@ -1509,12 +1550,9 @@ def _eligible_paths(provider: str, root: Path) -> list[Path]:
             for path in (root / "sessions").glob(pattern) if path.is_file()
         )
     if provider == "claude":
-        projects = root / "projects"
-        excluded = {"tool-results", "file-history"}
-        return sorted(
-            path for path in projects.glob("**/*.jsonl")
-            if path.is_file() and not excluded.intersection(path.relative_to(projects).parts)
-        )
+        from claude_usage import claude_usage_files
+
+        return claude_usage_files(root)
     if provider == "antigravity":
         return sorted(path for path in root.glob(ANTIGRAVITY_TRANSCRIPT_GLOB) if path.is_file())
     db = root / "opencode.db"
@@ -1611,9 +1649,15 @@ def register_default_sources(
     *,
     codex_root: Path | None = None,
     claude_root: Path | None = None,
+    claude_projects_path: Path | None = None,
     opencode_root: Path | None = None,
     antigravity_root: Path | None = None,
 ) -> list[dict]:
+    if claude_projects_path is not None:
+        claude_projects_path = claude_projects_path.expanduser()
+        # Keep backup discovery next to a standard projects directory, or
+        # under the configured root for a custom-named projects directory.
+        claude_root = claude_projects_path.parent if claude_projects_path.name == "projects" else claude_projects_path
     roots = {
         "codex": (codex_root or Path.home() / ".codex").expanduser(),
         "claude": (claude_root or Path.home() / ".claude").expanduser(),
@@ -1632,6 +1676,7 @@ def register_default_sources(
         source = DiscoveredSource(
             stable_id(provider, "live"), provider, "live", live_root, "live", f"Live {provider.title()}",
             True, SOURCE_PRIORITIES["live"], None, None, "not_indexed",
+            claude_projects_path=claude_projects_path if provider == "claude" else None,
         )
         unibase.register_source(source)
         for backup in discover_backup_sources(provider, add_stat):

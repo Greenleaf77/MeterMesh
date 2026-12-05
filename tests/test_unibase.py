@@ -110,7 +110,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.assertEqual(settings["revision"], before_revision + 1)
         with reopened.connect(readonly=True) as conn:
             self.assertIsNone(conn.execute("select color_slot from known_models where model = 'model-a'").fetchone()[0])
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
 
     def test_version_eleven_preserves_source_provenance_and_allows_antigravity(self):
         database = unibase.Unibase(self.root / "v11.sqlite3", migrate=False)
@@ -141,17 +141,30 @@ class UnibaseFoundationTests(unittest.TestCase):
         }, 1)
         database.reconcile_source_files(codex.source_id, 1, ["file:rollout"])
         tables = ("sources", "source_files", "event_variants", "event_occurrences", "canonical_events", "active_events")
+        added_columns = ("cache_write_1h_tokens", "claude_message_complete", "claude_projects_path")
+        with database.connect() as conn:
+            for table in ("sources", "event_variants", "active_events"):
+                for column in added_columns:
+                    if column in {row[1] for row in conn.execute(f"pragma table_info({table})")}:
+                        conn.execute(f"alter table {table} drop column {column}")
         with database.connect(readonly=True) as conn:
-            before = {table: list(conn.execute(f"select * from {table}")) for table in tables}
+            before = {table: [dict(row) for row in conn.execute(f"select * from {table}")] for table in tables}
         self.assertTrue(all(before.values()))
 
         migrated = unibase.Unibase(database.path)
 
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 12)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 13)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
-            self.assertEqual({table: list(conn.execute(f"select * from {table}")) for table in tables}, before)
+            for table in tables:
+                self.assertEqual([
+                    {key: row[key] for key in row.keys() if key not in added_columns}
+                    for row in conn.execute(f"select * from {table}")
+                ], before[table])
+            self.assertEqual(conn.execute("select cache_write_1h_tokens from active_events").fetchone()[0], 0)
+            self.assertIn("claude_projects_path", {row[1] for row in conn.execute("pragma table_info(sources)")})
+            self.assertIsNone(conn.execute("select claude_projects_path from sources").fetchone()[0])
         migrated.register_source(antigravity)
         self.assertEqual(migrated.sources("antigravity")[0]["source_id"], antigravity.source_id)
         self.assertEqual(migrated.file_checkpoints(codex.source_id), {
@@ -161,6 +174,50 @@ class UnibaseFoundationTests(unittest.TestCase):
         self.assertEqual(migrated.active_event_count(), 1)
         self.assertEqual(migrated.active_event_count("codex"), 1)
         self.assertEqual(migrated.active_event_count("antigravity"), 0)
+
+    def test_version_twelve_adds_cache_ttl_without_replacing_zero_detail_variants(self):
+        source = unibase.DiscoveredSource(
+            "claude-live", "claude", "live", self.root, "live", "Live Claude",
+            True, 1000, None, None, "ready",
+        )
+        self.db.register_source(source)
+        file_id = self.db.upsert_source_file(
+            source.source_id, "file:transcript", "claude_transcript", size=42, mtime_ns=12,
+            complete_offset=42, scan_generation=1, parser_version=3,
+        )
+        event = {
+            "provider": "claude", "event_key": "event", "stream_key": "stream",
+            "timestamp_utc": "2026-07-16T12:00:00Z", "occurred_at": 1784203200,
+            "model": "claude-test", "native_provider_id": "anthropic", "semantics": "claude_metadata",
+            "classification": "usage_update", "cache_write_tokens": 9, "output_tokens": 11,
+        }
+        original = self.db.add_event(source.source_id, file_id, event, 1)
+        self.db.rebuild_active_events()
+        with self.db.connect() as conn:
+            for table in ("event_variants", "active_events"):
+                if "cache_write_1h_tokens" in {row[1] for row in conn.execute(f"pragma table_info({table})")}:
+                    conn.execute(f"alter table {table} drop column cache_write_1h_tokens")
+            if "claude_projects_path" in {row[1] for row in conn.execute("pragma table_info(sources)")}:
+                conn.execute("alter table sources drop column claude_projects_path")
+            conn.execute("pragma user_version = 12")
+
+        migrated = unibase.Unibase(self.db_path)
+        source_row, = migrated.sources("claude")
+        self.assertIn("claude_projects_path", source_row)
+        self.assertIsNone(source_row["claude_projects_path"])
+        projected, = migrated.active_event_rows()
+        self.assertEqual(projected["cache_write_tokens"], 9)
+        self.assertEqual(projected["cache_write_1h_tokens"], 0)
+        self.assertEqual(projected["event_variant_id"], original)
+        repeated = migrated.add_event(source.source_id, file_id, {**event, "cache_write_1h_tokens": 0}, 2)
+        mixed_ttl = migrated.add_event(source.source_id, file_id, {**event, "cache_write_1h_tokens": 4}, 3)
+        self.assertEqual(repeated, original)
+        self.assertNotEqual(mixed_ttl, original)
+        migrated.rebuild_active_events()
+        self.assertEqual(migrated.active_event_rows()[0]["cache_write_1h_tokens"], 4)
+        with migrated.connect(readonly=True) as conn:
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 13)
+            self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
 
     def test_existing_database_can_skip_migration_for_read_paths(self):
         with patch.object(unibase.Unibase, "migrate") as migrate:

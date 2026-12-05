@@ -52,6 +52,7 @@ class SqlUsageTests(unittest.TestCase):
         input_tokens=0,
         cache_read=0,
         cache_write=0,
+        cache_write_1h=0,
         output_tokens=0,
         reasoning_tokens=0,
         cost_usd=None,
@@ -73,6 +74,7 @@ class SqlUsageTests(unittest.TestCase):
             "input_tokens": input_tokens,
             "cache_read_tokens": cache_read,
             "cache_write_tokens": cache_write,
+            "cache_write_1h_tokens": cache_write_1h,
             "output_tokens": output_tokens,
             "reasoning_tokens": reasoning_tokens,
             "cost_usd": cost_usd,
@@ -127,7 +129,7 @@ class SqlUsageTests(unittest.TestCase):
             "chart": dashboard_api.chart_days_from_events(chart_events, chart_filters),
             "pricing_missing": sorted(missing_models),
             "favorite_model": models[0]["model"].split(" · ", 1)[-1] if models else "-",
-            "current_streak": dashboard_api.current_streak(days),
+            "current_streak": dashboard_api.current_streak(days, today=dt.datetime.now(timezone).date()),
             "longest_streak": dashboard_api.longest_streak(days),
             "peak_day": peak["day"] if peak else "-",
             "peak_day_tokens": peak["total_tokens"] if peak else 0,
@@ -226,6 +228,51 @@ class SqlUsageTests(unittest.TestCase):
             [("gpt-5.5", 120, 20), ("gpt-5.4", 80, 80)],
         )
         self.assertEqual(data["favorite_model"], "gpt-5.5")
+
+    def test_sql_and_per_event_pricing_apply_ttl_before_grouping(self):
+        for key, total, hour, cost in [
+            ("all-hour", 3, 5, None), ("mixed", 8, 3, None), ("negative-hour", 5, -4, None),
+            ("recorded", 50, 50, 0.5),
+        ]:
+            self.add_event(
+                "claude", key, "stream", "2026-07-15T12:00:00Z", "claude-sonnet-5",
+                cache_write=total, cache_write_1h=hour,
+                cost_usd=cost, cost_kind="recorded" if cost is not None else "unavailable",
+            )
+        self.db.rebuild_active_events()
+        data = dashboard_api.load_unibase_usage(self.path, provider="claude", pricing=self.pricing)
+        rows = self.db.active_event_rows("claude")
+        costs = {
+            row["event_key"]: dashboard_api.event_from_active_row(row, dt.timezone.utc, False, self.pricing)[0]["cost_usd"]
+            for row in rows
+        }
+        self.assertAlmostEqual(costs["all-hour"], 12e-6)
+        self.assertAlmostEqual(costs["mixed"], 24.5e-6)
+        self.assertAlmostEqual(costs["negative-hour"], 12.5e-6)
+        self.assertEqual(costs["recorded"], 0.5)
+        self.assertAlmostEqual(data["cost"]["estimated"], 49e-6)
+        self.assertAlmostEqual(data["totals"]["cost_usd"], sum(costs.values()))
+        self.assertEqual(data["totals"]["cache_creation_input_tokens"], 66)
+
+    def test_current_streak_follows_the_requested_timezone_at_midnight(self):
+        self.add_event("claude", "today", "s", "2026-07-15T06:15:00Z", "claude-sonnet-5", input_tokens=1)
+        self.add_event("claude", "yesterday", "s", "2026-07-14T06:15:00Z", "claude-sonnet-5", input_tokens=1)
+        self.db.rebuild_active_events()
+        instant = dt.datetime(2026, 7, 16, 1, 0, tzinfo=dt.timezone.utc)
+
+        class FrozenDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant.astimezone(tz)
+
+        with patch.object(dashboard_api.dt, "datetime", FrozenDateTime):
+            def streak(timezone_name):
+                return dashboard_api.load_unibase_usage(
+                    self.path, provider="claude", timezone_name=timezone_name, pricing=self.pricing,
+                )["current_streak"]
+
+            self.assertEqual(streak("America/New_York"), 2)
+            self.assertEqual(streak("UTC"), 0)
 
     def test_dst_range_uses_exact_local_day_boundaries(self):
         self.add_event(

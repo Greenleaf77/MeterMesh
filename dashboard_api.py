@@ -12,6 +12,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import tempfile
@@ -35,7 +36,7 @@ from antigravity_usage import (
 )
 from claude_usage import DEFAULT_CLAUDE_DB, DEFAULT_CLAUDE_PROJECTS, PARSER_VERSION as CLAUDE_PARSER_VERSION
 from claude_usage import index_claude_usage, load_claude_events
-from claude_usage import import_claude_source
+from claude_usage import claude_source_projects, import_claude_source
 from codex_usage import PARSER_VERSION as CODEX_PARSER_VERSION
 from codex_usage import import_codex_source
 from codex_usage import scan_rollout_deduplicated_usage as scan_codex_rollout
@@ -151,39 +152,87 @@ FALLBACK_PRICING = {
         "cache_read_input_token_cost": 0.0000005,
         "output_cost_per_token": 0.00003,
     },
+    "claude-opus-5-5": {
+        "input_cost_per_token": 4e-06,
+        "cache_creation_input_token_cost": 5e-06,
+        "cache_creation_input_token_cost_above_1hr": 8e-06,
+        "cache_read_input_token_cost": 2e-07,
+        "output_cost_per_token": 2e-05,
+    },
+    "claude-sonnet-5-5": {
+        "input_cost_per_token": 2e-06,
+        "cache_creation_input_token_cost": 2.5e-06,
+        "cache_creation_input_token_cost_above_1hr": 4e-06,
+        "cache_read_input_token_cost": 1e-07,
+        "output_cost_per_token": 1e-05,
+    },
+    "claude-haiku-5-5": {
+        "input_cost_per_token": 1e-07,
+        "cache_creation_input_token_cost": 1.25e-07,
+        "cache_creation_input_token_cost_above_1hr": 2e-07,
+        "cache_read_input_token_cost": 1e-08,
+        "output_cost_per_token": 5e-07,
+    },
+    "claude-fable-5-1": {
+        "input_cost_per_token": 1e-05,
+        "cache_creation_input_token_cost": 1.25e-05,
+        "cache_creation_input_token_cost_above_1hr": 2e-05,
+        "cache_read_input_token_cost": 2.5e-07,
+        "output_cost_per_token": 5e-05,
+    },
+    "claude-fable-5-2": {
+        "input_cost_per_token": 8e-06,
+        "cache_creation_input_token_cost": 1e-05,
+        "cache_creation_input_token_cost_above_1hr": 1.6e-05,
+        "cache_read_input_token_cost": 2e-07,
+        "output_cost_per_token": 4e-05,
+    },
+    "claude-opus-5": {
+        "input_cost_per_token": 5e-06,
+        "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_1hr": 1e-05,
+        "cache_read_input_token_cost": 5e-07,
+        "output_cost_per_token": 2.5e-05,
+    },
     "claude-sonnet-5": {
         "input_cost_per_token": 0.000002,
         "cache_creation_input_token_cost": 0.0000025,
+        "cache_creation_input_token_cost_above_1hr": 0.000004,
         "cache_read_input_token_cost": 0.0000002,
         "output_cost_per_token": 0.00001,
     },
     "claude-fable-5": {
         "input_cost_per_token": 0.00001,
         "cache_creation_input_token_cost": 0.0000125,
+        "cache_creation_input_token_cost_above_1hr": 0.00002,
         "cache_read_input_token_cost": 0.000001,
         "output_cost_per_token": 0.00005,
     },
     "claude-opus-4-8": {
         "input_cost_per_token": 0.000005,
         "cache_creation_input_token_cost": 0.00000625,
+        "cache_creation_input_token_cost_above_1hr": 0.00001,
         "cache_read_input_token_cost": 0.0000005,
         "output_cost_per_token": 0.000025,
     },
     "claude-opus-4-6": {
         "input_cost_per_token": 5e-06,
         "cache_creation_input_token_cost": 6.25e-06,
+        "cache_creation_input_token_cost_above_1hr": 1e-05,
         "cache_read_input_token_cost": 5e-07,
         "output_cost_per_token": 2.5e-05,
     },
     "claude-sonnet-4-6": {
         "input_cost_per_token": 0.000003,
         "cache_creation_input_token_cost": 0.00000375,
+        "cache_creation_input_token_cost_above_1hr": 0.000006,
         "cache_read_input_token_cost": 0.0000003,
         "output_cost_per_token": 0.000015,
     },
     "claude-haiku-4-5-20251001": {
         "input_cost_per_token": 1e-06,
         "cache_creation_input_token_cost": 1.25e-06,
+        "cache_creation_input_token_cost_above_1hr": 2e-06,
         "cache_read_input_token_cost": 1e-07,
         "output_cost_per_token": 5e-06,
     },
@@ -303,6 +352,7 @@ def _valid_pricing_models(models: object) -> bool:
     rate_fields = (
         "input_cost_per_token",
         "cache_creation_input_token_cost",
+        "cache_creation_input_token_cost_above_1hr",
         "cache_read_input_token_cost",
         "output_cost_per_token",
     )
@@ -449,8 +499,12 @@ def model_price_key(model: str, pricing_models: dict) -> str | None:
         if base_model.startswith(prefix):
             base_model = base_model.removeprefix(prefix)
             break
-    stripped_model = normalize_antigravity_model(base_model)
-    for name in dict.fromkeys((base_model, stripped_model)):
+    no_context = re.sub(r"\[\d+[mk]\]$", "", base_model, flags=re.I)
+    no_date = re.sub(r"-\d{8}$", "", no_context)
+    for name in dict.fromkeys((
+        base_model, normalize_antigravity_model(base_model),
+        no_context, normalize_antigravity_model(no_context), no_date, normalize_antigravity_model(no_date),
+    )):
         for prefix in ("", *PRICING_PROVIDER_PREFIXES):
             candidate = f"{prefix}{name}"
             if candidate in pricing_models:
@@ -458,16 +512,23 @@ def model_price_key(model: str, pricing_models: dict) -> str | None:
     return None
 
 
-def token_cost_usd(event: dict, pricing: dict) -> tuple[float, str | None]:
+def model_token_rates(model: str, pricing: dict) -> tuple[float, float, float, float] | None:
+    """Return input, cache-read, cache-write, and output rates in dollars per token."""
+    rates = model_token_rates_with_1h_cache(model, pricing)
+    return rates[:4] if rates is not None else None
+
+
+def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, float, float, float, float] | None:
+    """Return the standard four rates followed by the 1-hour cache write rate."""
     models = pricing["models"]
     fallback = pricing["fallback"]
-    price_key = model_price_key(event["model"], models)
+    price_key = model_price_key(model, models)
     price_source = models
     if price_key is None:
-        price_key = model_price_key(event["model"], fallback)
+        price_key = model_price_key(model, fallback)
         price_source = fallback
     if price_key is None:
-        return 0.0, event["model"]
+        return None
 
     model_price = price_source[price_key]
     input_price = float(model_price.get("input_cost_per_token") or 0)
@@ -478,14 +539,28 @@ def token_cost_usd(event: dict, pricing: dict) -> tuple[float, str | None]:
     if cache_read_price is None:
         cache_read_price = input_price
     output_price = float(model_price.get("output_cost_per_token") or 0)
-    cache_creation_tokens = int(event.get("cache_creation_input_tokens") or 0)
+    cache_creation_1h_price = model_price.get("cache_creation_input_token_cost_above_1hr")
+    if cache_creation_1h_price is None:
+        cache_creation_1h_price = input_price * 2.0
+    return input_price, float(cache_read_price), float(cache_creation_price), output_price, float(cache_creation_1h_price)
+
+
+def token_cost_usd(event: dict, pricing: dict) -> tuple[float, str | None]:
+    rates = model_token_rates_with_1h_cache(event["model"], pricing)
+    if rates is None:
+        return 0.0, event["model"]
+    input_price, cache_read_price, cache_creation_price, output_price, cache_creation_1h_price = rates
+    cache_creation_tokens = max(int(event.get("cache_creation_input_tokens") or 0), 0)
+    cache_write_1h = min(max(int(event.get("cache_write_1h_tokens") or 0), 0), cache_creation_tokens)
+    cache_write_5m = cache_creation_tokens - cache_write_1h
     cache_read_tokens = event.get("cache_read_input_tokens")
     if cache_read_tokens is None:
         cache_read_tokens = max(int(event["cached_input_tokens"]) - cache_creation_tokens, 0)
     cost = (
         event["input_tokens"] * input_price
-        + cache_creation_tokens * float(cache_creation_price)
-        + int(cache_read_tokens) * float(cache_read_price)
+        + cache_write_5m * cache_creation_price
+        + cache_write_1h * cache_creation_1h_price
+        + int(cache_read_tokens) * cache_read_price
         + event["output_tokens"] * output_price
     )
     return cost, None
@@ -596,10 +671,9 @@ def longest_streak(days: set[str]) -> int:
     return best
 
 
-def current_streak(days: set[str]) -> int:
-    today = dt.date.today()
+def current_streak(days: set[str], today: dt.date | None = None) -> int:
     current = 0
-    cursor = today
+    cursor = today if today is not None else dt.date.today()
     while cursor.isoformat() in days:
         current += 1
         cursor -= dt.timedelta(days=1)
@@ -1282,6 +1356,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
         "classification": row["classification"],
         "input_tokens": input_tokens,
         "cache_creation_input_tokens": cache_write,
+        "cache_write_1h_tokens": row.get("cache_write_1h_tokens", 0),
         "cache_read_input_tokens": cache_read,
         "cached_input_tokens": cache_read + cache_write,
         "raw_input_tokens": input_tokens + cache_read + cache_write,
@@ -1294,6 +1369,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
             "exact": "Exact response usage",
             "cumulative_fallback": "Cumulative fallback",
             "claude_metadata": "Claude metadata",
+            "claude_message_dedup": "Claude metadata",
             "opencode_recorded": "Recorded by OpenCode",
             "antigravity_transcript": "Antigravity transcript",
         }.get(row["semantics"], str(row["semantics"])),
@@ -1442,7 +1518,10 @@ def _usage_group_rows(
                sum(case when cost_kind = 'recorded' and cost_usd is not null then cost_usd else 0.0 end) recorded_cost,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else input_tokens end) repriced_input_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_write_tokens end) repriced_cache_write_tokens,
+               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0
+                        else max(cache_write_tokens, 0) end) repriced_cache_write_tokens,
+               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0
+                        else min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0)) end) repriced_cache_write_1h_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else output_tokens end) repriced_output_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else 1 end) repriced_events,
                sum(classification = 'counter_reset') counter_resets,
@@ -1565,6 +1644,7 @@ def _price_usage_group(row: dict, pricing: dict, all_scope: bool) -> dict:
                 "model": model,
                 "input_tokens": int(row["repriced_input_tokens"] or 0),
                 "cache_creation_input_tokens": int(row["repriced_cache_write_tokens"] or 0),
+                "cache_write_1h_tokens": int(row["repriced_cache_write_1h_tokens"] or 0),
                 "cache_read_input_tokens": int(row["repriced_cache_read_tokens"] or 0),
                 "cached_input_tokens": int(row["repriced_cache_read_tokens"] or 0)
                 + int(row["repriced_cache_write_tokens"] or 0),
@@ -1961,7 +2041,7 @@ def load_unibase_usage(
             "error": pricing["error"], "missing_models": sorted(missing_models),
         },
         "favorite_model": favorite_model,
-        "current_streak": current_streak(days),
+        "current_streak": current_streak(days, today=today),
         "longest_streak": longest_streak(days),
         "peak_day": peak["day"] if peak else "-",
         "peak_day_tokens": peak["total_tokens"] if peak else 0,
@@ -2451,7 +2531,7 @@ def enabled_sources_for_import(
             if source["provider"] == "codex":
                 markers = [codex_state_db or root / "state_5.sqlite", root / "sessions", root / "archived_sessions"]
             elif source["provider"] == "claude":
-                markers = [root if root.name == "projects" else root / "projects"]
+                markers = [claude_source_projects(source)]
             elif source["provider"] == "antigravity":
                 markers = [root / "brain", root / "conversations", *default_antigravity_extra_roots(root)]
             else:
@@ -2481,6 +2561,7 @@ def refresh_enabled_sources(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
     force_full_scan: bool = False,
 ) -> None:
@@ -2498,6 +2579,7 @@ def refresh_enabled_sources(
                 database,
                 codex_root=codex_root,
                 claude_root=claude_root,
+                claude_projects_path=claude_projects_path,
                 opencode_root=opencode_live_db.parent if opencode_live_db else None,
                 antigravity_root=antigravity_root,
             )
@@ -2608,6 +2690,7 @@ def schedule_enabled_sources_refresh(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
     reason: str,
     force_full_scan: bool = False,
@@ -2644,6 +2727,7 @@ def schedule_enabled_sources_refresh(
                 codex_root=codex_root,
                 codex_state_db=codex_state_db,
                 claude_root=claude_root,
+                claude_projects_path=claude_projects_path,
                 antigravity_root=antigravity_root,
                 force_full_scan=force_full_scan,
             )
@@ -2674,6 +2758,7 @@ def start_source_refresh_scheduler(
     codex_root: Path | None = None,
     codex_state_db: Path | None = None,
     claude_root: Path | None = None,
+    claude_projects_path: Path | None = None,
     antigravity_root: Path | None = None,
 ) -> None:
     def worker() -> None:
@@ -2687,6 +2772,7 @@ def start_source_refresh_scheduler(
                     codex_root=codex_root,
                     codex_state_db=codex_state_db,
                     claude_root=claude_root,
+                    claude_projects_path=claude_projects_path,
                     antigravity_root=antigravity_root,
                     reason="periodic",
                     respect_cooldown=True,
@@ -3537,8 +3623,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 register_default_sources(
                     database,
                     codex_root=self.db_path.parent,
-                    claude_root=self.claude_projects_path.parent
-                    if self.claude_projects_path.name == "projects" else self.claude_projects_path,
+                    claude_projects_path=self.claude_projects_path,
                     opencode_root=self.opencode_db_path.parent,
                     antigravity_root=self.antigravity_dir_path,
                 )
@@ -3601,8 +3686,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self.opencode_db_path,
                     codex_root=self.db_path.parent,
                     codex_state_db=self.db_path,
-                    claude_root=self.claude_projects_path.parent
-                    if self.claude_projects_path.name == "projects" else self.claude_projects_path,
+                    claude_projects_path=self.claude_projects_path,
                     antigravity_root=self.antigravity_dir_path,
                     reason="settings update",
                 )
@@ -3632,8 +3716,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.opencode_db_path,
                 codex_root=self.db_path.parent,
                 codex_state_db=self.db_path,
-                claude_root=self.claude_projects_path.parent
-                if self.claude_projects_path.name == "projects" else self.claude_projects_path,
+                claude_projects_path=self.claude_projects_path,
                 antigravity_root=self.antigravity_dir_path,
                 reason="manual incremental refresh",
             )
@@ -3801,11 +3884,10 @@ def bootstrap_unibase(
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
     database.recover_interrupted_operations()
-    claude_root = claude_projects_path.parent if claude_projects_path.name == "projects" else claude_projects_path
     register_default_sources(
         database,
         codex_root=codex_db_path.parent,
-        claude_root=claude_root,
+        claude_projects_path=claude_projects_path,
         opencode_root=opencode_db_path.parent,
         antigravity_root=antigravity_root,
     )
@@ -3886,11 +3968,7 @@ def main() -> None:
         DashboardHandler.opencode_db_path,
         codex_root=DashboardHandler.db_path.parent,
         codex_state_db=DashboardHandler.db_path,
-        claude_root=(
-            DashboardHandler.claude_projects_path.parent
-            if DashboardHandler.claude_projects_path.name == "projects"
-            else DashboardHandler.claude_projects_path
-        ),
+        claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
         reason="startup",
     )
@@ -3899,11 +3977,7 @@ def main() -> None:
         DashboardHandler.opencode_db_path,
         codex_root=DashboardHandler.db_path.parent,
         codex_state_db=DashboardHandler.db_path,
-        claude_root=(
-            DashboardHandler.claude_projects_path.parent
-            if DashboardHandler.claude_projects_path.name == "projects"
-            else DashboardHandler.claude_projects_path
-        ),
+        claude_projects_path=DashboardHandler.claude_projects_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
     )
     try:
