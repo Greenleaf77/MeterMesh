@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { WRAPPED_YEAR, isWrappedAvailable, isWrappedSyncing } from "../src/wrapped/config.js";
 
 const source = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
 
@@ -14,19 +15,21 @@ function productionFunction(name) {
 
 const freshAt = "2026-10-23T12:00:00Z";
 const committedUsage = { generation: 2, sync: { state: "idle" }, fresh_at: freshAt, sessions: 15 };
+const activeOperation = { operation_id: "resync-1", kind: "resync", state: "running" };
 
 function dashboard({
   data = { generation: 1, sync: { state: "idle" }, fresh_at: null, sessions: 3 },
   view = "requests",
   status = { generation: 1, source_sync: { state: "idle" }, fresh_at: null },
   usage = [committedUsage],
-  cachedUsage
+  cachedUsage,
+  refreshConflict
 } = {}) {
   const timers = new Map();
   let timerId = 0;
   const app = { innerHTML: "" };
   const context = vm.createContext({
-    AbortController, URLSearchParams, TypeError,
+    AbortController, URLSearchParams, TypeError, WRAPPED_YEAR, isWrappedAvailable, isWrappedSyncing,
     window: {
       clearTimeout(id) { timers.delete(id); },
       setTimeout(callback, delay) {
@@ -37,14 +40,30 @@ function dashboard({
       clearInterval() {}
     },
     console: { info() {}, error() {}, warn() {} },
-    document: { documentElement: { classList: { add() {}, remove() {} } } },
-    app, data, view, status, usage: [...usage], cachedUsage,
+    document: {
+      documentElement: { classList: { add() {}, remove() {}, toggle() {} }, dataset: {} },
+      querySelector: () => null,
+      querySelectorAll: () => []
+    },
+    app, data, view, status, usage: [...usage], cachedUsage, refreshConflict,
     providerOptions: [{ value: "all", label: "ALL" }],
-    full: String, escapeHtml: String
+    rangeOptions: [],
+    percentageFormatter: new Intl.NumberFormat("en"),
+    full: String, escapeHtml: String, compactNumber: String, formatTimestamp: String,
+    money: String, truncateModelName: String,
+    heatmapScrollPosition() {}, restoreHeatmapScroll() {}, hideModelNameTooltip() {}, bindTableView() {},
+    describeRange() { return ""; },
+    icon() { return ""; },
+    providerLogo() { return ""; },
+    renderSettingsDialog() { return ""; },
+    metricCard() { return ""; },
+    groupMetricItem() { return ""; }
   });
   vm.runInContext(`
+    let manualRefreshPending = false, settingsOpen = false;
+    let pendingSourceSyncConflict = null;
     let sourceSyncPollTimer = null;
-    let currentData = data;
+    let currentData = data && withTotals(data);
     let activeProvider = "all", activeTableView = view, activeRange = "30d", activeChartRange = "30d";
     let customRangePending, customRangeOpen, chartCustomRangePending, chartCustomRangeOpen;
     let usageController = null, usageLoadTimer = null;
@@ -52,10 +71,10 @@ function dashboard({
     let requestsPayload = { snapshot: "old", items: [{ timestamp: "2026-10-01" }] };
     let requestsController = null, requestsError = null;
     const usageCache = new Map(), diagnosticsCache = new Map(), diagnosticsErrors = new Map();
-    if (cachedUsage) usageCache.set(activeRange, cachedUsage);
+    if (cachedUsage) usageCache.set(activeRange, withTotals(cachedUsage));
     const requestChildrenControllers = new Map(), requestChildrenErrors = new Map();
     const requestChildrenLoading = new Set(), expandedRequestGroups = new Set();
-    let renderedItems = requestsPayload.items, requestsFetched = 0, usageFetched = 0;
+    let renderedItems = requestsPayload.items, requestsFetched = 0, usageFetched = 0, statusFetched = 0;
     const renderedUsage = [];
     function updateTableView() { renderedItems = requestsPayload?.items || []; }
     function requestsParams() {
@@ -68,22 +87,27 @@ function dashboard({
     function cancelDiagnosticsRequest() {}
     function diagnosticsKey(data) { return data.range; }
     function saveActiveChartState() {}
-    function render(data) {
-      currentData = data;
+    function withTotals(data) { return { totals: {}, ...data }; }
+    function renderTableView(data) {
       renderedUsage.push(data.sessions);
-      if (activeTableView === "requests") ensureRequests(data);
-      scheduleSourceSyncPoll(data);
+      return "";
     }
     async function fetch(url) {
+      if (url === "/api/sources/refresh") {
+        return { ok: false, status: 409, json: async () => refreshConflict };
+      }
       if (url.startsWith("/api/unibase/status")) {
+        statusFetched++;
+        if (status instanceof TypeError) throw status;
+        if (typeof status === "number") return { ok: false, status };
         return { ok: true, json: async () => status };
       }
       if (url.startsWith("/data.json")) {
         usageFetched++;
-        const next = usage.shift();
+        const next = await usage.shift();
         if (next instanceof TypeError) throw next;
         if (typeof next === "number") return { ok: false, status: next };
-        return { ok: true, json: async () => next };
+        return { ok: true, json: async () => withTotals(next) };
       }
       requestsFetched++;
       if (new URLSearchParams(url.split("?")[1]).has("snapshot")) throw new Error("Old snapshot reused");
@@ -91,7 +115,10 @@ function dashboard({
         snapshot: "new", page: 1, items: [{ timestamp: "2026-10-23" }]
       }) };
     }
-  ` + ["invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "scheduleSourceSyncPoll", "load", "refresh"]
+  ` + [
+    "invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "refreshSourceChanges",
+    "scheduleSourceSyncPoll", "dailySeries", "tokenSeries", "render", "load", "refresh"
+  ]
     .map(productionFunction).join("\n"), context);
 
   const run = (script) => vm.runInContext(script, context);
@@ -104,7 +131,7 @@ function dashboard({
       await callback();
     },
     result: () => JSON.parse(run(`JSON.stringify({
-      currentData, renderedItems, renderedUsage, requestPage, requestsFetched, requestSnapshot, usageFetched
+      currentData, renderedItems, renderedUsage, requestPage, requestsFetched, requestSnapshot, usageFetched, statusFetched
     })`))
   };
 }
@@ -144,11 +171,172 @@ test("a generation committed mid-sync refreshes Usage immediately", async () => 
     usage: [{ ...committedUsage, sync }]
   });
   assert.equal(result.usageFetched, 1);
-  assert.deepEqual(result.renderedUsage, [15]);
+  assert.deepEqual(result.renderedUsage, [3, 15]);
   assert.equal(result.currentData.sync.state, "running");
   assert.equal(result.requestSnapshot, "old");
   assert.equal(result.requestPage, 2);
   assert.equal(result.requestsFetched, 0);
+});
+
+test("the dashboard tracks active Unibase operations and clears them on completion", async () => {
+  const board = dashboard({
+    data: committedUsage,
+    view: "usage",
+    status: { generation: 2, source_sync: { state: "idle" }, operation: { state: "queued" }, fresh_at: freshAt }
+  });
+  board.run("scheduleSourceSyncPoll(currentData)");
+  await board.runTimer();
+  assert.equal(board.result().currentData.operation?.state, "queued");
+  assert.equal(board.nextDelay(), 1000);
+
+  await board.run("refresh()");
+  assert.equal(board.result().currentData.operation?.state, "queued");
+
+  board.run('status.operation = { state: "succeeded" }');
+  await board.runTimer();
+  assert.equal(board.result().currentData.operation, null);
+  assert.equal(board.nextDelay(), 30000);
+});
+
+test("fresh usage disables Wrapped and starts one-second polling during a Unibase operation", async () => {
+  const board = dashboard({
+    data: null,
+    view: "usage",
+    usage: [{ ...committedUsage, operation: activeOperation }, { ...committedUsage, operation: null }]
+  });
+
+  await board.run("refresh()");
+
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 1000);
+  assert.equal(board.result().statusFetched, 0);
+
+  await board.run("refresh()");
+
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*>/);
+  assert.doesNotMatch(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 30000);
+});
+
+test("manual refresh conflict keeps Wrapped disabled using the returned operation", async () => {
+  const sourceSync = { state: "idle", completed_at: freshAt };
+  const board = dashboard({
+    data: committedUsage,
+    view: "usage",
+    refreshConflict: { error: "A Unibase operation is already running", source_sync: sourceSync, operation: activeOperation }
+  });
+
+  await board.run("refreshSourceChanges()");
+
+  assert.deepEqual(board.result().currentData.sync, sourceSync);
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 1000);
+  assert.equal(board.result().statusFetched, 0);
+});
+
+test("error-only refresh conflict waits for Unibase status before releasing the Wrapped guard", async () => {
+  let respondToStatus;
+  const status = new Promise((resolve) => { respondToStatus = resolve; });
+  const board = dashboard({
+    data: committedUsage,
+    view: "usage",
+    status,
+    refreshConflict: { error: "A Unibase operation is already running" }
+  });
+  const sourceSync = { state: "idle", completed_at: freshAt };
+
+  const refreshing = board.run("refreshSourceChanges()");
+  await new Promise(setImmediate);
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.result().statusFetched, 1);
+
+  respondToStatus({ generation: 2, source_sync: sourceSync, operation: activeOperation });
+  await refreshing;
+
+  assert.deepEqual(board.result().currentData.sync, sourceSync);
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 1000);
+});
+
+for (const [failureName, failure] of [["a network error", new TypeError("Failed to fetch")], ["HTTP 503", 503]]) {
+  test(`error-only refresh conflict keeps Wrapped disabled after ${failureName} until status recovers`, async () => {
+    const board = dashboard({
+      data: committedUsage,
+      view: "usage",
+      status: failure,
+      refreshConflict: { error: "A Unibase operation is already running" }
+    });
+
+    const refreshError = await board.run("refreshSourceChanges()").catch((error) => error);
+
+    assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+    assert.equal(board.nextDelay(), 1000);
+    assert.equal(board.result().statusFetched, 1);
+    assert.equal(refreshError, undefined);
+
+    await board.runTimer();
+    assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+    assert.equal(board.nextDelay(), 1000);
+
+    board.run('status = { generation: 2, source_sync: { state: "idle" }, operation: null, fresh_at: data.fresh_at }');
+    await board.runTimer();
+
+    assert.equal(board.result().statusFetched, 3);
+    assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*>/);
+    assert.doesNotMatch(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+    assert.equal(board.nextDelay(), 30000);
+  });
+}
+
+test("only a usage request started after the conflict can resolve unknown sync status", async () => {
+  let respondToUsage;
+  const earlierUsage = new Promise((resolve) => { respondToUsage = resolve; });
+  const idleUsage = { ...committedUsage, operation: null };
+  const board = dashboard({
+    data: idleUsage,
+    view: "usage",
+    status: 503,
+    usage: [earlierUsage, idleUsage],
+    refreshConflict: { error: "A Unibase operation is already running" }
+  });
+
+  const loading = board.run("refresh()");
+  const conflict = board.run("refreshSourceChanges()").catch((error) => error);
+  await conflict;
+  respondToUsage(idleUsage);
+  await loading;
+
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 1000);
+
+  const reloading = board.run("refresh()");
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  await reloading;
+
+  assert.equal(board.result().statusFetched, 1);
+  assert.match(board.app.innerHTML, /id="wrapped-trigger"[^>]*>/);
+  assert.doesNotMatch(board.app.innerHTML, /id="wrapped-trigger"[^>]*\sdisabled\b/);
+  assert.equal(board.nextDelay(), 30000);
+});
+
+test("a completed Unibase operation stays busy until its dashboard generation loads", async () => {
+  const board = dashboard({
+    data: { generation: 1, sync: { state: "idle" }, operation: { state: "running" }, fresh_at: freshAt, sessions: 3 },
+    view: "usage",
+    status: { generation: 2, source_sync: { state: "idle" }, operation: null, fresh_at: freshAt },
+    usage: [503, committedUsage]
+  });
+  board.run("scheduleSourceSyncPoll(currentData)");
+  await board.runTimer();
+  assert.equal(board.result().currentData.operation?.state, "running");
+  assert.equal(board.result().currentData.generation, 1);
+  assert.equal(board.nextDelay(), 1000);
+
+  await board.runTimer();
+  assert.equal(board.result().currentData.generation, 2);
+  await board.runTimer();
+  assert.equal(board.result().currentData.operation, null);
+  assert.equal(board.result().usageFetched, 2);
 });
 
 test("finishing the initial sync refreshes data even when the generation is unchanged", async () => {
@@ -189,6 +377,20 @@ test("changing scope skips cached Usage from an older generation", async () => {
   });
   await board.run("refresh()");
   assert.deepEqual(board.result().renderedUsage, [15]);
+});
+
+test("cached usage cannot clear a known source sync before a fresh response arrives", async () => {
+  const board = dashboard({
+    data: { ...committedUsage, sync: { state: "running" } },
+    view: "usage",
+    cachedUsage: { ...committedUsage, sessions: 9 }
+  });
+  const loading = board.run("refresh()");
+  assert.equal(isWrappedSyncing(board.result().currentData), true);
+
+  await loading;
+  assert.deepEqual(board.result().renderedUsage, [9, 15]);
+  assert.equal(isWrappedSyncing(board.result().currentData), false);
 });
 
 test("initial load retries transient network and HTTP errors and shows startup status", async () => {

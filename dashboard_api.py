@@ -65,6 +65,7 @@ REQUEST_GROUPS = {"none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"}
 REQUEST_PAGE_SIZES = {10, 25, 50, 100}
 ACTIVITY_IDLE_TIMEOUT_SECONDS = 10 * 60
 AUTO_REVIEW_MODEL = "codex-auto-review"
+WRAPPED_ENABLED = True
 PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 PRICING_PROVIDER_PREFIXES = ("openai/", "anthropic/", "gemini/", "google/", "vertex_ai/")
 PRICING_CACHE_SECONDS = 600
@@ -73,6 +74,7 @@ PRICING_TIMEOUT_SECONDS = 8.0
 PRICING_CACHE_LOCK = threading.Lock()
 PRICING_CACHE: dict[str, object] = {"expires_at": 0.0, "pricing": None}
 PRICING_DISK_CACHE_PATH: Path | None = None
+OFFLINE_PRICING_DISK_SNAPSHOT: tuple[tuple, dict] | None = None
 USAGE_RESPONSE_CACHE_SECONDS = 30.0
 USAGE_RESPONSE_CACHE_MAX_ENTRIES = 32
 USAGE_RESPONSE_CACHE_LOCK = threading.Lock()
@@ -346,6 +348,10 @@ def parse_bool_flag(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def is_wrapped_enabled() -> bool:
+    return parse_bool_flag(os.environ.get("METERMESH_WRAPPED_ENABLED"), WRAPPED_ENABLED)
+
+
 def _valid_pricing_models(models: object) -> bool:
     if not isinstance(models, dict) or not models:
         return False
@@ -383,6 +389,11 @@ def _read_pricing_disk_cache(path: Path) -> dict | None:
     return catalog if isinstance(catalog, dict) else None
 
 
+def _pricing_disk_version(path: Path) -> tuple:
+    info = path.lstat()
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _write_pricing_disk_cache(path: Path, pricing: dict) -> None:
     temp_path = None
     try:
@@ -414,13 +425,63 @@ def _write_pricing_disk_cache(path: Path, pricing: dict) -> None:
                 temp_path.unlink(missing_ok=True)
 
 
-def load_pricing(cache_path: Path | None = None) -> dict:
+def _offline_pricing(path: Path | None) -> dict:
+    global OFFLINE_PRICING_DISK_SNAPSHOT
+    # Published pricing dictionaries are immutable. A network refresh may hold
+    # the main pricing lock, so read its last published reference directly.
+    published = PRICING_CACHE.get("pricing")
+    if isinstance(published, dict) and published["source"] in {"LiteLLM live", "LiteLLM cached"}:
+        return published
+
+    if path is not None:
+        with suppress(OSError, ValueError, RecursionError):
+            version = _pricing_disk_version(path)
+            snapshot = OFFLINE_PRICING_DISK_SNAPSHOT
+            if snapshot and snapshot[0] == version:
+                return snapshot[1]
+            catalog = _read_pricing_disk_cache(path)
+            if (
+                catalog is not None
+                and catalog.get("url", PRICING_URL) == PRICING_URL
+                and _valid_pricing_models(catalog.get("models"))
+            ):
+                pricing = {
+                    "source": "LiteLLM cached",
+                    "loaded_at": catalog.get("loaded_at") if isinstance(catalog.get("loaded_at"), str) else None,
+                    "models": catalog["models"],
+                    "fallback": FALLBACK_PRICING,
+                    "error": None,
+                    "catalog_version": version,
+                }
+                if _pricing_disk_version(path) == version:
+                    OFFLINE_PRICING_DISK_SNAPSHOT = (version, pricing)
+                else:
+                    # The live loader may have atomically replaced the file.
+                    # Do not identify the catalog as an earlier disk snapshot.
+                    pricing["catalog_version"] = time.monotonic_ns()
+                return pricing
+
+    return {
+        "source": "bundled fallback", "loaded_at": None, "models": FALLBACK_PRICING,
+        "fallback": FALLBACK_PRICING, "error": None, "catalog_version": "bundled",
+    }
+
+
+def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force: bool = False) -> dict:
     effective_cache_path = cache_path if cache_path is not None else PRICING_DISK_CACHE_PATH
+    if offline:
+        return _offline_pricing(effective_cache_path)
+    published = PRICING_CACHE.get("pricing")
     with PRICING_CACHE_LOCK:
         cached = PRICING_CACHE.get("pricing")
         expires_at = float(PRICING_CACHE.get("expires_at") or 0)
-        if isinstance(cached, dict) and time.monotonic() < expires_at:
-            return cached
+        if isinstance(cached, dict):
+            # An overlapping fetch already refreshed the catalog if its immutable
+            # snapshot changed while this caller was waiting for the lock.
+            if force and cached is not published:
+                return cached
+            if not force and time.monotonic() < expires_at:
+                return cached
 
         started_at = time.perf_counter()
         try:
@@ -474,6 +535,7 @@ def load_pricing(cache_path: Path | None = None) -> dict:
             "models": catalog["models"],
             "fallback": FALLBACK_PRICING,
             "error": error,
+            "catalog_version": time.monotonic_ns(),
         }
 
         if source == "LiteLLM live" and error is None:
@@ -1330,7 +1392,7 @@ AGGREGATE_KEYS = (
 def resolve_timezone(value: str | None) -> ZoneInfo:
     try:
         return ZoneInfo(value or "UTC")
-    except ZoneInfoNotFoundError:
+    except (ZoneInfoNotFoundError, ValueError):
         return ZoneInfo("UTC")
 
 
@@ -3349,6 +3411,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path in {"/data.json", "/api/usage"}:
                 self.serve_json(parsed.query)
                 return
+            if parsed.path == "/api/wrapped":
+                self.serve_wrapped(parsed.query)
+                return
             if parsed.path == "/api/requests":
                 self.serve_requests(parsed.query)
                 return
@@ -3380,6 +3445,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/sources/refresh":
                 self.refresh_sources_request()
+                return
+            if parsed.path == "/api/pricing/refresh":
+                self.refresh_pricing_request()
                 return
             if parsed.path == "/api/unibase/reset":
                 self.reset_unibase_request()
@@ -3440,7 +3508,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             today = dt.datetime.now(resolve_timezone(timezone_name)).date()
             cache_key = (
                 str(self.unibase_path), generation, settings_revision, today.isoformat(),
-                pricing["loaded_at"], pricing["source"], pricing["error"],
+                pricing["loaded_at"], pricing["source"], pricing["error"], pricing.get("catalog_version"),
                 filters["range"], filters["start_day"], filters["end_day"],
                 bool(filters["ignore_auto_review"]), filters["chart_range"], filters["chart_start_day"],
                 filters["chart_end_day"], bool(filters["include_diagnostics"]), filters["provider"], timezone_name,
@@ -3475,9 +3543,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         workdays_only=bool(filters["workdays_only"]),
                         pricing=pricing,
                     )
-                # Sample sync before checking generation: a refresh observed as
-                # idle has already published any committed generation.
+                # Sample activity before checking generation: completed work
+                # has already published any committed generation.
                 sync = source_refresh_status()
+                active_operation = database.active_operation()
                 fresh_at = unibase_freshness(database, provider)
                 current_settings = database.settings()
                 if int(current_settings["generation"]) == int(payload["generation"]):
@@ -3499,6 +3568,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         USAGE_RESPONSE_CACHE.popitem(last=False)
             payload["sync"] = sync
             payload["fresh_at"] = fresh_at
+            payload["operation"] = active_operation
             return payload
         return load_usage(
             self.db_path,
@@ -3537,7 +3607,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid content length") from exc
         if content_length <= 0 or content_length > 64 * 1024:
             raise ValueError("Invalid body size")
-        payload = json.loads(self.rfile.read(content_length))
+        body = self.rfile.read(content_length)
+        try:
+            payload = json.loads(body)
+        except RecursionError as exc:
+            raise ValueError("Invalid JSON body.") from exc
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
         return payload
@@ -3574,8 +3648,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
             status = 503
+        payload["wrapped_enabled"] = is_wrapped_enabled()
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_body(status, "application/json; charset=utf-8", body)
+
+    def serve_wrapped(self, query_string: str) -> None:
+        if not is_wrapped_enabled():
+            self.send_json(404, {"error": "Wrapped is disabled."})
+            return
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        query = parse_qs(query_string, keep_blank_values=True)
+        try:
+            year = int(query.get("year", ["2026"])[0])
+            if not 2020 <= year <= 2100:
+                raise ValueError
+        except ValueError:
+            self.send_json(400, {"error": "Year must be an integer from 2020 to 2100."})
+            return
+
+        from wrapped_usage import load_wrapped_usage
+
+        try:
+            pricing_path = PRICING_DISK_CACHE_PATH or self.unibase_path.with_name("pricing-cache.json")
+            payload = load_wrapped_usage(
+                self.unibase_path, year=year, provider=query.get("provider", ["all"])[0],
+                timezone_name=query.get("timezone", ["UTC"])[0],
+                pricing=load_pricing(pricing_path, offline=True),
+            )
+        except (OSError, sqlite3.Error):
+            self.send_json(503, {"error": "Could not load Wrapped from Unibase."})
+            return
+        self.send_json(200, payload)
 
     def serve_requests(self, query_string: str) -> None:
         if not self.unibase_path:
@@ -3698,6 +3803,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception:
             self.send_json(503, {"error": "Could not apply MeterMesh settings."})
 
+    def refresh_pricing_request(self) -> None:
+        try:
+            if self.read_json_body():
+                raise ValueError("Refresh body must be empty")
+        except ValueError:
+            self.send_json(400, {"error": "Invalid pricing refresh payload."})
+            return
+
+        pricing = load_pricing(force=True)
+        self.send_json(200, {
+            "source": pricing["source"],
+            "loaded_at": pricing["loaded_at"],
+            "error": pricing["error"],
+            "catalog_version": pricing["catalog_version"],
+            "live": pricing["source"] == "LiteLLM live" and pricing["error"] is None,
+        })
+
     def refresh_sources_request(self) -> None:
         if not self.unibase_path:
             self.send_json(503, {"error": "Unibase is not configured."})
@@ -3707,10 +3829,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if payload:
                 raise ValueError("Refresh body must be empty")
             database = Unibase(self.unibase_path)
+            active_operation = database.active_operation()
+            if active_operation:
+                self.send_json(409, {
+                    "error": "A Unibase operation is already running",
+                    "operation": active_operation,
+                    "source_sync": source_refresh_status(),
+                })
+                return
             if database.settings()["state"] == "reset_empty":
                 raise OperationConflict("Unibase is empty; use Reset to rebuild it")
-            if database.active_operation():
-                raise OperationConflict("A Unibase operation is already running")
             scheduled = schedule_enabled_sources_refresh(
                 self.unibase_path,
                 self.opencode_db_path,

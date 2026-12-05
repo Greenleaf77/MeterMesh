@@ -54,6 +54,55 @@ class PricingTests(unittest.TestCase):
         dashboard_api.PRICING_DISK_CACHE_PATH = None
         dashboard_api.USAGE_RESPONSE_CACHE.clear()
 
+    def test_claude_model_suffix_lookup_preserves_exact_and_dated_matches(self):
+        catalog = dict.fromkeys((
+            "anthropic/claude-opus-5-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
+            "claude-opus-5-5[1m]",
+        ))
+        for model, expected in [
+            ("claude-opus-5-5[1m]", "claude-opus-5-5[1m]"),
+            ("claude-opus-5-5[200K]", "anthropic/claude-opus-5-5"),
+            ("claude-opus-5-5-20261102", "anthropic/claude-opus-5-5"),
+            ("anthropic/claude-opus-5-5-20261102[1m]", "anthropic/claude-opus-5-5"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"),
+            ("claude-haiku-4-5-20251001[1m]", "claude-haiku-4-5-20251001"),
+        ]:
+            with self.subTest(model=model):
+                self.assertEqual(dashboard_api.model_price_key(model, catalog), expected)
+
+    def test_claude_fallback_rates_keep_the_four_rate_api(self):
+        rates = {
+            "claude-opus-5-5": (4e-6, 2e-7, 5e-6, 2e-5, 8e-6),
+            "claude-sonnet-5-5": (2e-6, 1e-7, 2.5e-6, 1e-5, 4e-6),
+            "claude-haiku-5-5": (1e-7, 1e-8, 1.25e-7, 5e-7, 2e-7),
+            "claude-fable-5-1": (1e-5, 2.5e-7, 1.25e-5, 5e-5, 2e-5),
+            "claude-fable-5-2": (8e-6, 2e-7, 1e-5, 4e-5, 1.6e-5),
+            "claude-opus-5": (5e-6, 5e-7, 6.25e-6, 2.5e-5, 1e-5),
+        }
+        fallback = dashboard_api.FALLBACK_PRICING
+        pricing = {"models": {}, "fallback": fallback}
+        for model, (fresh, read, write, output, hour) in rates.items():
+            with self.subTest(model=model):
+                self.assertEqual(
+                    dashboard_api.model_token_rates(f"anthropic/{model}[1m]", pricing),
+                    (fresh, read, write, output),
+                )
+                self.assertEqual(fallback[model]["cache_creation_input_token_cost_above_1hr"], hour)
+
+    def test_cache_write_hour_rate_uses_catalog_or_twice_input(self):
+        price = {"input_cost_per_token": 2, "cache_creation_input_token_cost": 2.5}
+        pricing = {"models": {"test": price}, "fallback": {}}
+        event = {
+            "model": "test", "input_tokens": 0, "output_tokens": 0,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 5,
+            "cache_write_1h_tokens": 3,
+        }
+        self.assertEqual(dashboard_api.token_cost_usd(event, pricing), (17, None))
+        price["cache_creation_input_token_cost_above_1hr"] = 7
+        self.assertEqual(dashboard_api.token_cost_usd(event, pricing), (26, None))
+        price["cache_creation_input_token_cost_above_1hr"] = 0
+        self.assertEqual(dashboard_api.token_cost_usd(event, pricing), (5, None))
+
     def test_loads_gzip_and_plain_json_with_the_pricing_request_headers(self):
         for encoding in ("GZip", ""):
             with self.subTest(encoding=encoding):
@@ -104,6 +153,25 @@ class PricingTests(unittest.TestCase):
         self.clock = 138
         self.assertEqual(dashboard_api.load_pricing()["source"], "LiteLLM live")
         self.assertEqual(self.fetch.call_count, 2)
+
+    def test_force_retries_pricing_during_the_fallback_cooldown(self):
+        self.fetch.side_effect = [TimeoutError(), response()]
+        fallback = dashboard_api.load_pricing(self.cache_path)
+        self.assertEqual(fallback["source"], "bundled fallback")
+
+        self.clock += 1
+        self.assertIs(dashboard_api.load_pricing(self.cache_path), fallback)
+        self.assertEqual(
+            dashboard_api.load_pricing(self.cache_path, offline=True, force=True)["source"],
+            "bundled fallback",
+        )
+        self.fetch.assert_called_once()
+
+        live = dashboard_api.load_pricing(self.cache_path, force=True)
+        self.assertEqual(live["source"], "LiteLLM live")
+        self.assertNotEqual(live["catalog_version"], fallback["catalog_version"])
+        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(json.loads(self.cache_path.read_bytes())["models"], MODELS)
 
     def test_live_catalog_stays_fresh_for_600_seconds_after_fetch(self):
         def slow_fetch(*args, **kwargs):
@@ -305,6 +373,56 @@ class PricingTests(unittest.TestCase):
         self.fetch.assert_called_once()
         self.assertIs(first_result, second_result)
         self.assertEqual(first_result["source"], "LiteLLM live")
+
+    def test_overlapping_pricing_refresh_posts_share_one_network_attempt(self):
+        fetching = threading.Event()
+        waiting_for_lock = threading.Event()
+        release = threading.Event()
+        lock = threading.Lock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if lock.locked():
+                    waiting_for_lock.set()
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        def fetch(*args, **kwargs):
+            fetching.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("The test did not release the fetch")
+            return response()
+
+        def post():
+            handler = object.__new__(dashboard_api.DashboardHandler)
+            handler.path = "/api/pricing/refresh"
+            handler.headers = {"Content-Type": "application/json", "Content-Length": "2"}
+            handler.rfile = io.BytesIO(b"{}")
+            replies = []
+            handler.send_json = lambda status, payload: replies.append((status, payload))
+            handler.send_error = lambda status: replies.append((status, None))
+            handler.do_POST()
+            return replies[0]
+
+        self.fetch.side_effect = fetch
+        with patch.object(dashboard_api, "PRICING_CACHE_LOCK", ObservedLock()):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first = executor.submit(post)
+                try:
+                    self.assertTrue(fetching.wait(timeout=2), first.result() if first.done() else None)
+                    second = executor.submit(post)
+                    self.assertTrue(waiting_for_lock.wait(timeout=2))
+                finally:
+                    release.set()
+                status, result = first.result(timeout=5)
+                self.assertEqual(second.result(timeout=5), (status, result))
+
+        self.fetch.assert_called_once()
+        self.assertEqual(status, 200)
+        self.assertEqual(result["source"], "LiteLLM live")
+        self.assertIs(result["live"], True)
 
     def test_usage_cache_reports_each_failed_refresh(self):
         handler = self.usage_handler()

@@ -305,6 +305,53 @@ class SettingsApiTests(unittest.TestCase):
         self.assertIn("already running", payload["error"])
         self.assertEqual(payload["source_sync"], running)
 
+    def test_usage_reports_live_operation_on_cache_hits(self):
+        operation_id = self.db.create_operation("resync")
+        pricing = {
+            "source": "test", "url": "", "loaded_at": "now", "models": {},
+            "fallback": {}, "error": None,
+        }
+        with (
+            patch.object(dashboard_api, "load_pricing", return_value=pricing),
+            patch.object(dashboard_api, "load_unibase_usage", wraps=dashboard_api.load_unibase_usage) as load,
+            patch.object(dashboard_api, "source_refresh_status", return_value={"state": "idle"}),
+        ):
+            status, queued = self.request("/api/usage")
+            self.assertEqual(status, 200)
+            self.assertIn("operation", queued.keys())
+            self.assertEqual(queued["operation"]["operation_id"], operation_id)
+            self.assertEqual(queued["operation"]["state"], "queued")
+
+            self.db.update_operation(operation_id, state="running")
+            status, running = self.request("/data.json")
+            self.assertEqual(status, 200)
+            self.assertEqual(running["operation"]["operation_id"], operation_id)
+            self.assertEqual(running["operation"]["state"], "running")
+
+            self.db.update_operation(operation_id, state="succeeded")
+            status, idle = self.request("/api/usage")
+            self.assertEqual(status, 200)
+            self.assertIsNone(idle["operation"])
+        load.assert_called_once()
+
+    def test_manual_refresh_conflict_reports_active_unibase_operation(self):
+        self.db.reset()
+        operation_id = self.db.create_operation("reset")
+        idle = {"state": "idle", "error": None}
+        with (
+            patch.object(dashboard_api, "schedule_enabled_sources_refresh") as schedule,
+            patch.object(dashboard_api, "source_refresh_status", return_value=idle),
+        ):
+            status, payload = self.request("/api/sources/refresh", "POST", {})
+
+        self.assertEqual(status, 409)
+        self.assertIn("error", payload)
+        self.assertIn("operation", payload)
+        self.assertEqual(payload["operation"]["operation_id"], operation_id)
+        self.assertEqual(payload["operation"]["state"], "queued")
+        self.assertEqual(payload["source_sync"], idle)
+        schedule.assert_not_called()
+
     def test_source_refresh_is_rejected_while_unibase_is_empty(self):
         self.db.reset()
 

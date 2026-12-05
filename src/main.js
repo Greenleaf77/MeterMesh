@@ -1,4 +1,5 @@
 import "./styles.css";
+import { isWrappedAvailable, isWrappedSyncing, WRAPPED_YEAR } from "./wrapped/config.js";
 import { compactNumber, formatDuration } from "./format.js";
 import { activityMaxSeconds, activityTicks, chartBarSizing, chartHeightPercent } from "./chart-scale.js";
 import { chartColorMap, modelColorForSlot } from "./chart-colors.js";
@@ -182,6 +183,7 @@ let resetConfirmOpen = false;
 let resetConfirmation = "";
 let operationPollTimer = null;
 let manualRefreshPending = false;
+let pendingSourceSyncConflict = null;
 
 const numberFormatter = new Intl.NumberFormat("en-US");
 const percentageFormatter = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -1757,8 +1759,8 @@ async function openSettings() {
     settingsError = error.message;
   } finally {
     settingsLoading = false;
-    render(currentData);
     const operation = settingsData?.unibase?.current_operation;
+    render(!settingsError && operation ? { ...currentData, operation } : currentData);
     if (operation && ["queued", "running"].includes(operation.state) && !operationPollTimer) {
       pollOperation(operation.operation_id).catch((error) => {
         settingsError = error.message;
@@ -1798,8 +1800,23 @@ async function refreshSourceChanges() {
       body: "{}"
     });
     if (response.status === 409) {
-      const conflict = await response.json();
-      if (currentData && conflict.source_sync) render({ ...currentData, sync: conflict.source_sync });
+      let conflict = await response.json();
+      if (!Object.hasOwn(conflict, "source_sync") && !Object.hasOwn(conflict, "operation")) {
+        try {
+          const statusResponse = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
+          if (!statusResponse.ok) throw new Error(`Sync status returned HTTP ${statusResponse.status}`);
+          conflict = await statusResponse.json();
+        } catch (error) {
+          pendingSourceSyncConflict = Symbol("source sync conflict");
+          console.warn("[MeterMesh timing] could not resolve source refresh conflict; polling for sync status", error);
+          return;
+        }
+      }
+      pendingSourceSyncConflict = null;
+      if (currentData) {
+        const { operation = currentData.operation } = conflict;
+        render({ ...currentData, sync: conflict.source_sync ?? currentData.sync, operation });
+      }
       return;
     }
     if (!response.ok) throw new Error(`Source refresh returned HTTP ${response.status}`);
@@ -1822,7 +1839,8 @@ async function refreshSourceChanges() {
 
 function scheduleSourceSyncPoll(data) {
   if (sourceSyncPollTimer) window.clearTimeout(sourceSyncPollTimer);
-  const delay = data.sync?.state === "running" ? 1000 : data.fresh_at ? 30000 : 2000;
+  const syncing = isWrappedSyncing(data, { syncStatusPending: pendingSourceSyncConflict !== null });
+  const delay = syncing ? 1000 : data.fresh_at ? 30000 : 2000;
   const timer = window.setTimeout(async () => {
     const provider = activeProvider;
     try {
@@ -1835,13 +1853,23 @@ function scheduleSourceSyncPoll(data) {
       const syncRunning = nextSync?.state === "running";
       const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
       const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
-      if (!syncRunning && (generationChanged || (syncJustFinished && !currentData.fresh_at))) {
-        invalidateDashboardCaches();
-        await refresh({ background: true });
-        return;
-      }
-      if (syncRunning && generationChanged && activeTableView !== "requests") {
-        invalidateDashboardCaches({ preserveRequests: true });
+      const operation = isWrappedSyncing(null, { operationState: payload.operation?.state }) ? payload.operation : null;
+      const operationChanged = operation?.state !== currentData.operation?.state
+        || operation?.operation_id !== currentData.operation?.operation_id;
+      const syncStateChanged = nextSync?.state !== currentData.sync?.state;
+      const reloadDashboard = syncRunning
+        ? generationChanged && activeTableView !== "requests"
+        : generationChanged || (syncJustFinished && !currentData.fresh_at);
+      if (reloadDashboard) {
+        // Publish newly active work now, but keep any waiting state until fresh usage arrives.
+        if ((syncRunning && syncStateChanged) || (operation && operationChanged)) {
+          render({
+            ...currentData,
+            sync: syncRunning ? nextSync : currentData.sync,
+            operation: operation ?? currentData.operation
+          });
+        }
+        invalidateDashboardCaches({ preserveRequests: syncRunning });
         await refresh({ background: true });
         return;
       }
@@ -1853,8 +1881,9 @@ function scheduleSourceSyncPoll(data) {
         }
       }
       const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
-      if (nextSync?.state !== currentData.sync?.state || completedAtChanged || freshAt !== currentData.fresh_at) {
-        render({ ...currentData, sync: nextSync, fresh_at: freshAt });
+      if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || freshAt !== currentData.fresh_at) {
+        pendingSourceSyncConflict = null;
+        render({ ...currentData, sync: nextSync, operation, fresh_at: freshAt });
       }
     } catch (error) {
       console.warn("[MeterMesh timing] sync status poll failed", error);
@@ -2011,6 +2040,10 @@ function render(data) {
     ? ` · ${full(data.indexing.events)} events from ${full(data.indexing.files)} JSONL files`
     : "";
   const syncRunning = data.sync?.state === "running" || manualRefreshPending;
+  const wrappedSyncing = isWrappedSyncing(data, {
+    manualRefreshPending,
+    syncStatusPending: pendingSourceSyncConflict !== null
+  });
   const syncNote = syncRunning ? " · syncing sources" : "";
   const freshnessLabel = data.fresh_at
     ? `Unibase current as of ${formatTimestamp(data.fresh_at)}`
@@ -2044,6 +2077,11 @@ function render(data) {
           <nav class="segments range-switch" aria-label="Range">
             ${rangeOptions.map((range) => `<button class="seg ${activeRange === range.value ? "active" : ""}" type="button" data-range="${range.value}" ${range.value === "custom" ? `id="custom-range-trigger" aria-haspopup="dialog" aria-expanded="${customRangeOpen}"` : ""}>${range.label}</button>`).join("")}
           </nav>
+          ${isWrappedAvailable(data) ? `
+            <button class="wrapped-trigger" id="wrapped-trigger" type="button" aria-haspopup="dialog"
+              ${wrappedSyncing ? 'disabled aria-busy="true" title="Waiting for database sync to finish…"' : `title="Open your ${WRAPPED_YEAR} Wrapped"`}>
+              <span aria-hidden="true">✦</span> ${WRAPPED_YEAR} Wrapped${wrappedSyncing ? " · Syncing…" : ""}
+            </button>` : ""}
           <button class="settings-trigger" id="settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="${settingsOpen}">${icon("settings")}<span>Settings</span></button>
         </div>
       </div>
@@ -2164,6 +2202,20 @@ function render(data) {
   });
 
   document.querySelector("#settings-trigger")?.addEventListener("click", openSettings);
+  document.querySelector("#wrapped-trigger")?.addEventListener("click", async () => {
+    if (wrappedSyncing) return;
+    const { openWrappedOverlay } = await import("./wrapped/overlay.js");
+    const trigger = document.querySelector("#wrapped-trigger");
+    if (!trigger || trigger.disabled) return;
+    openWrappedOverlay({
+      provider: currentData.provider,
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+      onPricingRefreshed: () => {
+        invalidateDashboardCaches();
+        void refresh({ background: true });
+      }
+    });
+  });
   document.querySelector("#source-refresh-trigger")?.addEventListener("click", () => {
     refreshSourceChanges().catch((error) => {
       console.error("[MeterMesh timing] manual source refresh failed", error);
@@ -2369,12 +2421,13 @@ function render(data) {
         });
         if (!response.ok) throw new Error(`Resync returned HTTP ${response.status}`);
         const payload = await response.json();
-        settingsData.unibase.current_operation = { kind: "resync", state: "queued", progress_current: 0, progress_total: 0 };
-        render(data);
+        const operation = { operation_id: payload.operation_id, kind: "resync", state: "queued", progress_current: 0, progress_total: 0 };
+        settingsData.unibase.current_operation = operation;
+        render({ ...currentData, operation });
         await pollOperation(payload.operation_id);
       } catch (error) {
         settingsError = error.message;
-        render(data);
+        render(currentData);
       }
     });
   }
@@ -2408,15 +2461,16 @@ function render(data) {
         });
         if (!response.ok) throw new Error(`Reset returned HTTP ${response.status}`);
         const payload = await response.json();
-        settingsData.unibase.current_operation = { kind: "reset", state: "queued", progress_current: 0, progress_total: 0 };
+        const operation = { operation_id: payload.operation_id, kind: "reset", state: "queued", progress_current: 0, progress_total: 0 };
+        settingsData.unibase.current_operation = operation;
         resetConfirmOpen = false;
         resetConfirmation = "";
-        render(data);
+        render({ ...currentData, operation });
         await pollOperation(payload.operation_id);
       } catch (error) {
         settingsError = error.message;
         resetConfirmOpen = false;
-        render(data);
+        render(currentData);
       }
     });
   }
@@ -2567,7 +2621,11 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
   cancelDiagnosticsRequest();
   try {
     const cached = usageCache.get(buildQuery(activeRange));
-    if (cached && Number(cached.generation ?? 0) >= Number(currentData?.generation ?? 0)) render(cached);
+    if (cached && Number(cached.generation ?? 0) >= Number(currentData?.generation ?? 0)) {
+      const { sync = cached.sync, operation = cached.operation } = currentData ?? {};
+      render({ ...cached, sync, operation });
+    }
+    const conflictBeforeLoad = pendingSourceSyncConflict;
     const data = await load(activeRange, startupAttempt > 0);
     diagnosticsCache.delete(diagnosticsKey(data));
     diagnosticsErrors.delete(diagnosticsKey(data));
@@ -2587,7 +2645,12 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
       chartEndDate = data.chart.range_end || chartEndDate;
     }
     saveActiveChartState();
-    render(data);
+    // A response to an earlier request cannot resolve a newer conflict.
+    if (conflictBeforeLoad && conflictBeforeLoad === pendingSourceSyncConflict && data.sync && Object.hasOwn(data, "operation")) {
+      pendingSourceSyncConflict = null;
+    }
+    // Older usage responses can omit operation; an explicit null clears the last known status.
+    render({ operation: currentData?.operation, ...data });
   } catch (error) {
     if (error.name === "AbortError") return;
     const transient = error instanceof TypeError || (error.status >= 500 && error.status < 600);

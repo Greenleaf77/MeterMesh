@@ -1,3 +1,5 @@
+@import "./wrapped/wrapped.css";
+
 :root {
   color-scheme: dark;
   --void: #08080a;
