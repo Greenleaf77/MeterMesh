@@ -19,6 +19,7 @@ from dashboard_api import (
     normalize_provider,
     resolve_timezone,
 )
+from host_snapshots import open_federated_connection
 from unibase import PROVIDERS, Unibase, load_non_working_weekdays
 
 
@@ -344,7 +345,7 @@ def _twin(timezone: ZoneInfo, timestamp: int) -> tuple[dict | None, float]:
 
 
 def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
-    sessions: dict[tuple[str, str], Session] = {}
+    sessions: dict[tuple[str, str, str], Session] = {}
     groups: dict[tuple[dt.date, str, str], DailyModel] = {}
     hour_counts = [0] * 24
     hour_tokens = [0] * 24
@@ -354,9 +355,9 @@ def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
     heaviest = None
     heaviest_tokens = -1
 
-    # The cursor is ordered by (timestamp, id); all activity is the union of
+    # The cursor is ordered by (timestamp, host, id); all activity is the union of
     # 600-second trailing windows, including a request immediately before Jan 1.
-    for timestamp, provider, stream, model, fresh, read, write, write_1h, output, reasoning, cost in rows:
+    for host, timestamp, provider, stream, model, fresh, read, write, write_1h, output, reasoning, cost in rows:
         stop = min(timestamp + ACTIVITY_IDLE_TIMEOUT_SECONDS, end)
         if stop <= start:
             continue
@@ -366,7 +367,7 @@ def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
             interval_start = timestamp
         interval_end = stop
 
-        session_key = (provider, stream)
+        session_key = (host, provider, stream)
         session = sessions.get(session_key)
         if session is None:
             session = sessions[session_key] = Session(end=start)
@@ -563,7 +564,7 @@ def _aggregate(
         }
 
     marathon = max(
-        ((source, session) for (source, _), session in sessions.items() if session.requests),
+        ((source, session) for (_, source, _), session in sessions.items() if session.requests),
         key=lambda entry: (entry[1].active_seconds, -entry[1].first), default=None,
     )
     longest_session = None
@@ -655,6 +656,10 @@ def _aggregate(
 def load_wrapped_usage(
     unibase_path: Path, year: int = 2026, provider: str = "all", timezone_name: str = "UTC", *,
     pricing: dict | None = None,
+    host: str = "all",
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+    local_host_id: str | None = None,
+    local_display_name: str | None = None,
 ) -> dict:
     if not 2020 <= year <= 2100:
         raise ValueError("Wrapped year must be between 2020 and 2100")
@@ -667,11 +672,19 @@ def load_wrapped_usage(
     start = local_midnight(dt.date(year, 1, 1), timezone)
     end = local_midnight(dt.date(year + 1, 1, 1), timezone)
 
-    with database.connect(readonly=True) as conn:
+    with open_federated_connection(
+        database.path,
+        host=host,
+        sync_dirs=sync_dirs,
+        local_host_id=local_host_id,
+        local_display_name=local_display_name,
+    ) as ctx:
+        conn = ctx.conn
         conn.execute("begin")
-        settings = dict(conn.execute("select * from app_settings where id = 1").fetchone())
+        settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
         key = (
-            database.path, settings["generation"], settings["revision"], year, provider, timezone.key,
+            database.path, settings["generation"], settings["revision"], year, provider, ctx.host,
+            ctx.version_fingerprint, timezone.key,
             anchor_day.isoformat(), pricing["loaded_at"], pricing["source"], pricing["error"],
             pricing.get("catalog_version"),
         )
@@ -689,14 +702,20 @@ def load_wrapped_usage(
             where += " and failed = 0"
         conn.row_factory = None
         rows = conn.execute(
-            "select occurred_at, provider, stream_key, model, input_tokens, cache_read_tokens, cache_write_tokens, "
-            "cache_write_1h_tokens, output_tokens, reasoning_tokens, case when cost_kind = 'recorded' then cost_usd end "
-            "from active_events" + where + " order by occurred_at, canonical_event_id",
-            params,
+            ctx.cte_sql
+            + "select host, occurred_at, provider, stream_key, model, input_tokens, cache_read_tokens, "
+            "cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, "
+            "case when cost_kind = 'recorded' then cost_usd end "
+            "from unified_active_events" + where + " order by occurred_at, host, canonical_event_id",
+            [*ctx.cte_params, *params],
         )
         scan = _scan(rows, timezone, start, end)
+        resolved_host = ctx.host
+        public_hosts = ctx.public_hosts()
 
     payload = _aggregate(scan, year, anchor_day, provider, timezone, settings, pricing)
+    payload["meta"]["host"] = resolved_host
+    payload["meta"]["hosts"] = public_hosts
     if cacheable:
         with RESPONSE_CACHE_LOCK:
             RESPONSE_CACHE[key] = payload

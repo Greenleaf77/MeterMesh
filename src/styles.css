@@ -253,6 +253,22 @@ h2 {
   white-space: nowrap;
 }
 
+.segments.host-switch {
+  max-width: 100%;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.segments.host-switch::-webkit-scrollbar {
+  display: none;
+}
+
+.host-option {
+  flex: none;
+  white-space: nowrap;
+}
+
 .seg {
   min-height: 30px;
   padding: 6px 10px;

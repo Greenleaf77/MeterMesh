@@ -71,7 +71,7 @@ function dashboard({
      let dashboardExportController = null, exportMenuOpen = false;
     let sourceSyncPollTimer = null;
     let currentData = data && withTotals(data);
-     let activeProvider = provider, activeTableView = view, activeRange = "30d", activeChartRange = "30d";
+     let activeProvider = provider, activeHost = "all", activeTableView = view, activeRange = "30d", activeChartRange = "30d";
      let activeVisualization = "heatmap", cacheMode = "all", workdaysOnly = false;
     let customRangePending, customRangeOpen, chartCustomRangePending, chartCustomRangeOpen;
     let usageController = null, usageLoadTimer = null;
@@ -137,8 +137,8 @@ function dashboard({
   ` + [
     "invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "renderCurrentData", "openSettings",
      "refreshSourceChanges", "scheduleSourceSyncPoll", "dailySeries", "tokenSeries", "render", "load", "refresh",
-      "buildQuery", "syncUrl", "selectProvider", "resetUsageTablePages",
-      "abortDashboardExport", "exportCardAttributes", "exportPngButton"
+     "buildQuery", "syncUrl", "selectProvider", "selectHost", "normalizeHost", "resetUsageTablePages",
+     "abortDashboardExport", "exportCardAttributes", "exportPngButton"
   ]
     .map(productionFunction).join("\n"), context);
 
