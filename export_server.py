@@ -22,6 +22,7 @@ import collections
 import contextlib
 import dataclasses
 import datetime as dt
+import email.parser
 import gzip
 import hashlib
 import hmac
@@ -110,18 +111,39 @@ class CachedExportSnapshot:
         }
 
 
-def is_loopback_bind_host(host: str) -> bool:
+ALLOWED_PLAINTEXT_LOOPBACKS = frozenset({
+    ipaddress.IPv4Address("127.0.0.1"),
+    ipaddress.IPv6Address("::1"),
+})
+
+
+def canonical_plaintext_loopback(host: str) -> str | None:
+    """Return canonical '127.0.0.1' or '::1' if host is one of the two approved loopback literals."""
     cleaned = str(host or "").strip()
     if not cleaned:
-        return False
-    if cleaned.lower() == "localhost":
-        return True
+        return None
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     try:
-        return ipaddress.ip_address(cleaned).is_loopback
+        addr = ipaddress.ip_address(cleaned)
     except ValueError:
-        return False
+        return None
+    if addr in ALLOWED_PLAINTEXT_LOOPBACKS:
+        return str(addr)
+    return None
+
+
+def is_loopback_bind_host(host: str) -> bool:
+    return canonical_plaintext_loopback(host) is not None
+
+
+def canonical_bind_host(host: str) -> str:
+    cleaned = str(host or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    with contextlib.suppress(ValueError):
+        return str(ipaddress.ip_address(cleaned))
+    return cleaned
 
 
 def validate_bind_and_tls(
@@ -146,23 +168,23 @@ def validate_bind_and_tls(
     loopback = is_loopback_bind_host(host)
     if behind_tls_proxy and not loopback:
         raise ExportConfigError(
-            "--behind-tls-proxy strictly requires binding to a loopback address (127.0.0.1 or ::1)"
+            "--behind-tls-proxy strictly requires binding to 127.0.0.1 or ::1"
         )
     if not use_tls and not loopback:
         raise ExportConfigError(
-            "Plaintext HTTP export only binds to loopback (127.0.0.1 / ::1); "
-            "use --tls-cert/--tls-key for non-loopback interfaces or --behind-tls-proxy on loopback"
+            "Plaintext HTTP export only binds to 127.0.0.1 or ::1; "
+            "use --tls-cert/--tls-key for non-loopback interfaces or --behind-tls-proxy on 127.0.0.1 / ::1"
         )
 
     is_ipv6 = False
-    bare_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    bare_host = canonical_bind_host(host)
     with contextlib.suppress(ValueError):
         is_ipv6 = isinstance(ipaddress.ip_address(bare_host), ipaddress.IPv6Address)
     return use_tls, is_ipv6
 
 
 def read_private_secret_file(path: Path, *, label: str = "Token file") -> str:
-    """Read a secret from an owner-only (0600) non-symlink regular file."""
+    """Read a secret from an owner-only (0600 or 0400) non-symlink regular file."""
     expanded = Path(path).expanduser()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -173,8 +195,8 @@ def read_private_secret_file(path: Path, *, label: str = "Token file") -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ExportConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and (st.st_mode & 0o077) != 0:
-            raise ExportConfigError(f"{label} must have owner-only permissions (0600)")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & ~0o600) != 0:
+            raise ExportConfigError(f"{label} must have exact owner-only non-executable permissions (0600)")
         if st.st_size > 16 * 1024:
             raise ExportConfigError(f"{label} is unexpectedly large")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
@@ -216,8 +238,8 @@ def load_export_token(
         raise ExportConfigError(
             f"Export bearer token must be at least {MIN_BEARER_TOKEN_LEN} characters long"
         )
-    if any(ch.isspace() for ch in token):
-        raise ExportConfigError("Export bearer token must not contain whitespace")
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token):
+        raise ExportConfigError("Export bearer token must consist of printable ASCII characters without whitespace")
     return token
 
 
@@ -265,7 +287,7 @@ def _export_flock(lock_path: Path, *, blocking: bool = False):
 
 
 def _read_unibase_generation(unibase_path: Path) -> int | None:
-    """Read main Unibase generation read-only without blocking writers or creating files."""
+    """Read main Unibase generation read-only from app_settings without blocking writers."""
     if not unibase_path.is_file():
         return None
     uri = unibase_path.resolve().as_uri() + "?mode=ro"
@@ -273,7 +295,7 @@ def _read_unibase_generation(unibase_path: Path) -> int | None:
         with sqlite3.connect(uri, uri=True, timeout=5, factory=ClosingConnection) as conn:
             conn.execute("pragma query_only = on")
             conn.execute("pragma busy_timeout = 5000")
-            row = conn.execute("select generation, state from settings where id = 1").fetchone()
+            row = conn.execute("select generation, state from app_settings where id = 1").fetchone()
             if row is None:
                 return None
             if str(row[1] or "") == "reset_empty":
@@ -488,14 +510,19 @@ class ExportCacheManager:
                         self.unibase_path, cli_value=self.host_id, require_persist=True
                     )
                     resolved_display_name = resolve_local_display_name(cli_value=self.display_name)
-                    export_host_snapshot(
+                    export_meta = export_host_snapshot(
                         self.unibase_path,
                         staged_path,
                         host_id=resolved_host_id,
                         display_name=resolved_display_name,
                     )
-                    post_generation = _read_unibase_generation(self.unibase_path) or generation
-                    self._promote_staged_export(staged_path, generation=post_generation)
+                    snapshot_generation = export_meta.get("source_generation")
+                    resolved_gen = (
+                        int(snapshot_generation)
+                        if isinstance(snapshot_generation, int)
+                        else generation
+                    )
+                    self._promote_staged_export(staged_path, generation=resolved_gen)
                     self._last_build_monotonic = time.monotonic()
                     return True
                 except Exception as exc:  # noqa: BLE001
@@ -654,6 +681,10 @@ def _accepts_gzip(accept_encoding: str | None) -> bool:
     return False
 
 
+class _HeaderLimitExceeded(Exception):
+    """Raised during streaming header parsing when header count or bytes exceed limits."""
+
+
 class ExportHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -666,17 +697,47 @@ class ExportHTTPServer(ThreadingHTTPServer):
         cache_manager: ExportCacheManager,
         bearer_token: str,
         max_concurrent_downloads: int = DEFAULT_MAX_CONCURRENT_DOWNLOADS,
+        max_connections: int | None = None,
         is_ipv6: bool = False,
         tls_context: ssl.SSLContext | None = None,
     ) -> None:
         self.address_family = socket.AF_INET6 if is_ipv6 else socket.AF_INET
         self.cache_manager = cache_manager
         self.bearer_token = bearer_token
-        self.download_semaphore = threading.BoundedSemaphore(max(1, int(max_concurrent_downloads)))
+        dl_cap = max(1, int(max_concurrent_downloads))
+        self.download_semaphore = threading.BoundedSemaphore(dl_cap)
+        conn_cap = max(dl_cap * 4, 16) if max_connections is None else max(1, int(max_connections))
+        self.connection_semaphore = threading.BoundedSemaphore(conn_cap)
         self.auth_tracker = _AuthFailureTracker()
+        # Keep TLS handshake off the accept thread; perform wrap_socket per worker with a timeout.
+        self.tls_context = tls_context
         super().__init__(server_address, handler_class)
-        if tls_context is not None:
-            self.socket = tls_context.wrap_socket(self.socket, server_side=True)
+
+    def process_request(self, request, client_address) -> None:
+        if not self.connection_semaphore.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_semaphore.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        wrapped = request
+        try:
+            wrapped.settimeout(CLIENT_SOCKET_TIMEOUT)
+            if self.tls_context is not None:
+                try:
+                    wrapped = self.tls_context.wrap_socket(wrapped, server_side=True)
+                except (ssl.SSLError, TimeoutError, OSError):
+                    return
+            self.finish_request(wrapped, client_address)
+        except Exception:
+            self.handle_error(wrapped, client_address)
+        finally:
+            self.shutdown_request(wrapped)
+            self.connection_semaphore.release()
 
 
 class ExportRequestHandler(BaseHTTPRequestHandler):
@@ -687,6 +748,111 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+
+    def _read_bounded_headers(self) -> email.message.Message:
+        raw_lines: list[bytes] = []
+        total_bytes = 0
+        header_count = 0
+        while True:
+            remaining = (MAX_REQUEST_HEADERS_BYTES - total_bytes) + 2
+            if remaining <= 0:
+                raise _HeaderLimitExceeded("Request headers too large")
+            line = self.rfile.readline(remaining)
+            if not line:
+                break
+            total_bytes += len(line)
+            if total_bytes > MAX_REQUEST_HEADERS_BYTES:
+                raise _HeaderLimitExceeded("Request headers too large")
+            if line in (b"\r\n", b"\n"):
+                break
+            header_count += 1
+            if header_count > MAX_REQUEST_HEADERS:
+                raise _HeaderLimitExceeded("Too many request headers")
+            raw_lines.append(line)
+        header_blob = b"".join(raw_lines).decode("iso-8859-1")
+        return email.parser.Parser(_class=self.MessageClass).parsestr(header_blob)
+
+    def parse_request(self) -> bool:
+        self.command = None  # type: ignore[assignment]
+        self.request_version = version = self.default_request_version
+        self.close_connection = True
+        requestline = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n")
+        self.requestline = requestline
+        words = requestline.split()
+        if len(words) == 0:
+            return False
+        if len(words) >= 3:
+            version = words[-1]
+            try:
+                if not version.startswith("HTTP/"):
+                    raise ValueError
+                base_version_number = version.split("/", 1)[1]
+                version_number = base_version_number.split(".")
+                if len(version_number) != 2:
+                    raise ValueError
+                if any(not part.isdigit() for part in version_number):
+                    raise ValueError
+                version_tuple = (int(version_number[0]), int(version_number[1]))
+            except (ValueError, IndexError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad request version"})
+                return False
+            if version_tuple >= (1, 1):
+                self.close_connection = False
+            if version_tuple >= (2, 0):
+                self._send_json(HTTPStatus.HTTP_VERSION_NOT_SUPPORTED, {"error": "Unsupported HTTP version"})
+                return False
+            self.request_version = version
+
+        if not 2 <= len(words) <= 3:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad request syntax"})
+            return False
+
+        self.command, self.path = words[0], words[1]
+        if len(self.path.encode("utf-8", errors="replace")) > MAX_REQUEST_LINE_BYTES:
+            self._send_json(HTTPStatus.REQUEST_URI_TOO_LONG, {"error": "Request URI too long"})
+            return False
+
+        try:
+            self.headers = self._read_bounded_headers()
+        except _HeaderLimitExceeded as exc:
+            self._send_json(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, {"error": str(exc)})
+            return False
+
+        conntype = (self.headers.get("Connection") or "").lower()
+        if conntype == "close":
+            self.close_connection = True
+        elif conntype == "keep-alive" and self.protocol_version >= "HTTP/1.1":
+            self.close_connection = False
+        return True
+
+    def handle_one_request(self) -> None:
+        try:
+            self.raw_requestline = self.rfile.readline(MAX_REQUEST_LINE_BYTES + 2)
+            if len(self.raw_requestline) > MAX_REQUEST_LINE_BYTES:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.close_connection = True
+                self._send_json(HTTPStatus.REQUEST_URI_TOO_LONG, {"error": "Request line too long"})
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                self.close_connection = True
+                return
+            if self.command == "GET":
+                self.do_GET()
+            elif self.command == "HEAD":
+                self.do_HEAD()
+            else:
+                self.close_connection = True
+                self._method_not_allowed()
+            self.wfile.flush()
+        except TimeoutError:
+            self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+            self.close_connection = True
 
     def _send_json(
         self,
@@ -710,17 +876,35 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                 self.wfile.write(body)
 
-    def _validate_request_limits(self) -> bool:
-        if len(self.path.encode("utf-8", errors="replace")) > MAX_REQUEST_LINE_BYTES:
-            self._send_json(HTTPStatus.REQUEST_URI_TOO_LONG, {"error": "Request URI too long"})
+    def _reject_request_body(self, *, head_only: bool = False) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Request body is not permitted"},
+                head_only=head_only,
+            )
             return False
-        if len(self.headers) > MAX_REQUEST_HEADERS:
-            self._send_json(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, {"error": "Too many request headers"})
-            return False
-        total_header_bytes = sum(len(k) + len(v) + 4 for k, v in self.headers.items())
-        if total_header_bytes > MAX_REQUEST_HEADERS_BYTES:
-            self._send_json(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, {"error": "Request headers too large"})
-            return False
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None:
+            try:
+                cl = int(raw_cl.strip())
+            except ValueError:
+                self.close_connection = True
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Invalid Content-Length header"},
+                    head_only=head_only,
+                )
+                return False
+            if cl != 0:
+                self.close_connection = True
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Request body is not permitted"},
+                    head_only=head_only,
+                )
+                return False
         return True
 
     def _authenticate(self, *, head_only: bool = False) -> bool:
@@ -752,7 +936,7 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _handle_read(self, *, head_only: bool) -> None:
-        if not self._validate_request_limits():
+        if not self._reject_request_body(head_only=head_only):
             return
         if not self._authenticate(head_only=head_only):
             return
@@ -884,12 +1068,15 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def log_message(self, format: str, *args: object) -> None:
-        # Never log Authorization headers, tokens, or raw query strings.
-        parsed_path = urlparse(getattr(self, "path", "") or "").path[:128]
+        # Never log Authorization headers, tokens, query strings, or arbitrary unknown paths.
+        parsed_path = urlparse(getattr(self, "path", "") or "").path
+        route_label = parsed_path if parsed_path in {"/api/export", "/api/export/meta"} else "<unknown>"
         method = getattr(self, "command", "-")
+        if method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}:
+            method = "OTHER"
         status = args[1] if len(args) > 1 else "-"
         print(
-            f"[MeterMesh export] {self.address_string()} {method} {parsed_path} {status}",
+            f"[MeterMesh export] {method} {route_label} {status}",
             flush=True,
         )
 
@@ -1072,12 +1259,12 @@ def main(argv: list[str] | None = None) -> None:
         cache_manager.rebuild_from_unibase(force=True)
     elif args.refresh_interval is None:
         print(
-            f"[MeterMesh export] Waiting for Unibase database at {unibase_path} "
+            "[MeterMesh export] Waiting for local Unibase database "
             "(or pass --refresh-interval for headless self-refresh)",
             flush=True,
         )
 
-    bind_host = args.host[1:-1] if args.host.startswith("[") and args.host.endswith("]") else args.host
+    bind_host = canonical_bind_host(args.host)
     server = ExportHTTPServer(
         (bind_host, args.port),
         ExportRequestHandler,
@@ -1096,11 +1283,8 @@ def main(argv: list[str] | None = None) -> None:
         refresh_interval=args.refresh_interval,
     )
 
-    scheme = "https" if use_tls else "http"
-    display_host = f"[{bind_host}]" if is_ipv6 else bind_host
     mode_note = "direct TLS" if use_tls else ("behind TLS proxy (loopback)" if args.behind_tls_proxy else "loopback")
-    print(f"MeterMesh Export Server: {scheme}://{display_host}:{args.port} ({mode_note})", flush=True)
-    print(f"Unibase: {unibase_path}", flush=True)
+    print(f"MeterMesh Export Server listening on port {args.port} ({mode_note})", flush=True)
     if args.refresh_interval is not None:
         print(f"Headless refresh interval: {args.refresh_interval:g}s", flush=True)
 

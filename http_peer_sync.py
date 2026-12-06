@@ -124,6 +124,12 @@ def resolve_peers_file(
     return default_peers_file(unibase_path), False
 
 
+ALLOWED_PLAINTEXT_LOOPBACKS = frozenset({
+    ipaddress.IPv4Address("127.0.0.1"),
+    ipaddress.IPv6Address("::1"),
+})
+
+
 def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
     """Validate a peer base URL against MeterMesh's strict TLS/loopback policy.
 
@@ -134,7 +140,10 @@ def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
     text = raw_url.strip()
     if len(text) > 512 or any(ch.isspace() for ch in text):
         raise PeerConfigError("Peer url format is invalid")
-    parsed = urlsplit(text)
+    try:
+        parsed = urlsplit(text)
+    except ValueError as exc:
+        raise PeerConfigError("Peer url format is invalid") from exc
     scheme = (parsed.scheme or "").lower()
     if scheme not in {"https", "http"}:
         raise PeerConfigError("Peer url must use https:// (or loopback http://127.0.0.1 / http://[::1])")
@@ -156,23 +165,24 @@ def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
         raise PeerConfigError("Peer url port is out of range")
 
     if scheme == "http":
-        # Strictly allow literal loopback IPs only (127.0.0.1 / ::1) to avoid
+        # Strictly allow only canonical loopback IPs (127.0.0.1 / ::1) to avoid
         # plaintext over non-loopback networks and DNS-rebinding edge cases.
         try:
             addr = ipaddress.ip_address(hostname)
         except ValueError as exc:
             raise PeerConfigError(
-                "Plaintext http:// peers are only permitted on literal loopback IPs (127.0.0.1 or [::1])"
+                "Plaintext http:// peers are only permitted on 127.0.0.1 or [::1]"
             ) from exc
-        if not addr.is_loopback:
+        if addr not in ALLOWED_PLAINTEXT_LOOPBACKS:
             raise PeerConfigError(
-                "Plaintext http:// peers are forbidden for non-loopback hosts; use https:// or ssh -L loopback"
+                "Plaintext http:// peers are forbidden except on 127.0.0.1 or [::1]; use https:// or ssh -L"
             )
+        hostname = str(addr)
     return scheme, hostname, resolved_port
 
 
 def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
-    """Atomically open and read a regular non-symlink owner-only (0600) file."""
+    """Atomically open and read a regular non-symlink owner-only (0600 or 0400) file."""
     expanded = Path(path).expanduser()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -183,8 +193,8 @@ def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PeerConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and (st.st_mode & 0o077) != 0:
-            raise PeerConfigError(f"{label} must have owner-only permissions (0600)")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & ~0o600) != 0:
+            raise PeerConfigError(f"{label} must have exact owner-only non-executable permissions (0600)")
         if st.st_size > max_bytes:
             raise PeerConfigError(f"{label} exceeds maximum allowed size")
         with os.fdopen(fd, "rb") as handle:
@@ -220,8 +230,8 @@ def _resolve_peer_token(
         raise PeerConfigError("Peer bearer token is empty or unset")
     if len(token) < MIN_BEARER_TOKEN_LEN:
         raise PeerConfigError(f"Peer bearer token must be at least {MIN_BEARER_TOKEN_LEN} characters")
-    if any(ch.isspace() for ch in token):
-        raise PeerConfigError("Peer bearer token must not contain whitespace")
+    if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in token):
+        raise PeerConfigError("Peer bearer token must consist of printable ASCII characters without whitespace")
     return token
 
 
@@ -475,6 +485,7 @@ def pull_peer_snapshot(
     connect_read_timeout: float = DEFAULT_CONNECT_READ_TIMEOUT,
     total_deadline: float = DEFAULT_TOTAL_PULL_DEADLINE,
     environ: dict[str, str] | None = None,
+    pre_publish_check=None,
 ) -> PeerPullOutcome:
     """Download, validate, pin, and atomically publish a single remote peer snapshot.
 
@@ -509,35 +520,95 @@ def pull_peer_snapshot(
         "Accept-Encoding": "gzip",
         "User-Agent": f"MeterMesh/{APP_VERSION}",
     }
+    sent_etag: str | None = None
     if existing is not None and existing.sha256 and existing.transport == "http":
-        headers["If-None-Match"] = f'"{existing.sha256}"'
+        sent_etag = existing.sha256
+        headers["If-None-Match"] = f'"{sent_etag}"'
 
-    deadline_mono = time.monotonic() + max(5.0, float(total_deadline))
+    effective_deadline = max(0.25, float(total_deadline))
+    deadline_mono = time.monotonic() + effective_deadline
     conn: http.client.HTTPConnection | None = None
+    active_sock: socket.socket | None = None
     staged_path: Path | None = None
+    timed_out_event = threading.Event()
+    abort_lock = threading.Lock()
+
+    def _remaining_timeout() -> float:
+        remaining = deadline_mono - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Total pull deadline exceeded")
+        return min(max(0.05, float(connect_read_timeout)), remaining)
+
+    def _apply_socket_timeout() -> None:
+        rem = _remaining_timeout()
+        with abort_lock:
+            sock = active_sock or (conn.sock if conn is not None else None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(rem)
+
+    def _abort_on_deadline() -> None:
+        timed_out_event.set()
+        with abort_lock:
+            sock = active_sock or (conn.sock if conn is not None else None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    deadline_timer = threading.Timer(effective_deadline, _abort_on_deadline)
+    deadline_timer.daemon = True
+    deadline_timer.start()
 
     try:
+        initial_timeout = _remaining_timeout()
         if peer.scheme == "https":
-            conn = http.client.HTTPSConnection(
+            next_conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                 peer.connect_host,
                 peer.port,
-                timeout=connect_read_timeout,
+                timeout=initial_timeout,
                 context=ssl_context,
             )
         else:
-            conn = http.client.HTTPConnection(
+            next_conn = http.client.HTTPConnection(
                 peer.connect_host,
                 peer.port,
-                timeout=connect_read_timeout,
+                timeout=initial_timeout,
             )
+        with abort_lock:
+            conn = next_conn
 
+        conn.connect()
+        with abort_lock:
+            active_sock = conn.sock
+        _apply_socket_timeout()
         conn.request("GET", "/api/export", headers=headers)
+        _apply_socket_timeout()
         resp = conn.getresponse()
         status = int(resp.status)
 
         if status == 304:
-            resp.read()
-            return PeerPullOutcome(status="not_modified", version=existing.version if existing else None)
+            _apply_socket_timeout()
+            resp.read(1024)
+            if not sent_etag:
+                return PeerPullOutcome(
+                    status="error",
+                    error_code="unexpected_not_modified",
+                    error_message="Remote peer returned 304 Not Modified without a matching cached snapshot",
+                )
+            current_cached = read_cached_remote_host(unibase_path, peer.host_id)
+            if (
+                current_cached is None
+                or current_cached.transport != "http"
+                or current_cached.sha256 != sent_etag
+            ):
+                return PeerPullOutcome(
+                    status="error",
+                    error_code="unexpected_not_modified",
+                    error_message="Cached HTTP snapshot is missing or changed during conditional check",
+                )
+            return PeerPullOutcome(status="not_modified", version=current_cached.version)
 
         if 300 <= status < 400:
             return PeerPullOutcome(
@@ -583,6 +654,7 @@ def pull_peer_snapshot(
             )
         is_gzip = encoding == "gzip"
 
+        declared_len: int | None = None
         raw_cl = resp.getheader("Content-Length")
         if raw_cl is not None:
             try:
@@ -622,14 +694,15 @@ def pull_peer_snapshot(
         dst_fd = os.open(staged_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(dst_fd, "wb") as writer:
             while True:
-                if time.monotonic() > deadline_mono:
-                    return PeerPullOutcome(
-                        status="error",
-                        error_code="timeout",
-                        error_message="Timed out while downloading snapshot from remote peer",
-                    )
-                chunk = resp.read(STREAM_CHUNK_BYTES)
+                _apply_socket_timeout()
+                chunk = resp.read1(STREAM_CHUNK_BYTES)
                 if not chunk:
+                    if timed_out_event.is_set() or time.monotonic() >= deadline_mono:
+                        return PeerPullOutcome(
+                            status="error",
+                            error_code="timeout",
+                            error_message="Timed out while downloading snapshot from remote peer",
+                        )
                     break
                 wire_bytes += len(chunk)
                 if wire_bytes > max_bytes:
@@ -669,6 +742,13 @@ def pull_peer_snapshot(
                     hasher.update(chunk)
                     writer.write(chunk)
 
+            if declared_len is not None and wire_bytes != declared_len:
+                return PeerPullOutcome(
+                    status="error",
+                    error_code="incomplete_transfer",
+                    error_message="Remote snapshot download ended before declared Content-Length",
+                )
+
             if decomp is not None:
                 try:
                     tail = decomp.flush()
@@ -678,11 +758,11 @@ def pull_peer_snapshot(
                         error_code="corrupt_stream",
                         error_message="Remote peer gzip stream ended unexpectedly",
                     )
-                if not decomp.eof:
+                if not decomp.eof or decomp.unused_data:
                     return PeerPullOutcome(
                         status="error",
                         error_code="corrupt_stream",
-                        error_message="Remote peer gzip stream was truncated",
+                        error_message="Remote peer gzip stream was truncated or contained trailing data",
                     )
                 if tail:
                     uncompressed_bytes += len(tail)
@@ -730,15 +810,23 @@ def pull_peer_snapshot(
                 error_message="Remote snapshot host_id does not match peer configuration",
             )
 
-        published = publish_staged_snapshot(
-            unibase_path,
-            staged_path,
-            validated,
-            computed_sha,
-            transport="http",
-            local_host_id=resolved_local_id,
-        )
-        staged_path = None  # consumed or unlinked by publish_staged_snapshot
+        try:
+            published = publish_staged_snapshot(
+                unibase_path,
+                staged_path,
+                validated,
+                computed_sha,
+                transport="http",
+                local_host_id=resolved_local_id,
+                pre_publish_check=pre_publish_check,
+            )
+            staged_path = None  # consumed or unlinked by publish_staged_snapshot
+        except SnapshotValidationError as exc:
+            return PeerPullOutcome(
+                status="error",
+                error_code="validation_failed",
+                error_message=sanitize_error(exc) or "Could not publish remote snapshot",
+            )
         if published is None:
             return PeerPullOutcome(status="skipped_ignored")
         return PeerPullOutcome(status="updated", version=published.version)
@@ -750,6 +838,12 @@ def pull_peer_snapshot(
             error_message="TLS certificate verification failed for remote peer",
         )
     except ssl.SSLError:
+        if timed_out_event.is_set() or time.monotonic() >= deadline_mono:
+            return PeerPullOutcome(
+                status="error",
+                error_code="timeout",
+                error_message="Connection to remote peer timed out",
+            )
         return PeerPullOutcome(
             status="error",
             error_code="tls_error",
@@ -762,15 +856,36 @@ def pull_peer_snapshot(
             error_message="Connection to remote peer timed out",
         )
     except (OSError, http.client.HTTPException):
+        if timed_out_event.is_set() or time.monotonic() >= deadline_mono:
+            return PeerPullOutcome(
+                status="error",
+                error_code="timeout",
+                error_message="Connection to remote peer timed out",
+            )
         return PeerPullOutcome(
             status="error",
             error_code="connection_failed",
             error_message="Could not reach remote peer",
         )
+    except Exception:  # noqa: BLE001
+        return PeerPullOutcome(
+            status="error",
+            error_code="pull_failed",
+            error_message="Remote peer sync failed",
+        )
     finally:
-        if conn is not None:
+        deadline_timer.cancel()
+        with abort_lock:
+            active_conn = conn
+            sock = active_sock
+            conn = None
+            active_sock = None
+        if active_conn is not None:
             with contextlib.suppress(Exception):
-                conn.close()
+                active_conn.close()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
         if staged_path is not None and staged_path.exists():
             with contextlib.suppress(OSError):
                 staged_path.unlink()
@@ -803,24 +918,35 @@ class PeerSyncManager:
         self._peers: dict[str, PeerEndpointConfig] = {}
         self._states: dict[str, PeerRuntimeState] = {}
         self._config_issues: list[dict[str, object]] = []
-        self._config_sig: tuple[bool, int, int, int] | None = None
+        self._config_sig: tuple[bool, int, int, int, int, int, int, int] | None = None
         self._in_flight: set[str] = set()
         self._pending_rerun: set[str] = set()
+        self._initial_pull_done: set[str] = set()
         self._configured = False
         self._max_workers = max(1, int(max_workers))
         self._executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._stop_event = threading.Event()
         self._scheduler_started = False
+        self._scheduler_tick_seconds = SCHEDULER_TICK_SECONDS
 
     def reload_config(self, *, force: bool = False) -> bool:
-        """Reload peers.json if modified (or force=True). Returns True if peer sync is active."""
+        """Reload peers.json if modified/chmodded/chowned (or force=True). Returns True if active."""
         try:
             st = os.lstat(self.peers_file)
             exists = True
-            sig = (True, st.st_mtime_ns, st.st_size, st.st_ino)
+            sig = (
+                True,
+                st.st_mtime_ns,
+                st.st_ctime_ns,
+                st.st_size,
+                st.st_ino,
+                st.st_mode,
+                st.st_uid,
+                st.st_gid,
+            )
         except OSError:
             exists = False
-            sig = (False, 0, 0, 0)
+            sig = (False, 0, 0, 0, 0, 0, 0, 0)
 
         with self._lock:
             if not force and self._config_sig == sig:
@@ -831,6 +957,7 @@ class PeerSyncManager:
                 self._config_sig = sig
                 self._peers.clear()
                 self._states.clear()
+                self._initial_pull_done.clear()
                 if self.explicit_peers_file:
                     self._configured = True
                     self._config_issues = [{
@@ -857,6 +984,7 @@ class PeerSyncManager:
             for host_id in list(self._states):
                 if host_id not in new_peers:
                     self._states.pop(host_id, None)
+                    self._initial_pull_done.discard(host_id)
             for host_id, peer in new_peers.items():
                 existing_state = self._states.get(host_id)
                 if existing_state is None:
@@ -871,6 +999,31 @@ class PeerSyncManager:
                     existing_state.enabled = peer.enabled
             return self._configured
 
+    def is_peer_sync_pending(self, host_scope: str) -> bool:
+        """Return True while the initial HTTP pull for host_scope has not finished yet.
+
+        Sample BEFORE open_federated_connection() so a first pull completing mid-read
+        can never return host='all' with peer_sync_pending=False for a bookmarked peer.
+        """
+        if host_scope in {"", "local"}:
+            return False
+        with self._lock:
+            if not self._configured:
+                return False
+            if host_scope == "all":
+                return any(
+                    peer.enabled and (h_id in self._in_flight or h_id not in self._initial_pull_done)
+                    for h_id, peer in self._peers.items()
+                )
+            peer = self._peers.get(host_scope)
+            if peer is None or not peer.enabled:
+                return False
+            if host_scope in self._in_flight:
+                return True
+            if host_scope in self._initial_pull_done:
+                return False
+        return not is_host_ignored(self.unibase_path, host_scope)
+
     def configured_enabled_host_ids(self) -> frozenset[str]:
         """Return enabled, non-forgotten HTTP peer host_ids (for inbox coexistence checks)."""
         with self._lock:
@@ -884,11 +1037,29 @@ class PeerSyncManager:
                 return False
             return bool(peer.enabled) if enabled_only else True
 
+    def _ensure_scheduler_thread(self, *, tick_seconds: float | None = None) -> bool:
+        with self._lock:
+            if self._scheduler_started or self._stop_event.is_set():
+                return False
+            self._scheduler_started = True
+            if tick_seconds is not None:
+                self._scheduler_tick_seconds = max(1.0, float(tick_seconds))
+            tick = self._scheduler_tick_seconds
+
+        def loop() -> None:
+            while not self._stop_event.wait(tick):
+                with contextlib.suppress(Exception):
+                    self.poll_due_peers()
+
+        threading.Thread(target=loop, name="metermesh-peer-scheduler", daemon=True).start()
+        return True
+
     def trigger_refresh(
         self,
         *,
         host_ids: set[str] | frozenset[str] | None = None,
         reload: bool = True,
+        start_scheduler_if_active: bool = False,
     ) -> list[str]:
         """Schedule immediate async pulls for enabled, non-forgotten peers.
 
@@ -903,6 +1074,9 @@ class PeerSyncManager:
                 peer for peer in self._peers.values()
                 if peer.enabled and (host_ids is None or peer.host_id in host_ids)
             ]
+
+        if start_scheduler_if_active:
+            self._ensure_scheduler_thread()
 
         triggered: list[str] = []
         for peer in target_peers:
@@ -940,92 +1114,106 @@ class PeerSyncManager:
                     state.syncing = False
 
     def _run_peer_pull(self, host_id: str) -> None:
-        while True:
-            with self._lock:
-                peer = self._peers.get(host_id)
-                state = self._states.get(host_id)
-            if peer is None or not peer.enabled or is_host_ignored(self.unibase_path, host_id):
+        try:
+            while True:
                 with self._lock:
-                    self._in_flight.discard(host_id)
-                    self._pending_rerun.discard(host_id)
+                    peer = self._peers.get(host_id)
+                    state = self._states.get(host_id)
+                if peer is None or not peer.enabled or is_host_ignored(self.unibase_path, host_id):
+                    with self._lock:
+                        self._in_flight.discard(host_id)
+                        self._pending_rerun.discard(host_id)
+                        self._initial_pull_done.add(host_id)
+                        if state is not None:
+                            state.syncing = False
+                    return
+
+                attempt_ts = utc_now()
+                with self._lock:
                     if state is not None:
-                        state.syncing = False
-                return
+                        state.syncing = True
+                        state.last_attempt_at = attempt_ts
 
-            attempt_ts = utc_now()
+                expected_peer = peer
+
+                def _still_authoritative() -> bool:
+                    with self._lock:
+                        current_peer = self._peers.get(host_id)
+                        return current_peer is not None and current_peer.enabled and current_peer == expected_peer
+
+                try:
+                    outcome = pull_peer_snapshot(
+                        self.unibase_path,
+                        peer,
+                        local_host_id=self.local_host_id,
+                        connect_read_timeout=self.connect_read_timeout,
+                        total_deadline=self.total_deadline,
+                        pre_publish_check=_still_authoritative,
+                    )
+                except Exception:  # noqa: BLE001
+                    outcome = PeerPullOutcome(
+                        status="error",
+                        error_code="pull_failed",
+                        error_message="Remote peer sync failed",
+                    )
+
+                now_mono = time.monotonic()
+                updated = False
+                with self._lock:
+                    self._initial_pull_done.add(host_id)
+                    state = self._states.get(host_id)
+                    if state is not None:
+                        if outcome.status in {"updated", "not_modified"}:
+                            state.last_success_at = utc_now()
+                            state.last_error_code = None
+                            state.last_error_message = None
+                            state.consecutive_failures = 0
+                            state.next_due_monotonic = now_mono + peer.poll_interval_seconds
+                            updated = outcome.status == "updated"
+                        elif outcome.status == "skipped_ignored":
+                            state.last_error_code = None
+                            state.last_error_message = None
+                            state.consecutive_failures = 0
+                            state.next_due_monotonic = now_mono + peer.poll_interval_seconds
+                        else:
+                            state.consecutive_failures += 1
+                            state.last_error_code = outcome.error_code or "pull_failed"
+                            state.last_error_message = outcome.error_message or "Remote peer sync failed"
+                            backoff = min(
+                                BACKOFF_MAX_SECONDS,
+                                BACKOFF_BASE_SECONDS * (2 ** (state.consecutive_failures - 1)),
+                            )
+                            state.next_due_monotonic = now_mono + max(backoff, min(peer.poll_interval_seconds, BACKOFF_MAX_SECONDS))
+
+                    should_rerun = host_id in self._pending_rerun
+                    if should_rerun:
+                        self._pending_rerun.discard(host_id)
+                    else:
+                        self._in_flight.discard(host_id)
+                        if state is not None:
+                            state.syncing = False
+
+                if updated and callable(self.on_snapshot_updated):
+                    with contextlib.suppress(Exception):
+                        self.on_snapshot_updated(host_id)
+
+                if not should_rerun:
+                    return
+        finally:
             with self._lock:
-                if state is not None:
-                    state.syncing = True
-                    state.last_attempt_at = attempt_ts
-
-            outcome = pull_peer_snapshot(
-                self.unibase_path,
-                peer,
-                local_host_id=self.local_host_id,
-                connect_read_timeout=self.connect_read_timeout,
-                total_deadline=self.total_deadline,
-            )
-
-            now_mono = time.monotonic()
-            updated = False
-            with self._lock:
+                self._in_flight.discard(host_id)
+                self._pending_rerun.discard(host_id)
                 state = self._states.get(host_id)
                 if state is not None:
-                    if outcome.status in {"updated", "not_modified"}:
-                        state.last_success_at = utc_now()
-                        state.last_error_code = None
-                        state.last_error_message = None
-                        state.consecutive_failures = 0
-                        state.next_due_monotonic = now_mono + peer.poll_interval_seconds
-                        updated = outcome.status == "updated"
-                    elif outcome.status == "skipped_ignored":
-                        state.last_error_code = None
-                        state.last_error_message = None
-                        state.consecutive_failures = 0
-                        state.next_due_monotonic = now_mono + peer.poll_interval_seconds
-                    else:
-                        state.consecutive_failures += 1
-                        state.last_error_code = outcome.error_code or "pull_failed"
-                        state.last_error_message = outcome.error_message or "Remote peer sync failed"
-                        backoff = min(
-                            BACKOFF_MAX_SECONDS,
-                            BACKOFF_BASE_SECONDS * (2 ** (state.consecutive_failures - 1)),
-                        )
-                        state.next_due_monotonic = now_mono + max(backoff, min(peer.poll_interval_seconds, BACKOFF_MAX_SECONDS))
-
-                should_rerun = host_id in self._pending_rerun
-                if should_rerun:
-                    self._pending_rerun.discard(host_id)
-                else:
-                    self._in_flight.discard(host_id)
-                    if state is not None:
-                        state.syncing = False
-
-            if updated and callable(self.on_snapshot_updated):
-                with contextlib.suppress(Exception):
-                    self.on_snapshot_updated(host_id)
-
-            if not should_rerun:
-                return
+                    state.syncing = False
 
     def start_scheduler(self, *, tick_seconds: float = SCHEDULER_TICK_SECONDS) -> bool:
         if not self.reload_config(force=True):
             return False
-        with self._lock:
-            if self._scheduler_started:
-                return False
-            self._scheduler_started = True
-
+        if not self._ensure_scheduler_thread(tick_seconds=tick_seconds):
+            return False
         # Kick off initial pulls for any configured enabled peers right away.
         self.trigger_refresh(reload=False)
-        tick = max(1.0, float(tick_seconds))
-
-        def loop() -> None:
-            while not self._stop_event.wait(tick):
-                with contextlib.suppress(Exception):
-                    self.poll_due_peers()
-
-        threading.Thread(target=loop, name="metermesh-peer-scheduler", daemon=True).start()
         return True
 
     def poll_due_peers(self) -> list[str]:

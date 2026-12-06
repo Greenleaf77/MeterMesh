@@ -368,7 +368,14 @@ python3 export_server.py --host 100.64.0.10 --port 8766 \
 python3 export_server.py --host 127.0.0.1 --port 8766 --token-file ~/.metermesh/export.token
 ```
 
-In Docker, run `docker compose --profile export up -d` (or invoke the image entrypoint with `serve-export`).
+In Docker, place your `0600` token at `~/.metermesh/export.token` and TLS cert/key under `~/.metermesh/certs/` (`export.crt`, `export.key`) owned by `METERMESH_UID`/`METERMESH_GID` (or override `METERMESH_EXPORT_TOKEN_HOST_PATH` / `METERMESH_EXPORT_CERTS_HOST_DIR`), and start the exporter-only service without exposing the dashboard:
+
+```bash
+METERMESH_UID=$(id -u) METERMESH_GID=$(id -g) \
+  docker compose --profile export up -d metermesh-export
+```
+
+For headless Docker hosts using `METERMESH_EXPORT_REFRESH_INTERVAL`, also uncomment the relevant read-only provider bind mount(s) (e.g. `~/.cliproxy`) in `docker-compose.yml`.
 
 **Viewing host (`~/.metermesh/peers.json` or `--peers-file` / `METERMESH_PEERS_FILE`, strictly `0600` and read-only to the web UI):**
 

@@ -678,7 +678,7 @@ def validate_snapshot_file(
             meta = dict(meta_rows[0])
             if type(meta["format_version"]) is not int or meta["format_version"] != SNAPSHOT_FORMAT_VERSION:
                 raise SnapshotValidationError("Unsupported snapshot format version; upgrade MeterMesh viewer")
-            if not isinstance(meta["host_id"], str) or "\x00" in meta["host_id"]:
+            if not isinstance(meta["host_id"], str) or "\x00" in meta["host_id"] or meta["host_id"] != meta["host_id"].strip():
                 raise SnapshotValidationError("Invalid host_meta host_id type")
             host_id = validate_host_id(meta["host_id"])
             if (
@@ -913,9 +913,18 @@ def export_host_snapshot(
             dst_conn.executescript(SNAPSHOT_SCHEMA_SQL)
 
             event_count = 0
+            source_generation: int | None = None
             with _connect_readonly_untrusted(unibase_path) as src_conn:
                 src_conn.execute("begin")
                 src_conn.row_factory = None
+                try:
+                    gen_row = src_conn.execute(
+                        "select generation, state from main.app_settings where id = 1"
+                    ).fetchone()
+                    if gen_row is not None and str(gen_row[1] or "") != "reset_empty":
+                        source_generation = int(gen_row[0])
+                except (sqlite3.Error, ValueError, TypeError):
+                    source_generation = None
                 last_scan_row = src_conn.execute(
                     "select max(last_successful_scan) from sources where enabled = 1 and last_successful_scan is not null"
                 ).fetchone()
@@ -980,6 +989,7 @@ def export_host_snapshot(
             os.replace(staged_path, output_path)
         return {
             **validated,
+            "source_generation": source_generation,
             "output_path": None if to_stdout else str(output_path),
         }
     finally:
@@ -1031,6 +1041,30 @@ def _load_ignored_hosts(unibase_path: Path) -> dict[str, dict[str, object]]:
 def _save_ignored_hosts(unibase_path: Path, ignored: dict[str, dict[str, object]]) -> None:
     path = _ignored_hosts_path(unibase_path)
     _write_private_file_atomic(path, json.dumps(ignored, indent=2, sort_keys=True).encode("utf-8"))
+
+
+@contextlib.contextmanager
+def _ignored_hosts_flock(unibase_path: Path):
+    """Cross-process advisory lock protecting ignored_hosts.json read-modify-write."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    cache_dir = remotes_cache_dir(unibase_path)
+    _mkdir_private(cache_dir)
+    lock_path = cache_dir / ".ignored_hosts.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _open_inbox_file_nofollow(src: Path) -> int:
@@ -1256,12 +1290,14 @@ def publish_staged_snapshot(
     *,
     transport: str = "http",
     local_host_id: str | None = None,
+    pre_publish_check=None,
 ) -> RemoteHostRecord | None:
     """Atomically publish a pre-validated staged snapshot into the private cache.
 
-    Re-checks ignored_hosts.json under _INBOX_LOCK so a concurrent forget_remote_host()
-    is never resurrected by an in-flight background download. Returns None if the host
-    is ignored or matches local_host_id (discarding staged_path in that case).
+    Re-checks ignored_hosts.json and optional pre_publish_check under _INBOX_LOCK
+    so a concurrent forget_remote_host() or transport/config change can never be
+    overwritten by an in-flight background download. Returns None if skipped
+    (discarding staged_path in that case).
     """
     host_id = validate_host_id(validated["host_id"])
     resolved_local_id = local_host_id or resolve_local_host_id(unibase_path)
@@ -1271,6 +1307,10 @@ def publish_staged_snapshot(
         return None
     with _INBOX_LOCK:
         if host_id in _load_ignored_hosts(unibase_path):
+            with contextlib.suppress(OSError):
+                staged_path.unlink()
+            return None
+        if callable(pre_publish_check) and not pre_publish_check():
             with contextlib.suppress(OSError):
                 staged_path.unlink()
             return None
@@ -1350,6 +1390,7 @@ def schedule_inbox_sync(
                     local_host_id=local_host_id,
                     max_bytes=max_bytes,
                     excluded_host_ids=excluded,
+                    excluded_host_ids_fn=excluded_host_ids_fn,
                 )
             except Exception as exc:  # noqa: BLE001
                 with _INBOX_LOCK:
@@ -1412,6 +1453,7 @@ def sync_inbox_snapshots(
     local_host_id: str | None = None,
     max_bytes: int = MAX_SNAPSHOT_BYTES,
     excluded_host_ids: frozenset[str] | set[str] | None = None,
+    excluded_host_ids_fn=None,
 ) -> list[dict[str, object]]:
     """Ingest incoming .mm.sqlite files from read-only inbox/sync dirs into private immutable cache.
 
@@ -1592,9 +1634,24 @@ def sync_inbox_snapshots(
                     continue
 
                 with _INBOX_LOCK:
-                    # Re-check ignored hosts under lock so a concurrent forget_remote_host()
-                    # can never be resurrected by an in-flight background scan.
+                    # Re-check ignored hosts and authoritative HTTP peer ownership under lock
+                    # so a concurrent forget_remote_host() or peers.json update can never be
+                    # overwritten by an in-flight background inbox scan.
                     if h_id in _load_ignored_hosts(unibase_path):
+                        continue
+                    current_excluded = (
+                        frozenset(excluded_host_ids_fn())
+                        if callable(excluded_host_ids_fn)
+                        else excluded_set
+                    )
+                    if h_id in current_excluded:
+                        issues.append({
+                            "kind": "transport_conflict",
+                            "host_id": h_id,
+                            "label": safe_display_label(validated.get("display_name"), h_id),
+                            "severity": "warn",
+                            "message": "Host is configured in both peers.json and inbox/sync-dir; HTTP peer transport is authoritative",
+                        })
                         continue
                     seen_hosts_in_scan[h_id] = (staged_sha, label)
                     _publish_staged_snapshot(unibase_path, staged_path, validated, staged_sha, transport="inbox")
@@ -1675,7 +1732,7 @@ def forget_remote_host(
     if confirmation != expected:
         raise ValueError(f"Type {expected} to confirm.")
 
-    with _INBOX_LOCK:
+    with _INBOX_LOCK, _ignored_hosts_flock(unibase_path):
         cache_dir = remotes_cache_dir(unibase_path)
         host_dir = cache_dir / validated_id
         existing = _read_host_current(cache_dir, host_dir) if host_dir.is_dir() and not host_dir.is_symlink() else None
@@ -1754,7 +1811,7 @@ def list_ignored_hosts(unibase_path: Path) -> list[dict[str, object]]:
 def unforget_remote_host(unibase_path: Path, host_id: str) -> dict[str, object]:
     """Remove host_id from ignored_hosts.json so future inbox scans or peer pulls can restore it."""
     validated_id = validate_host_id(host_id)
-    with _INBOX_LOCK:
+    with _INBOX_LOCK, _ignored_hosts_flock(unibase_path):
         ignored = _load_ignored_hosts(unibase_path)
         was_forgotten = validated_id in ignored
         if was_forgotten:

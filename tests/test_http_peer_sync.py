@@ -135,19 +135,16 @@ class HttpPeerSyncTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_export_server_bind_tls_and_token_validation(self):
-        # Non-loopback plaintext forbidden with and without --behind-tls-proxy.
-        with self.assertRaises(export_server.ExportConfigError):
-            export_server.validate_bind_and_tls(
-                host="0.0.0.0", tls_cert=None, tls_key=None, behind_tls_proxy=False
-            )
-        with self.assertRaises(export_server.ExportConfigError):
-            export_server.validate_bind_and_tls(
-                host="0.0.0.0", tls_cert=None, tls_key=None, behind_tls_proxy=True
-            )
-        with self.assertRaises(export_server.ExportConfigError):
-            export_server.validate_bind_and_tls(
-                host="100.64.0.10", tls_cert=None, tls_key=None, behind_tls_proxy=True
-            )
+        # Non-loopback plaintext, localhost, and wider 127.0.0.2 forbidden on exporter.
+        for bad_host in ("0.0.0.0", "100.64.0.10", "localhost", "127.0.0.2"):
+            with self.assertRaises(export_server.ExportConfigError):
+                export_server.validate_bind_and_tls(
+                    host=bad_host, tls_cert=None, tls_key=None, behind_tls_proxy=False
+                )
+            with self.assertRaises(export_server.ExportConfigError):
+                export_server.validate_bind_and_tls(
+                    host=bad_host, tls_cert=None, tls_key=None, behind_tls_proxy=True
+                )
 
         # Loopback allowed with --behind-tls-proxy (IPv4 and IPv6).
         self.assertEqual(
@@ -181,14 +178,19 @@ class HttpPeerSyncTests(unittest.TestCase):
                 host="127.0.0.1", tls_cert=cert, tls_key=key, behind_tls_proxy=True
             )
 
-        # Token security checks: missing, short, permissive 0644, symlink.
+        # Token security checks: missing, short, permissive 0644, executable 0700, non-ASCII, symlink.
         with self.assertRaises(export_server.ExportConfigError):
             export_server.load_export_token(environ={})
         with self.assertRaises(export_server.ExportConfigError):
             export_server.load_export_token(token_env="T", environ={"T": "too-short"})
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(token_env="T", environ={"T": "é" * 40})
         bad_mode_token = self._write_private_file(self.root / "open.token", VALID_TOKEN, mode=0o644)
         with self.assertRaises(export_server.ExportConfigError):
             export_server.load_export_token(token_file=bad_mode_token)
+        exec_mode_token = self._write_private_file(self.root / "exec.token", VALID_TOKEN, mode=0o700)
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(token_file=exec_mode_token)
         good_token = self._write_private_file(self.root / "good.token", VALID_TOKEN + "\n", mode=0o600)
         link_token = self.root / "link.token"
         link_token.symlink_to(good_token)
@@ -221,13 +223,26 @@ class HttpPeerSyncTests(unittest.TestCase):
         resp.read()
         self.assertEqual(resp.status, 401)
 
-        # Write methods -> 405.
-        for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+        # ALL unsupported HTTP methods -> 405 with Allow: GET, HEAD (never 501).
+        for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "PROPFIND"):
             conn.request(method, "/api/export", headers={"Authorization": f"Bearer {VALID_TOKEN}"})
             resp = conn.getresponse()
             resp.read()
-            self.assertEqual(resp.status, 405)
+            self.assertEqual(resp.status, 405, f"method={method}")
             self.assertEqual(resp.getheader("Allow"), "GET, HEAD")
+            conn.close()
+
+        # GET with a request body is rejected with 400.
+        conn.request(
+            "GET",
+            "/api/export/meta",
+            body=b"unexpected-body",
+            headers={"Authorization": f"Bearer {VALID_TOKEN}", "Content-Length": "15"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 400)
+        conn.close()
 
         # Dashboard routes never exist -> 404.
         for route in ("/", "/api/usage", "/api/settings", "/api/hosts/forget"):
@@ -799,6 +814,12 @@ class HttpPeerSyncTests(unittest.TestCase):
 
     def test_in_flight_peer_pull_visible_in_status_and_cli_unforget(self):
         # Verify /api/unibase/status surfaces active peer_sync state while a pull is blocked in-flight.
+        self._add_event(self.remote_db, "cliproxy", "slow-1", "s-slow", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        slow_snap = self.root / "slow.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, slow_snap, host_id="slow-vps", display_name="Slow VPS")
+        slow_bytes = slow_snap.read_bytes()
+
         pull_started = threading.Event()
         release_pull = threading.Event()
 
@@ -806,8 +827,10 @@ class HttpPeerSyncTests(unittest.TestCase):
             def do_GET(self):
                 pull_started.set()
                 release_pull.wait(timeout=5.0)
-                self.send_response(304)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(slow_bytes)))
                 self.end_headers()
+                self.wfile.write(slow_bytes)
 
             def log_message(self, format, *args):
                 pass
@@ -888,6 +911,311 @@ class HttpPeerSyncTests(unittest.TestCase):
         self.assertTrue(host_snapshots.is_host_ignored(self.local_db_path, "slow-vps"))
         dashboard_api.run_unforget_cli(["slow-vps", "--unibase-db", str(self.local_db_path)])
         self.assertFalse(host_snapshots.is_host_ignored(self.local_db_path, "slow-vps"))
+
+    def test_unchanged_unibase_keeps_stable_etag_and_generation(self):
+        self._add_event(self.remote_db, "cliproxy", "e-1", "s-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        cache_mgr = export_server.ExportCacheManager(
+            self.remote_db_path,
+            host_id="stable-vps",
+            display_name="Stable VPS",
+            cooldown_seconds=0.0,
+        )
+        self.assertTrue(cache_mgr.rebuild_from_unibase(force=True))
+        snap1 = cache_mgr.current()
+        self.assertIsNotNone(snap1)
+        self.assertIsNotNone(snap1.unibase_generation)
+
+        # Routine non-forced check on unchanged Unibase MUST NOT rebuild or change ETag/SHA-256.
+        self.assertFalse(cache_mgr.rebuild_from_unibase(force=False))
+        snap2 = cache_mgr.current()
+        self.assertEqual(snap2.sha256, snap1.sha256)
+        self.assertEqual(snap2.version, snap1.version)
+
+    def test_stalled_tls_handshake_does_not_block_healthy_tls_client(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl binary not available")
+        cert_path = self.root / "tls-nonblock.crt"
+        key_path = self.root / "tls-nonblock.key"
+        proc = subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path), "-out", str(cert_path), "-days", "1",
+                "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode != 0:
+            self.skipTest("openssl cert generation failed")
+
+        self._add_event(self.remote_db, "claude", "tls-nb-1", "s-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        tls_ctx = export_server.build_tls_context(cert_path, key_path)
+        _, _, port = self._start_exporter(host_id="tls-nb", display_name="TLS NB", tls_context=tls_ctx)
+        token_file = self._write_private_file(self.root / "tls-nb.token", VALID_TOKEN, mode=0o600)
+
+        # Open a stalled TCP connection that never sends a TLS ClientHello.
+        import socket
+        stalled = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+        self.addCleanup(stalled.close)
+
+        # A healthy TLS peer pull MUST still succeed promptly while stalled socket is open!
+        peer = http_peer_sync.PeerEndpointConfig(
+            host_id="tls-nb",
+            display_name="TLS NB",
+            scheme="https",
+            connect_host="127.0.0.1",
+            port=port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=cert_path,
+            poll_interval_seconds=300.0,
+        )
+        t0 = time.monotonic()
+        res = http_peer_sync.pull_peer_snapshot(
+            self.local_db_path, peer, local_host_id="local-host", connect_read_timeout=3.0, total_deadline=5.0
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res.status, "updated")
+        self.assertLess(elapsed, 3.0)
+
+    def test_pull_hardening_deadline_unsolicited_304_framing_chmod_url_and_cleanup(self):
+        token_file = self._write_private_file(self.root / "hard.token", VALID_TOKEN, mode=0o600)
+
+        # 1. Malformed bracketed URL and wider 127.0.0.2 do NOT crash load_peers_config.
+        bad_urls_cfg = self._write_private_file(
+            self.root / "bad-urls.json",
+            json.dumps({
+                "version": 1,
+                "peers": [
+                    {"host_id": "bad-bracket", "url": "https://[bad", "token_file": str(token_file)},
+                    {"host_id": "bad-127-2", "url": "http://127.0.0.2:8766", "token_file": str(token_file)},
+                    {"host_id": "good-peer", "url": "http://127.0.0.1:8766", "token_file": str(token_file)},
+                ],
+            }),
+            mode=0o600,
+        )
+        peers, issues = http_peer_sync.load_peers_config(bad_urls_cfg)
+        self.assertEqual([p.host_id for p in peers], ["good-peer"])
+        self.assertTrue({"bad-bracket", "bad-127-2"}.issubset({i.get("host_id") for i in issues}))
+
+        # 2. chmod 0600 -> 0644 (and 0700) detected on reload_config(force=False)!
+        mgr_perm = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=bad_urls_cfg, explicit_peers_file=True)
+        self.addCleanup(mgr_perm.stop)
+        self.assertTrue(mgr_perm.reload_config(force=True))
+        self.assertEqual(mgr_perm.status_snapshot()["configured_count"], 1)
+        os.chmod(bad_urls_cfg, 0o644)
+        mgr_perm.reload_config(force=False)
+        self.assertEqual(mgr_perm.status_snapshot()["configured_count"], 0)
+        self.assertEqual(mgr_perm.status_snapshot()["issues"][0]["kind"], "peers_config_error")
+        os.chmod(bad_urls_cfg, 0o700)
+        mgr_perm.reload_config(force=False)
+        self.assertEqual(mgr_perm.status_snapshot()["configured_count"], 0)
+
+        # 3. Server testing unsolicited 304, incomplete transfer, trailing gzip bytes, and slow trickle deadline.
+        mode = {"kind": "unsolicited_304"}
+        self._add_event(self.remote_db, "cliproxy", "g-1", "s-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        snap_file = self.root / "g.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, snap_file, host_id="hard-peer", display_name="Hard")
+        valid_gz = gzip.compress(snap_file.read_bytes())
+
+        class TrickyHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                kind = mode["kind"]
+                if kind == "unsolicited_304":
+                    self.send_response(304)
+                    self.end_headers()
+                    return
+                if kind == "incomplete":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "5000")
+                    self.end_headers()
+                    self.wfile.write(b"short")
+                    return
+                if kind == "trailing_gzip":
+                    payload = valid_gz + b"TRAILING-GARBAGE"
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if kind == "slow_trickle":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                    for _ in range(50):
+                        try:
+                            self.wfile.write(b"x" * 10)
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                        except OSError:
+                            break
+                    return
+
+            def log_message(self, format, *args):
+                pass
+
+        tricky_srv = ThreadingHTTPServer(("127.0.0.1", 0), TrickyHandler)
+        tricky_port = tricky_srv.server_address[1]
+        threading.Thread(target=tricky_srv.serve_forever, daemon=True).start()
+        self.addCleanup(tricky_srv.server_close)
+        self.addCleanup(tricky_srv.shutdown)
+
+        peer = http_peer_sync.PeerEndpointConfig(
+            host_id="hard-peer",
+            display_name="Hard",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=tricky_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+
+        # Unsolicited 304 without cached HTTP snapshot must fail.
+        mode["kind"] = "unsolicited_304"
+        res_304 = http_peer_sync.pull_peer_snapshot(self.local_db_path, peer, local_host_id="loc")
+        self.assertEqual(res_304.status, "error")
+        self.assertEqual(res_304.error_code, "unexpected_not_modified")
+
+        # Incomplete Content-Length transfer must fail.
+        mode["kind"] = "incomplete"
+        res_inc = http_peer_sync.pull_peer_snapshot(self.local_db_path, peer, local_host_id="loc")
+        self.assertEqual(res_inc.status, "error")
+        self.assertEqual(res_inc.error_code, "incomplete_transfer")
+
+        # Trailing bytes after gzip EOF must fail.
+        mode["kind"] = "trailing_gzip"
+        res_trail = http_peer_sync.pull_peer_snapshot(self.local_db_path, peer, local_host_id="loc")
+        self.assertEqual(res_trail.status, "error")
+        self.assertEqual(res_trail.error_code, "corrupt_stream")
+
+        # Slow trickle MUST abort at total_deadline even when connect_read_timeout is longer!
+        mode["kind"] = "slow_trickle"
+        t0 = time.monotonic()
+        res_slow = http_peer_sync.pull_peer_snapshot(
+            self.local_db_path, peer, local_host_id="loc", connect_read_timeout=5.0, total_deadline=0.5
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res_slow.status, "error")
+        self.assertEqual(res_slow.error_code, "timeout")
+        self.assertLess(elapsed, 2.0)
+
+        # 4. Unexpected exception in pull_peer_snapshot clears _in_flight and schedules backoff.
+        crash_cfg = self._write_private_file(
+            self.root / "crash-peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "crash-peer",
+                    "url": f"http://127.0.0.1:{tricky_port}",
+                    "token_file": str(token_file),
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+        mgr_crash = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=crash_cfg, explicit_peers_file=True)
+        self.addCleanup(mgr_crash.stop)
+        mgr_crash.reload_config(force=True)
+        with patch.object(http_peer_sync, "pull_peer_snapshot", side_effect=RuntimeError("boom")):
+            mgr_crash.trigger_refresh(reload=False)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if mgr_crash.status_snapshot()["state"] == "idle":
+                    break
+                time.sleep(0.05)
+        snap_crash = mgr_crash.status_snapshot()
+        self.assertEqual(snap_crash["state"], "idle")
+        self.assertEqual(snap_crash["peers"][0]["status"], "error")
+        self.assertEqual(snap_crash["peers"][0]["last_error_code"], "pull_failed")
+
+        # 5. Non-canonical stored host_meta.host_id with whitespace is rejected by validate_snapshot_file.
+        padded_snap = self.root / "padded.mm.sqlite"
+        shutil.copy2(snap_file, padded_snap)
+        with sqlite3.connect(padded_snap) as conn:
+            conn.execute("update host_meta set host_id = ' hard-peer '")
+            conn.commit()
+        with self.assertRaises(host_snapshots.SnapshotValidationError):
+            host_snapshots.validate_snapshot_file(padded_snap)
+
+        # 6. Pre-publish check blocks stale download if peer is disabled/removed mid-pull.
+        _, _, ok_port = self._start_exporter(host_id="race-peer", display_name="Race")
+        race_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="race-peer",
+            display_name="Race",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=ok_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+        res_aborted = http_peer_sync.pull_peer_snapshot(
+            self.local_db_path, race_peer, local_host_id="loc", pre_publish_check=lambda: False
+        )
+        self.assertEqual(res_aborted.status, "skipped_ignored")
+        self.assertIsNone(host_snapshots.read_cached_remote_host(self.local_db_path, "race-peer"))
+
+        # 7. Adding peers.json after startup and calling trigger_refresh(start_scheduler_if_active=True) starts scheduler.
+        late_peers = self.root / "late-peers.json"
+        mgr_late = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=late_peers, explicit_peers_file=False)
+        self.addCleanup(mgr_late.stop)
+        self.assertFalse(mgr_late.start_scheduler())
+        self.assertFalse(mgr_late._scheduler_started)
+        self._write_private_file(
+            late_peers,
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "race-peer",
+                    "url": f"http://127.0.0.1:{ok_port}",
+                    "token_file": str(token_file),
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+        mgr_late.trigger_refresh(reload=True, start_scheduler_if_active=True)
+        self.assertTrue(mgr_late._scheduler_started)
+
+        # 8. Disabled peer entry in peers.json must NOT overwrite an inbox snapshot's transport="inbox".
+        inbox_dir = self.root / "disabled-peer-inbox"
+        inbox_dir.mkdir(parents=True, exist_ok=True)
+        host_snapshots.export_host_snapshot(self.remote_db_path, inbox_dir / "inbox-only.mm.sqlite", host_id="inbox-only", display_name="Inbox Only")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, sync_dirs=(inbox_dir,), local_host_id="loc")
+        disabled_cfg = self._write_private_file(
+            self.root / "disabled-peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "inbox-only",
+                    "url": f"http://127.0.0.1:{ok_port}",
+                    "token_file": str(token_file),
+                    "enabled": False,
+                }],
+            }),
+            mode=0o600,
+        )
+        mgr_dis = http_peer_sync.get_peer_sync_manager(self.local_db_path, peers_file=disabled_cfg, explicit_peers_file=True, local_host_id="loc")
+        mgr_dis.reload_config(force=True)
+        cached_inbox = host_snapshots.read_cached_remote_host(self.local_db_path, "inbox-only")
+        self.assertIsNotNone(cached_inbox)
+        enriched, _, _, _ = dashboard_api._merge_remote_peer_health(
+            self.local_db_path,
+            host_scope="all",
+            remote_hosts=[cached_inbox.to_public_dict()],
+            remote_issues=[],
+            sync_dirs=(inbox_dir,),
+            peers_file=disabled_cfg,
+            explicit_peers_file=True,
+            local_host_id="loc",
+        )
+        self.assertEqual(enriched[0]["transport"], "inbox")
 
 
 if __name__ == "__main__":

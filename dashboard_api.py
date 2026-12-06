@@ -2071,9 +2071,11 @@ def _merge_remote_peer_health(
     for item in remote_hosts:
         copy = dict(item)
         h_id = str(copy.get("host_id") or "")
+        published_transport = str(copy.get("transport") or "inbox")
+        copy["transport"] = published_transport
         peer_entry = peers_by_id.get(h_id)
-        if peer_entry is not None:
-            copy["transport"] = "http"
+        peer_active = bool(peer_entry and peer_entry.get("enabled") and not peer_entry.get("forgotten"))
+        if peer_entry is not None and (peer_active or published_transport == "http"):
             copy["syncing"] = bool(peer_entry.get("syncing"))
             copy["last_attempt_at"] = peer_entry.get("last_attempt_at")
             copy["last_success_at"] = peer_entry.get("last_success_at")
@@ -2084,7 +2086,6 @@ def _merge_remote_peer_health(
             elif peer_entry.get("last_error_code"):
                 copy["status"] = "error"
         else:
-            copy.setdefault("transport", "inbox")
             copy.setdefault("syncing", False)
             copy.setdefault("last_attempt_at", None)
             copy.setdefault("last_success_at", copy.get("received_at"))
@@ -4389,9 +4390,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             provider = str(filters["provider"])
             include_diagnostics = bool(filters["include_diagnostics"])
-            # Sample initial-scan state BEFORE resolving the host context so a scan finishing
-            # mid-read can never return host="all" with inbox_scan_pending=False.
+            # Sample initial-scan and initial peer-pull state BEFORE resolving the host context
+            # so a scan/pull finishing mid-read can never return host="all" with pending=False.
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=resolved_local_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
 
             # Use ONE federated attachment context for cache key, query execution,
             # available_providers, and diagnostics so versions/issues never diverge.
@@ -4535,6 +4543,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload["fresh_at"] = fresh_at
                 payload["remote_issues"] = merged_issues
                 payload["inbox_scan_pending"] = inbox_scan_pending
+                payload["peer_sync_pending"] = peer_sync_pending
                 payload["available_providers"] = available_providers(
                     database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
                     zcode_live_db=self.zcode_db_path,
@@ -4668,7 +4677,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         query = parse_qs(query_string)
         try:
             database = Unibase(self.unibase_path, migrate=False)
+            requested_host = normalize_host_scope(query.get("host", ["all"])[0])
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=self.host_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
             payload = load_requests(
                 self.unibase_path,
                 provider=query.get("provider", ["all"])[0],
@@ -4682,13 +4699,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 snapshot=query.get("snapshot", [None])[0],
                 bucket_start=query.get("bucket_start", [None])[0],
                 child_page=int(query.get("child_page", ["1"])[0]),
-                host=query.get("host", ["all"])[0],
+                host=requested_host,
                 sync_dirs=self.sync_dirs,
                 local_host_id=self.host_id,
                 local_display_name=self.host_name,
             )
             payload["sync"] = source_refresh_status()
             payload["inbox_scan_pending"] = inbox_scan_pending
+            payload["peer_sync_pending"] = peer_sync_pending
             status = 200
         except SnapshotConflict as exc:
             payload = {"error": str(exc)}
@@ -4841,7 +4859,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_host_id=self.host_id,
             )
             with suppress(Exception):
-                peer_mgr.trigger_refresh(reload=True)
+                peer_mgr.trigger_refresh(reload=True, start_scheduler_if_active=True)
             with suppress(Exception):
                 schedule_inbox_sync(
                     self.unibase_path,
@@ -4996,7 +5014,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             triggered: list[str] = []
             with suppress(Exception):
-                triggered = peer_mgr.trigger_refresh(host_ids={str(result["host_id"])}, reload=True)
+                triggered = peer_mgr.trigger_refresh(
+                    host_ids={str(result["host_id"])},
+                    reload=True,
+                    start_scheduler_if_active=True,
+                )
             with suppress(Exception):
                 schedule_inbox_sync(
                     self.unibase_path,
@@ -5024,6 +5046,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             status = database.operation_status(query.get("operation_id", [None])[0])
             status["source_sync"] = source_refresh_status()
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=resolved_local_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
             with open_federated_connection(
                 self.unibase_path,
                 host=requested_host,
@@ -5049,6 +5078,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status["remote_hosts"] = enriched_hosts
                 status["remote_issues"] = merged_issues
                 status["inbox_scan_pending"] = inbox_scan_pending
+                status["peer_sync_pending"] = peer_sync_pending
                 status["forgotten_hosts"] = forgotten_hosts
                 status["peer_sync"] = peer_status
                 if ctx.includes_local:
@@ -5391,8 +5421,11 @@ def main() -> None:
         explicit_peers_file=DashboardHandler.explicit_peers_file,
         local_host_id=DashboardHandler.host_id,
     )
-    if peer_mgr.reload_config(force=True):
-        print(f"HTTP peers config: {DashboardHandler.peers_file}")
+    try:
+        if peer_mgr.reload_config(force=True):
+            print("HTTP peers config: enabled")
+    except Exception as exc:  # noqa: BLE001
+        print(f"HTTP peers config warning: {sanitize_error(exc) or 'could not load peers config'}")
     schedule_enabled_sources_refresh(
         DashboardHandler.unibase_path,
         DashboardHandler.opencode_db_path,

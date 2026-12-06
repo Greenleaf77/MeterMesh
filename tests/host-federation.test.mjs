@@ -348,10 +348,54 @@ test("Data Health renders HTTP peer transport state, uncached peers, and forgott
   assert.match(html, /data-unforget-host="old-vps"/);
 });
 
-test("Header sync status and polling track active peer_sync state", () => {
+test("Header sync status and polling track active peer_sync state and Restore binds inside bindTableView", async () => {
   assert.match(mainSource, /const peerSyncRunning = data\.peer_sync\?\.state === "running"/);
   assert.match(mainSource, /syncing sources & remote peers/);
   assert.match(mainSource, /const peerSyncActive = data\.peer_sync\?\.state === "running"/);
-  assert.match(mainSource, /const delay = \(syncing \|\| inboxScanPending \|\| peerSyncActive\) \? 1000/);
+  assert.match(mainSource, /const delay = \(syncing \|\| inboxScanPending \|\| peerSyncPending \|\| peerSyncActive\) \? 1000/);
   assert.match(mainSource, /\/api\/hosts\/unforget/);
+
+  // Behavioral check: bindTableView wires [data-unforget-host] after async Data Health render and POSTs /api/hosts/unforget.
+  const posted = [];
+  let refreshed = 0;
+  let invalidated = 0;
+  const listeners = new Map();
+  const fakeButton = {
+    dataset: { unforgetHost: "old-vps" },
+    disabled: false,
+    addEventListener(type, fn) { listeners.set(type, fn); }
+  };
+  const ctx = vm.createContext({
+    document: {
+      querySelectorAll(selector) {
+        return selector === "[data-unforget-host]" ? [fakeButton] : [];
+      },
+      querySelector() { return null; }
+    },
+    window: { alert() {} },
+    async fetch(url, opts) {
+      posted.push({ url, opts });
+      return { ok: true, json: async () => ({ host_id: "old-vps", forgotten: false }) };
+    }
+  });
+  const bindTableViewStart = mainSource.indexOf("function bindTableView(");
+  const bindTableViewSlice = mainSource.slice(bindTableViewStart, mainSource.indexOf("\n  document.querySelectorAll(\"[data-usage-page]\")", bindTableViewStart)) + "\n}";
+  vm.runInContext(
+    `
+    function invalidateDashboardCaches() { onInvalidate(); }
+    async function refresh() { onRefresh(); }
+    ` + bindTableViewSlice,
+    ctx
+  );
+  ctx.onInvalidate = () => { invalidated += 1; };
+  ctx.onRefresh = () => { refreshed += 1; };
+  vm.runInContext("bindTableView({})", ctx);
+  assert.equal(typeof listeners.get("click"), "function");
+  await listeners.get("click")();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].url, "/api/hosts/unforget");
+  assert.equal(posted[0].opts.method, "POST");
+  assert.deepEqual(JSON.parse(posted[0].opts.body), { host_id: "old-vps" });
+  assert.equal(invalidated, 1);
+  assert.equal(refreshed, 1);
 });
