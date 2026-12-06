@@ -171,3 +171,109 @@ test("Data Health banner surfaces remote errors/warnings even with zero local so
   assert.match(noLocalErr, /1 remote snapshot error/);
   assert.doesNotMatch(noLocalErr, /No active sources/);
 });
+
+test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending and Data Health invalidates on remote_issues changes", async () => {
+  const timers = new Map();
+  let timerId = 0;
+  const urls = [];
+  const requestedUsageUrls = [];
+  let renderCount = 0;
+  const usageResponses = [
+    { generation: 1, host: "all", hosts: [{ host_id: "local" }], remote_versions: [], remote_issues: [], inbox_scan_pending: true, sync: { state: "idle" }, fresh_at: "2026-07-16T12:00:00Z" },
+    { generation: 1, host: "peer-1", hosts: [{ host_id: "local" }, { host_id: "peer-1", version: "v1" }], remote_versions: [["peer-1", "v1"]], remote_issues: [], inbox_scan_pending: false, sync: { state: "idle" }, fresh_at: "2026-07-16T12:00:00Z" }
+  ];
+  const statusResponses = [
+    { generation: 1, host: "peer-1", hosts: [{ host_id: "local" }, { host_id: "peer-1", version: "v1" }], remote_versions: [["peer-1", "v1"]], remote_issues: [], inbox_scan_pending: false, source_sync: { state: "idle" }, fresh_at: "2026-07-16T12:00:00Z" },
+    { generation: 1, host: "peer-1", hosts: [{ host_id: "local" }, { host_id: "peer-1", version: "v1" }], remote_versions: [["peer-1", "v1"]], remote_issues: [{ kind: "rejected_snapshot", severity: "bad", label: "bad.mm.sqlite", message: "Invalid" }], inbox_scan_pending: false, source_sync: { state: "idle" }, fresh_at: "2026-07-16T12:00:00Z" },
+    { generation: 1, host: "peer-1", hosts: [{ host_id: "local" }, { host_id: "peer-1", version: "v1" }], remote_versions: [["peer-1", "v1"]], remote_issues: [], inbox_scan_pending: false, source_sync: { state: "idle" }, fresh_at: "2026-07-16T12:00:00Z" }
+  ];
+
+  const ctx = vm.createContext({
+    AbortController,
+    URLSearchParams,
+    Intl,
+    console: { warn() {}, error() {}, info() {} },
+    window: {
+      setTimeout(cb, delay) { timers.set(++timerId, { cb, delay }); return timerId; },
+      clearTimeout(id) { timers.delete(id); }
+    },
+    document: { documentElement: { classList: { remove() {} } } },
+    history: { replaceState(_s, _t, url) { urls.push(url); } },
+    shouldFallbackUnavailableProvider: () => false,
+    isWrappedSyncing: () => false,
+    async fetch(url) {
+      if (url.startsWith("/api/unibase/status")) {
+        return { ok: true, json: async () => statusResponses.shift() };
+      }
+      requestedUsageUrls.push(url);
+      return { ok: true, json: async () => usageResponses.shift() };
+    }
+  });
+  vm.runInContext(
+    `
+    let activeProvider = "all", activeHost = "peer-1", activeRange = "30d", activeChartRange = "30d";
+    let activeVisualization = "heatmap", cacheMode = "with_cache", workdaysOnly = false;
+    let activeTableView = "usage", requestGroup = "none", requestPage = 1, requestPageSize = 25;
+    let customRangePending = false, customRangeOpen = false, chartCustomRangePending = false, chartCustomRangeOpen = false;
+    let customStartDate = "", customEndDate = "", chartStartDate = "", chartEndDate = "";
+    let currentData = null, sourceSyncPollTimer = null, usageController = null, pendingSourceSyncConflict = null;
+    let settingsError = null, settingsData = null;
+    const usageCache = new Map(), diagnosticsCache = new Map(), diagnosticsErrors = new Map(), expandedModels = new Set();
+    function abortDashboardExport() {}
+    function cancelDiagnosticsRequest() {}
+    function invalidateRequests() {}
+    function resetUsageTablePages() {}
+    function saveActiveChartState() {}
+    function diagnosticsKey(data) { return data.host + ":" + data.range; }
+    function load(range) {
+      return fetch("/api/usage?" + buildQuery(range)).then((r) => r.json());
+    }
+    function render(data) {
+      currentData = data;
+      renderCountHook();
+      scheduleSourceSyncPoll(data);
+    }
+    ` + [
+      productionFunction("normalizeHost"),
+      productionFunction("buildQuery"),
+      productionFunction("syncUrl"),
+      productionFunction("invalidateDashboardCaches"),
+      productionFunction("scheduleSourceSyncPoll"),
+      productionFunction("refresh")
+    ].join("\n"),
+    ctx
+  );
+  ctx.renderCountHook = () => { renderCount += 1; };
+
+  // 1) Initial load while inbox_scan_pending=true preserves activeHost="peer-1" without rewriting URL!
+  await vm.runInContext("refresh()", ctx);
+  assert.equal(vm.runInContext("activeHost", ctx), "peer-1");
+  assert.equal(urls.length, 0);
+  assert.match(requestedUsageUrls[0], /host=peer-1/);
+
+  // 2) Next status poll reports inbox_scan_pending=false -> reloads and resolves peer-1!
+  const [id1, t1] = [...timers.entries()][0];
+  assert.equal(t1.delay, 1000);
+  timers.delete(id1);
+  await t1.cb();
+  assert.equal(vm.runInContext("activeHost", ctx), "peer-1");
+  assert.equal(vm.runInContext("currentData.host", ctx), "peer-1");
+  assert.match(requestedUsageUrls[1], /host=peer-1/);
+
+  // 3) On Data Health tab, a background change in remote_issues invalidates diagnosticsCache & re-renders (both appear and clear).
+  vm.runInContext('activeTableView = "diagnostics"; diagnosticsCache.set(diagnosticsKey(currentData), { summary: {} });', ctx);
+  const rendersBeforeIssue = renderCount;
+  const [id2, t2] = [...timers.entries()][0];
+  timers.delete(id2);
+  await t2.cb();
+  assert.equal(vm.runInContext("diagnosticsCache.size", ctx), 0);
+  assert.equal(renderCount, rendersBeforeIssue + 1);
+
+  vm.runInContext('diagnosticsCache.set(diagnosticsKey(currentData), { summary: {} });', ctx);
+  const rendersBeforeClear = renderCount;
+  const [id3, t3] = [...timers.entries()][0];
+  timers.delete(id3);
+  await t3.cb();
+  assert.equal(vm.runInContext("diagnosticsCache.size", ctx), 0);
+  assert.equal(renderCount, rendersBeforeClear + 1);
+});

@@ -740,6 +740,22 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         with self.assertRaises(host_snapshots.SnapshotValidationError):
             host_snapshots.validate_snapshot_file(multi_meta)
 
+        # 4b) Invalid UTF-8 and embedded NUL bytes in TEXT columns must be rejected before publication.
+        for sql_stmt in (
+            "update active_events set model = cast(x'fffe' as text)",
+            "update active_events set native_provider_id = cast(x'fffe' as text)",
+            "update active_events set model = cast(x'6100' || zeroblob(1000) as text)",
+            "update host_meta set display_name = cast(x'610062' as text)",
+        ):
+            host_snapshots.export_host_snapshot(self.remote_db_path, snap_file, host_id="peer-1", display_name="Peer 1")
+            with sqlite3.connect(snap_file) as conn:
+                conn.execute(sql_stmt)
+                conn.commit()
+            host_snapshots.reset_inbox_cache()
+            remotes_after, issues = host_snapshots.list_remote_hosts(self.local_db_path, local_host_id="local-box")
+            self.assertTrue(any(i["kind"] == "rejected_snapshot" for i in issues), f"Expected rejection for: {sql_stmt}")
+            self.assertEqual(remotes_after[0].version, valid_version)
+
         # 5) Last valid version still serves Usage and Requests cleanly.
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
             usage = dashboard_api.load_unibase_usage(self.local_db_path, host="all", local_host_id="local-box")
@@ -871,9 +887,9 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
 
-        def make_v2(meta_obj):
+        def make_v2(meta_obj, digest="0" * 20):
             enc = base64.urlsafe_b64encode(json.dumps(meta_obj).encode("utf-8")).decode("ascii").rstrip("=")
-            return f"v2:{enc}:{'0' * 64}"
+            return f"v2:{enc}:{digest}"
 
         malformed_tokens = [
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [["only-one"]], "f": ["local", "all", None, None, False, "UTC", "none"]}),
@@ -881,7 +897,14 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             make_v2({"h": "local", "g": 1, "b": {"local": 10**40}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
             make_v2({"h": "local", "g": 1, "b": {"local": True}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
             make_v2({"h": "local", "g": 1, "b": {"local": -5}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
-            f"1:{10**40}:deadbeef",
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}, digest="not-a-digest"),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}, digest="0" * 64),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}, digest="A" * 20),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", "bad-ts", None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, "false", "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": [123, "all", None, None, False, "UTC", "none"]}),
+            f"1:{10**40}:{'0' * 20}",
+            "1:1:not-a-digest",
         ]
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
             for tok in malformed_tokens:
@@ -890,7 +913,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
                 self.assertEqual(ctx_err.exception.code, 400, f"Expected 400 for malformed token {tok}")
                 ctx_err.exception.close()
 
-            # Well-formed token with wrong host returns 409 (not 400).
+            # Well-formed token with valid 20-char hex digest and wrong host returns 409 (not 400).
             stale_tok = make_v2({
                 "h": "host-b", "g": 1, "b": {"host-b": 1}, "v": [["host-b", "v1"]],
                 "f": ["host-b", "all", None, None, False, "UTC", "none"],
@@ -899,6 +922,34 @@ class HostSnapshotsFederationTests(unittest.TestCase):
                 urlopen(f"http://127.0.0.1:{port}/api/requests?host=local&snapshot={stale_tok}")
             self.assertEqual(ctx_err.exception.code, 409)
             ctx_err.exception.close()
+
+    def test_inbox_scan_pending_reflects_initial_background_scan_lifecycle(self):
+        import threading
+
+        host_snapshots.reset_inbox_cache()
+        self.assertFalse(host_snapshots.is_inbox_scan_pending(self.local_db_path))
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_sync = host_snapshots.sync_inbox_snapshots
+
+        def blocked_sync(*args, **kwargs):
+            entered.set()
+            release.wait(timeout=5.0)
+            return orig_sync(*args, **kwargs)
+
+        with patch.object(host_snapshots, "sync_inbox_snapshots", side_effect=blocked_sync):
+            self.assertTrue(host_snapshots.schedule_inbox_sync(self.local_db_path, local_host_id="local-box"))
+            self.assertTrue(entered.wait(timeout=5.0))
+            self.assertTrue(host_snapshots.is_inbox_scan_pending(self.local_db_path))
+            release.set()
+
+        # Wait briefly for worker thread to exit.
+        import time
+        deadline = time.monotonic() + 5.0
+        while host_snapshots.is_inbox_scan_pending(self.local_db_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(host_snapshots.is_inbox_scan_pending(self.local_db_path))
 
 
 if __name__ == "__main__":

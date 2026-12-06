@@ -277,6 +277,7 @@ _LAST_INBOX_ISSUES: dict[tuple[str, tuple[str, ...]], list[dict[str, object]]] =
 # Coalesced background inbox scan state keyed by (resolved_unibase_path, normalized_sync_dirs).
 _INBOX_SCAN_JOBS: dict[tuple[str, tuple[str, ...]], dict[str, object]] = {}
 _INBOX_SCAN_JOBS_LOCK = threading.Lock()
+_INBOX_INITIAL_SCAN_DONE: set[tuple[str, tuple[str, ...]]] = set()
 
 
 def _inbox_state_key(
@@ -292,8 +293,24 @@ def reset_inbox_cache() -> None:
     with _INBOX_LOCK:
         _CONTENT_VALIDATION_CACHE.clear()
         _LAST_INBOX_ISSUES.clear()
+        _INBOX_INITIAL_SCAN_DONE.clear()
     with _INBOX_SCAN_JOBS_LOCK:
         _INBOX_SCAN_JOBS.clear()
+
+
+def is_inbox_scan_pending(
+    unibase_path: Path,
+    *,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> bool:
+    """Return True while a scheduled initial background inbox scan has not finished yet."""
+    state_key = _inbox_state_key(unibase_path, sync_dirs)
+    with _INBOX_LOCK:
+        if state_key in _INBOX_INITIAL_SCAN_DONE:
+            return False
+    with _INBOX_SCAN_JOBS_LOCK:
+        job = _INBOX_SCAN_JOBS.get(state_key)
+        return bool(job and job.get("running"))
 
 
 def _mkdir_private(path: Path) -> None:
@@ -656,21 +673,33 @@ def validate_snapshot_file(
             meta = dict(meta_rows[0])
             if type(meta["format_version"]) is not int or meta["format_version"] != SNAPSHOT_FORMAT_VERSION:
                 raise SnapshotValidationError("Unsupported snapshot format version; upgrade MeterMesh viewer")
-            if not isinstance(meta["host_id"], str):
+            if not isinstance(meta["host_id"], str) or "\x00" in meta["host_id"]:
                 raise SnapshotValidationError("Invalid host_meta host_id type")
             host_id = validate_host_id(meta["host_id"])
-            if not isinstance(meta["display_name"], str) or len(meta["display_name"]) > 200:
+            if (
+                not isinstance(meta["display_name"], str)
+                or "\x00" in meta["display_name"]
+                or len(meta["display_name"]) > 200
+                or len(meta["display_name"].encode("utf-8")) > 800
+            ):
                 raise SnapshotValidationError("Invalid host_meta display_name")
             display_name = safe_display_label(meta["display_name"], host_id)
-            if not isinstance(meta["exported_at"], str) or len(meta["exported_at"]) > 64:
+            if not isinstance(meta["exported_at"], str) or "\x00" in meta["exported_at"] or len(meta["exported_at"]) > 64:
                 raise SnapshotValidationError("Invalid host_meta exported_at")
             exported_at, _ = _parse_iso_timestamp(meta["exported_at"], allow_none=False)
             if meta["source_last_indexed_at"] is not None and (
-                not isinstance(meta["source_last_indexed_at"], str) or len(meta["source_last_indexed_at"]) > 64
+                not isinstance(meta["source_last_indexed_at"], str)
+                or "\x00" in meta["source_last_indexed_at"]
+                or len(meta["source_last_indexed_at"]) > 64
             ):
                 raise SnapshotValidationError("Invalid host_meta source_last_indexed_at")
             source_last_indexed_at, _ = _parse_iso_timestamp(meta["source_last_indexed_at"], allow_none=True)
-            if not isinstance(meta["app_version"], str) or len(meta["app_version"]) > 64:
+            if (
+                not isinstance(meta["app_version"], str)
+                or "\x00" in meta["app_version"]
+                or len(meta["app_version"]) > 64
+                or len(meta["app_version"].encode("utf-8")) > 256
+            ):
                 raise SnapshotValidationError("Invalid host_meta app_version")
             app_version = safe_display_label(meta["app_version"], "")
             declared_count = meta["event_count"]
@@ -753,8 +782,49 @@ def validate_snapshot_file(
                     "Snapshot contains unsupported provider; upgrade MeterMesh viewer"
                 )
 
-            # Verify ISO timestamps, timestamp_utc <-> occurred_at agreement, and finite costs.
-            for row in conn.execute("select timestamp_utc, occurred_at, cost_usd from active_events"):
+            # Verify strict UTF-8 decoding, absence of embedded NUL bytes, Python
+            # length/byte bounds across all TEXT columns, ISO timestamps, and finite costs.
+            text_limits = (
+                ("provider", 64, False),
+                ("event_key", 1000, False),
+                ("stream_key", 1000, False),
+                ("timestamp_utc", 64, False),
+                ("model", 500, False),
+                ("native_provider_id", 200, True),
+                ("semantics", 100, False),
+                ("classification", 100, False),
+                ("cost_kind", 32, False),
+            )
+            for row in conn.execute(
+                """
+                select provider,
+                       event_key,
+                       stream_key,
+                       timestamp_utc,
+                       model,
+                       native_provider_id,
+                       semantics,
+                       classification,
+                       cost_kind,
+                       occurred_at,
+                       cost_usd
+                from active_events
+                """
+            ):
+                for col_name, max_chars, nullable in text_limits:
+                    val = row[col_name]
+                    if val is None:
+                        if not nullable:
+                            raise SnapshotValidationError(f"Snapshot contains null {col_name}")
+                        continue
+                    if (
+                        not isinstance(val, str)
+                        or "\x00" in val
+                        or (not nullable and not val)
+                        or len(val) > max_chars
+                        or len(val.encode("utf-8")) > max_chars * 4
+                    ):
+                        raise SnapshotValidationError(f"Snapshot contains invalid {col_name} text value")
                 _, parsed_dt = _parse_iso_timestamp(row["timestamp_utc"], allow_none=False)
                 assert parsed_dt is not None
                 if abs(int(parsed_dt.timestamp()) - int(row["occurred_at"])) > 2:
@@ -1451,6 +1521,7 @@ def sync_inbox_snapshots(
 
         with _INBOX_LOCK:
             _LAST_INBOX_ISSUES[state_key] = [dict(item) for item in issues]
+            _INBOX_INITIAL_SCAN_DONE.add(state_key)
 
     return issues
 

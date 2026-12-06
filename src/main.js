@@ -1807,7 +1807,7 @@ async function ensureRequests(data, force = false, allowSnapshotRetry = true) {
     }
     const payload = await response.json();
     if (requestsController !== controller) return;
-    if (payload.host && payload.host !== activeHost) {
+    if (payload.host && payload.host !== activeHost && !payload.inbox_scan_pending) {
       invalidateDashboardCaches();
       void refresh();
       return;
@@ -1847,7 +1847,7 @@ async function loadRequestChildren(data, bucket, childPage) {
       throw new Error(`Requests API returned HTTP ${response.status}`);
     }
     const payload = await response.json();
-    if (payload.host && payload.host !== activeHost) {
+    if (payload.host && payload.host !== activeHost && !payload.inbox_scan_pending) {
       invalidateDashboardCaches();
       void refresh();
       return;
@@ -2122,7 +2122,8 @@ async function refreshSourceChanges() {
 function scheduleSourceSyncPoll(data) {
   if (sourceSyncPollTimer) window.clearTimeout(sourceSyncPollTimer);
   const syncing = isWrappedSyncing(data, { syncStatusPending: pendingSourceSyncConflict !== null });
-  const delay = syncing ? 1000 : data.fresh_at ? 30000 : 2000;
+  const inboxScanPending = Boolean(data.inbox_scan_pending);
+  const delay = (syncing || inboxScanPending) ? 1000 : data.fresh_at ? 30000 : 2000;
   const timer = window.setTimeout(async () => {
     const provider = activeProvider;
     const host = activeHost;
@@ -2142,8 +2143,17 @@ function scheduleSourceSyncPoll(data) {
       const nextHostsSig = Array.isArray(payload.hosts)
         ? JSON.stringify(payload.hosts.map((item) => [item.host_id, item.version || ""]))
         : currentHostsSig;
+      const currentRemoteIssues = JSON.stringify(currentData.remote_issues || []);
+      const nextRemoteIssues = Object.hasOwn(payload, "remote_issues")
+        ? JSON.stringify(payload.remote_issues || [])
+        : currentRemoteIssues;
+      const remoteIssuesChanged = nextRemoteIssues !== currentRemoteIssues;
+      const inboxScanFinished = Boolean(currentData.inbox_scan_pending) && payload.inbox_scan_pending === false;
       const remoteScopeChanged = Boolean(payload.host && currentData.host && payload.host !== currentData.host);
-      const remoteChanged = nextRemoteVersions !== currentRemoteVersions || nextHostsSig !== currentHostsSig || remoteScopeChanged;
+      const remoteChanged = nextRemoteVersions !== currentRemoteVersions
+        || nextHostsSig !== currentHostsSig
+        || remoteScopeChanged
+        || inboxScanFinished;
       const nextSync = payload.source_sync || currentData.sync;
       const syncRunning = nextSync?.state === "running";
       const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
@@ -2176,6 +2186,16 @@ function scheduleSourceSyncPoll(data) {
         }
       }
       const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
+      if (remoteIssuesChanged) {
+        diagnosticsCache.clear();
+        diagnosticsErrors.clear();
+        usageCache.clear();
+        currentData = { ...currentData, remote_issues: payload.remote_issues || [] };
+        if (activeTableView === "diagnostics") {
+          render({ ...currentData, sync: nextSync, operation, fresh_at: freshAt });
+          return;
+        }
+      }
       if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || freshAt !== currentData.fresh_at) {
         pendingSourceSyncConflict = null;
         render({ ...currentData, sync: nextSync, operation, fresh_at: freshAt });
@@ -2265,7 +2285,7 @@ async function ensureDiagnostics(data, force = false) {
     if (!response.ok) throw new Error(`Diagnostics API returned HTTP ${response.status}`);
     const payload = await response.json();
     if (diagnosticsController !== controller) return;
-    if (payload.host && payload.host !== activeHost) {
+    if (payload.host && payload.host !== activeHost && !payload.inbox_scan_pending) {
       invalidateDashboardCaches();
       void refresh();
       return;
@@ -2964,7 +2984,7 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
     }
     let conflictBeforeLoad = pendingSourceSyncConflict;
     let data = await load(activeRange, startupAttempt > 0);
-    if (data.host && data.host !== activeHost) {
+    if (data.host && data.host !== activeHost && !data.inbox_scan_pending) {
       activeHost = normalizeHost(data.host);
       syncUrl();
     }

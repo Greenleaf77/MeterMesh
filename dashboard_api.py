@@ -50,6 +50,7 @@ from host_snapshots import (
     auto_export_local_snapshot,
     export_host_snapshot,
     forget_remote_host,
+    is_inbox_scan_pending,
     list_remote_hosts,
     normalize_host_scope,
     open_federated_connection,
@@ -1990,6 +1991,19 @@ def _chart_days_from_aggregate_rows(rows: list[dict], filters: dict[str, str | i
     }
 
 
+def _scoped_remote_issues(ctx: FederatedReadContext | None) -> list[dict[str, object]]:
+    if ctx is None or ctx.host == "local":
+        return []
+    if ctx.host == "all":
+        return list(ctx.remote_issues)
+    # Keep unattributed inbox-level issues at host=all scope so an unrelated
+    # rejected file never shows up as an error on a healthy remote host.
+    return [
+        issue for issue in ctx.remote_issues
+        if issue.get("host_id") == ctx.host
+    ]
+
+
 def _diagnostics_from_unibase(
     unibase: Unibase,
     provider: str,
@@ -2063,18 +2077,11 @@ def _diagnostics_from_unibase(
     ]
     if ctx is None or ctx.host == "local":
         remote_hosts: list[dict[str, object]] = []
-        remote_issues: list[dict[str, object]] = []
     elif ctx.host == "all":
         remote_hosts = [record.to_public_dict() for record in ctx.all_remotes]
-        remote_issues = list(ctx.remote_issues)
     else:
         remote_hosts = [record.to_public_dict() for record in ctx.attached_remotes]
-        # Keep unattributed inbox-level issues at host=all scope so an unrelated
-        # rejected file never shows up as an error on a healthy remote host.
-        remote_issues = [
-            issue for issue in ctx.remote_issues
-            if issue.get("host_id") == ctx.host
-        ]
+    remote_issues = _scoped_remote_issues(ctx)
     return {
         "host": ctx.host if ctx else "local",
         "summary": summary,
@@ -2175,6 +2182,8 @@ def load_unibase_usage(
         public_hosts = ctx.public_hosts()
         remote_versions = [list(item) for item in ctx.version_fingerprint]
         host_coverage = ctx.remote_coverage
+        scoped_remote_issues = _scoped_remote_issues(ctx)
+        inbox_scan_pending = is_inbox_scan_pending(unibase_path, sync_dirs=sync_dirs)
         diagnostics_ctx = ctx
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
@@ -2317,6 +2326,8 @@ def load_unibase_usage(
         "hosts": public_hosts,
         "host_coverage": host_coverage,
         "remote_versions": remote_versions,
+        "remote_issues": scoped_remote_issues,
+        "inbox_scan_pending": inbox_scan_pending,
         "data_source": "Unibase",
         "supports_diagnostics": True,
         "generation": settings["generation"],
@@ -2444,6 +2455,9 @@ def _requests_snapshot_digest(rows) -> str:
     return digest.hexdigest()[:20]
 
 
+_REQUESTS_DIGEST_RE = re.compile(r"^[0-9a-f]{20}$")
+
+
 class SnapshotConflict(RuntimeError):
     pass
 
@@ -2558,7 +2572,7 @@ def load_requests(
                     if len(parts) != 3:
                         raise ValueError("Invalid snapshot format")
                     _, encoded_meta, expected_digest = parts
-                    if not encoded_meta or not expected_digest or len(expected_digest) > 128:
+                    if not encoded_meta or not _REQUESTS_DIGEST_RE.fullmatch(expected_digest):
                         raise ValueError("Invalid snapshot digest")
                     padded = encoded_meta + "=" * (-len(encoded_meta) % 4)
                     meta = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
@@ -2579,6 +2593,18 @@ def load_requests(
                         or len(raw_filters) != len(normalized_filter_sig)
                     ):
                         raise ValueError("Invalid snapshot bounds")
+                    if (
+                        not isinstance(raw_filters[0], str) or not raw_filters[0]
+                        or not isinstance(raw_filters[1], str) or not raw_filters[1]
+                        or not isinstance(raw_filters[4], bool)
+                        or not isinstance(raw_filters[5], str) or not raw_filters[5]
+                        or not isinstance(raw_filters[6], str) or not raw_filters[6]
+                    ):
+                        raise ValueError("Invalid snapshot filter types")
+                    if raw_filters[2] is not None:
+                        _parse_nonneg_int64(raw_filters[2], from_json=True)
+                    if raw_filters[3] is not None:
+                        _parse_nonneg_int64(raw_filters[3], from_json=True)
                     host_bounds = {}
                     for k, v in raw_bounds.items():
                         if not isinstance(k, str) or not k:
@@ -2610,7 +2636,7 @@ def load_requests(
                     if len(parts) != 3:
                         raise ValueError("Invalid snapshot format")
                     snapshot_generation_text, max_event_text, expected_digest = parts
-                    if not expected_digest:
+                    if not _REQUESTS_DIGEST_RE.fullmatch(expected_digest):
                         raise ValueError("Invalid snapshot digest")
                     snapshot_generation = _parse_nonneg_int64(snapshot_generation_text, from_json=False)
                     local_max_event_id = _parse_nonneg_int64(max_event_text, from_json=False)
@@ -4163,19 +4189,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_host_id=resolved_local_id,
                 local_display_name=self.host_name,
             ) as ctx:
-                issues_sig = (
-                    tuple(
-                        (
-                            str(item.get("kind") or ""),
-                            str(item.get("host_id") or ""),
-                            str(item.get("label") or ""),
-                            str(item.get("severity") or ""),
-                            str(item.get("message") or ""),
-                        )
-                        for item in ctx.remote_issues
+                scoped_issues = _scoped_remote_issues(ctx)
+                issues_sig = tuple(
+                    (
+                        str(item.get("kind") or ""),
+                        str(item.get("host_id") or ""),
+                        str(item.get("label") or ""),
+                        str(item.get("severity") or ""),
+                        str(item.get("message") or ""),
                     )
-                    if include_diagnostics
-                    else ()
+                    for item in scoped_issues
                 )
                 cache_key = (
                     str(self.unibase_path), generation, settings_revision, today.isoformat(),
@@ -4250,6 +4273,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             USAGE_RESPONSE_CACHE.popitem(last=False)
                 payload["sync"] = sync
                 payload["fresh_at"] = fresh_at
+                payload["remote_issues"] = scoped_issues
+                payload["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
                 payload["available_providers"] = available_providers(
                     database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
                     zcode_live_db=self.zcode_db_path,
@@ -4402,6 +4427,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_display_name=self.host_name,
             )
             payload["sync"] = source_refresh_status()
+            payload["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
             status = 200
         except SnapshotConflict as exc:
             payload = {"error": str(exc)}
@@ -4685,7 +4711,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status["remote_versions"] = [list(item) for item in ctx.version_fingerprint]
                 status["all_remote_versions"] = [[r.host_id, r.version] for r in ctx.all_remotes]
                 status["remote_hosts"] = [record.to_public_dict() for record in ctx.all_remotes]
-                status["remote_issues"] = list(ctx.remote_issues)
+                status["remote_issues"] = _scoped_remote_issues(ctx)
+                status["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
                 if ctx.includes_local:
                     status["fresh_at"] = unibase_freshness(database, provider)
                 elif ctx.attached_remotes:
