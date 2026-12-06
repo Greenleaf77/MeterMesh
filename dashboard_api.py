@@ -5249,6 +5249,8 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     log_stream = sys.stderr if to_stdout else sys.stdout
 
     def _guard_protected_db_target(target_path: Path, *, target_label: str) -> None:
+        if target_path.is_symlink():
+            raise ValueError(f"{target_label} must not be a symlink")
         protected_dbs = (
             ("Unibase database", unibase_path),
             ("Codex database", args.db.expanduser()),
@@ -5257,15 +5259,16 @@ def run_export_cli(argv: list[str] | None = None) -> None:
             ("CLIProxy database", args.cliproxy_db.expanduser()),
         )
         dst_resolved = target_path.expanduser().resolve(strict=False)
+        dst_norm = os.path.normcase(str(dst_resolved))
         for db_label, db_path in protected_dbs:
             src_resolved = db_path.expanduser().resolve(strict=False)
             forbidden = {
-                src_resolved,
-                Path(str(src_resolved) + "-wal"),
-                Path(str(src_resolved) + "-shm"),
-                Path(str(src_resolved) + "-journal"),
+                os.path.normcase(str(src_resolved)),
+                os.path.normcase(str(src_resolved) + "-wal"),
+                os.path.normcase(str(src_resolved) + "-shm"),
+                os.path.normcase(str(src_resolved) + "-journal"),
             }
-            if dst_resolved in forbidden:
+            if dst_norm in forbidden:
                 raise ValueError(
                     f"{target_label} must not overwrite the configured {db_label} or its SQLite sidecars"
                 )
@@ -5283,15 +5286,34 @@ def run_export_cli(argv: list[str] | None = None) -> None:
                 except OSError:
                     pass
 
+    def _guard_meta_vs_output(meta_target: Path, snap_target: Path) -> None:
+        output_resolved = snap_target.expanduser().resolve(strict=False)
+        meta_resolved = meta_target.expanduser().resolve(strict=False)
+        if os.path.normcase(str(meta_resolved)) in {
+            os.path.normcase(str(output_resolved)),
+            os.path.normcase(str(output_resolved) + "-wal"),
+            os.path.normcase(str(output_resolved) + "-shm"),
+            os.path.normcase(str(output_resolved) + "-journal"),
+        }:
+            raise ValueError("--meta-out path must not overwrite the snapshot output path")
+        for candidate in (
+            snap_target,
+            Path(str(snap_target) + "-wal"),
+            Path(str(snap_target) + "-shm"),
+            Path(str(snap_target) + "-journal"),
+        ):
+            try:
+                if meta_target.exists() and candidate.exists() and os.path.samefile(meta_target, candidate):
+                    raise ValueError("--meta-out path must not overwrite the snapshot output path")
+            except OSError:
+                pass
+
     output_path: Path | None = None
     if not to_stdout:
         try:
             output_path = Path(args.output).expanduser()
         except (RuntimeError, ValueError, OSError):
             print("Export aborted: invalid output path", file=sys.stderr, flush=True)
-            sys.exit(1)
-        if output_path.is_symlink():
-            print("Export aborted: output path must not be a symlink", file=sys.stderr, flush=True)
             sys.exit(1)
         try:
             _check_not_source_db_target(unibase_path, output_path)
@@ -5307,40 +5329,14 @@ def run_export_cli(argv: list[str] | None = None) -> None:
         except (RuntimeError, ValueError, OSError):
             print("Export aborted: invalid --meta-out path", file=sys.stderr, flush=True)
             sys.exit(1)
-        if meta_out_path.is_symlink():
-            print("Export aborted: --meta-out must not be a symlink", file=sys.stderr, flush=True)
-            sys.exit(1)
         try:
             _check_not_source_db_target(unibase_path, meta_out_path)
             _guard_protected_db_target(meta_out_path, target_label="--meta-out path")
+            if output_path is not None:
+                _guard_meta_vs_output(meta_out_path, output_path)
         except ValueError as exc:
             print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
             sys.exit(1)
-        if output_path is not None:
-            output_resolved = output_path.resolve(strict=False)
-            meta_resolved = meta_out_path.resolve(strict=False)
-            if meta_resolved in {
-                output_resolved,
-                Path(str(output_resolved) + "-wal"),
-                Path(str(output_resolved) + "-shm"),
-                Path(str(output_resolved) + "-journal"),
-            }:
-                print(
-                    "Export aborted: --meta-out path must not overwrite the snapshot output path",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                sys.exit(1)
-            try:
-                if meta_out_path.exists() and output_path.exists() and os.path.samefile(meta_out_path, output_path):
-                    print(
-                        "Export aborted: --meta-out path must not overwrite the snapshot output path",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    sys.exit(1)
-            except OSError:
-                pass
 
     with contextlib.redirect_stdout(log_stream):
         if args.refresh:
@@ -5378,14 +5374,32 @@ def run_export_cli(argv: list[str] | None = None) -> None:
             )
             sys.exit(1)
 
+    # Re-run target guards after --refresh so newly created DB files on case-insensitive
+    # filesystems (e.g. macOS APFS) are caught via os.path.samefile before any write.
+    if output_path is not None:
+        try:
+            _check_not_source_db_target(unibase_path, output_path)
+            _guard_protected_db_target(output_path, target_label="Export output path")
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+
     meta = export_host_snapshot(
         unibase_path,
-        None if to_stdout else Path(args.output),
+        None if to_stdout else output_path,
         host_id=args.host_id,
         display_name=args.host_name,
         to_stdout=to_stdout,
     )
     if meta_out_path is not None:
+        try:
+            _check_not_source_db_target(unibase_path, meta_out_path)
+            _guard_protected_db_target(meta_out_path, target_label="--meta-out path")
+            if output_path is not None:
+                _guard_meta_vs_output(meta_out_path, output_path)
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
         meta_out_path.parent.mkdir(parents=True, exist_ok=True)
         meta_payload = {
             "host_id": meta["host_id"],

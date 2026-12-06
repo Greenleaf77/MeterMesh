@@ -578,12 +578,12 @@ def _check_not_source_db_target(unibase_path: Path, output_path: Path) -> None:
     src_resolved = unibase_path.expanduser().resolve(strict=False)
     dst_resolved = output_path.expanduser().resolve(strict=False)
     forbidden = {
-        src_resolved,
-        Path(str(src_resolved) + "-wal"),
-        Path(str(src_resolved) + "-shm"),
-        Path(str(src_resolved) + "-journal"),
+        os.path.normcase(str(src_resolved)),
+        os.path.normcase(str(src_resolved) + "-wal"),
+        os.path.normcase(str(src_resolved) + "-shm"),
+        os.path.normcase(str(src_resolved) + "-journal"),
     }
-    if dst_resolved in forbidden:
+    if os.path.normcase(str(dst_resolved)) in forbidden:
         raise ValueError("Export output path must not overwrite the live Unibase database or its SQLite sidecars")
     try:
         if output_path.exists() and unibase_path.exists() and os.path.samefile(unibase_path, output_path):

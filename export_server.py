@@ -433,13 +433,15 @@ class ExportCacheManager:
         validated_host_id = str(validated["host_id"])
         validated_display_name = str(validated["display_name"])
         validated_event_count = int(validated["event_count"])
-        validated_last_indexed = (
-            str(validated["source_last_indexed_at"]) if validated["source_last_indexed_at"] else None
-        )
         validated_app_version = str(validated.get("app_version") or APP_VERSION)
 
         with self._state_lock:
             prev = self._current
+        # Preserve the cached snapshot and ETag whenever the transactional Unibase
+        # generation/state and host identity are unchanged. Intentionally exclude
+        # source_last_indexed_at here because headless --refresh stamps claude/live's
+        # last_successful_scan on every no-op tick even with 0 new events, which would
+        # otherwise rotate the SHA-256 and defeat If-None-Match / 304 Not Modified.
         if (
             prev is not None
             and prev.snapshot_path.is_file()
@@ -793,6 +795,7 @@ class ExportHTTPServer(ThreadingHTTPServer):
 
 class ExportRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    default_request_version = "HTTP/1.1"
     server_version = "MeterMeshExport"
     sys_version = ""
 
@@ -877,7 +880,9 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def parse_request(self, header_deadline: float | None = None) -> bool:
-        self.command = None  # type: ignore[assignment]
+        self.requestline = ""
+        self.path = ""
+        self.command = "HEAD" if self.raw_requestline.startswith((b"HEAD ", b"HEAD\t")) else ""
         self.request_version = version = self.default_request_version
         self.close_connection = True
         if not self.raw_requestline.endswith(b"\n"):
@@ -949,12 +954,16 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         server: ExportHTTPServer = self.server  # type: ignore[assignment]
         header_deadline = time.monotonic() + server.header_timeout
+        self.requestline = ""
+        self.request_version = self.default_request_version
+        self.command = ""
+        self.path = ""
         try:
             self.raw_requestline = self._read_line_with_deadline(MAX_REQUEST_LINE_BYTES + 2, header_deadline)
             if len(self.raw_requestline) > MAX_REQUEST_LINE_BYTES:
                 self.requestline = ""
-                self.request_version = ""
-                self.command = ""
+                self.request_version = self.default_request_version
+                self.command = "HEAD" if self.raw_requestline.startswith((b"HEAD ", b"HEAD\t")) else ""
                 self.close_connection = True
                 self._send_json(HTTPStatus.REQUEST_URI_TOO_LONG, {"error": "Request line too long"})
                 return
@@ -1002,6 +1011,8 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
         if not suppress_body:
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                 self.wfile.write(body)
+        with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
+            self.wfile.flush()
 
     def _reject_request_body(self, *, head_only: bool = False) -> bool:
         if self.headers.get_all("Transfer-Encoding"):

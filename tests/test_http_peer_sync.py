@@ -1708,6 +1708,201 @@ class HttpPeerSyncTests(unittest.TestCase):
         u_resp.read()
         self.assertEqual(u_resp.status, 400)
 
+    def test_pr25_re_review_edge_cases(self):
+        import socket
+
+        token_file = self._write_private_file(self.root / "rerev.token", VALID_TOKEN, mode=0o600)
+
+        # 1. Empty / whitespace-only ca_cert MUST fail instead of falling back to system CA store.
+        empty_ca = self._write_private_file(self.root / "empty-ca.pem", "", mode=0o600)
+        ws_ca = self._write_private_file(self.root / "ws-ca.pem", "   \n\t\n", mode=0o600)
+        with self.assertRaises(http_peer_sync.PeerConfigError):
+            http_peer_sync._build_client_ssl_context(empty_ca)
+        with self.assertRaises(http_peer_sync.PeerConfigError):
+            http_peer_sync._build_client_ssl_context(ws_ca)
+
+        # 2. Case-insensitive normcase preflight + post-refresh re-guard before writing --meta-out.
+        ci_dir = self.root / "ci-test"
+        ci_dir.mkdir(parents=True, exist_ok=True)
+        ci_unibase = ci_dir / "unibase.db"
+        ci_meta_upper = ci_dir / "Unibase.db"
+        ci_snap = ci_dir / "out.mm.sqlite"
+        with patch.object(os.path, "normcase", side_effect=lambda p: str(p).lower()):
+            with self.assertRaises(SystemExit) as ex_ci:
+                dashboard_api.run_export_cli([
+                    str(ci_snap),
+                    "--unibase-db", str(ci_unibase),
+                    "--meta-out", str(ci_meta_upper),
+                ])
+            self.assertEqual(ex_ci.exception.code, 1)
+        # Also verify post-refresh re-guard catches a samefile collision created during --refresh.
+        real_samefile = os.path.samefile
+
+        def sim_apfs_samefile(a, b):
+            if {Path(a).name, Path(b).name} == {"unibase.db", "Unibase.db"}:
+                return True
+            return real_samefile(a, b)
+
+        ci_unibase_2 = ci_dir / "case2" / "unibase.db"
+        ci_meta_2 = ci_dir / "case2" / "Unibase.db"
+        ci_snap_2 = ci_dir / "case2" / "out.mm.sqlite"
+        with patch.object(os.path, "samefile", side_effect=sim_apfs_samefile), patch.object(
+            Path, "exists", autospec=True, side_effect=lambda p: (
+                ci_unibase_2.is_file() if p == ci_meta_2 else os.path.exists(p)
+            )
+        ):
+            with self.assertRaises(SystemExit) as ex_post:
+                dashboard_api.run_export_cli([
+                    str(ci_snap_2),
+                    "--refresh",
+                    "--unibase-db", str(ci_unibase_2),
+                    "--meta-out", str(ci_meta_2),
+                    "--db", str(self.root / "no-codex.db"),
+                    "--opencode-db", str(self.root / "no-oc.db"),
+                    "--claude-projects", str(self.root / "no-claude"),
+                    "--antigravity-dir", str(self.root / "no-ag"),
+                    "--zcode-db", str(self.root / "no-zc.db"),
+                    "--cliproxy-db", str(self.root / "no-cp.db"),
+                ])
+            self.assertEqual(ex_post.exception.code, 1)
+        # Unibase DB created during --refresh MUST remain intact SQLite (not overwritten with JSON)!
+        self.assertTrue(ci_unibase_2.read_bytes().startswith(b"SQLite format 3\x00"))
+
+        # 3. Worker early-exit path consumes _pending_rerun / latest peer revision without dropping pull.
+        early_cfg = self._write_private_file(
+            self.root / "early-exit-peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "early-vps",
+                    "display_name": "Early VPS",
+                    "url": "http://127.0.0.1:1111",
+                    "allow_insecure_loopback": True,
+                    "token_file": str(token_file),
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+        mgr_early = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=early_cfg, explicit_peers_file=True)
+        self.addCleanup(mgr_early.stop)
+        mgr_early.reload_config(force=True)
+        pulled_ports: list[int] = []
+        ignore_calls = {"n": 0}
+
+        def race_is_ignored(u_path, h_id):
+            ignore_calls["n"] += 1
+            if ignore_calls["n"] == 1:
+                # While worker is checking eligibility on rev 1, hot-reload replaces endpoint to port 2222!
+                self._write_private_file(
+                    early_cfg,
+                    json.dumps({
+                        "version": 1,
+                        "peers": [{
+                            "host_id": "early-vps",
+                            "display_name": "Early VPS",
+                            "url": "http://127.0.0.1:2222",
+                            "allow_insecure_loopback": True,
+                            "token_file": str(token_file),
+                            "enabled": True,
+                        }],
+                    }),
+                    mode=0o600,
+                )
+                mgr_early.reload_config(force=True)
+                return True  # Trigger early-exit branch on rev 1!
+            return False
+
+        def record_pull(u_path, p_cfg, **kwargs):
+            pulled_ports.append(p_cfg.port)
+            return http_peer_sync.PeerPullOutcome(status="not_modified")
+
+        with patch.object(http_peer_sync, "is_host_ignored", side_effect=race_is_ignored), patch.object(
+            http_peer_sync, "pull_peer_snapshot", side_effect=record_pull
+        ):
+            token = object()
+            mgr_early._in_flight["early-vps"] = token
+            mgr_early._run_peer_pull("early-vps", token)
+        self.assertEqual(pulled_ports, [2222])
+
+        # 4. 304 Not Modified requires BOTH strict ETag (no inner strip/case-fold) AND X-MeterMesh-SHA256!
+        self._add_event(self.remote_db, "cliproxy", "e304-1", "s-304", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        _, _, ok_port = self._start_exporter(host_id="strict-304", display_name="Strict 304")
+        strict_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="strict-304",
+            display_name="Strict 304",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=ok_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+            allow_insecure_loopback=True,
+        )
+        self.assertEqual(
+            http_peer_sync.pull_peer_snapshot(self.local_db_path, strict_peer, local_host_id="loc").status,
+            "updated",
+        )
+        cached_sha = host_snapshots.read_cached_remote_host(self.local_db_path, "strict-304").sha256
+        hdr_case: dict[str, str | None] = {}
+
+        class Strict304Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(304)
+                if hdr_case.get("etag") is not None:
+                    self.send_header("ETag", hdr_case["etag"])
+                if hdr_case.get("sha") is not None:
+                    self.send_header("X-MeterMesh-SHA256", hdr_case["sha"])
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        s304 = ThreadingHTTPServer(("127.0.0.1", 0), Strict304Handler)
+        s304_port = s304.server_address[1]
+        threading.Thread(target=s304.serve_forever, daemon=True).start()
+        self.addCleanup(s304.server_close)
+        self.addCleanup(s304.shutdown)
+        p304 = dataclasses.replace(strict_peer, port=s304_port)
+
+        # Missing X-MeterMesh-SHA256 -> rejected!
+        hdr_case.update({"etag": f'W/"{cached_sha}"', "sha": None})
+        self.assertEqual(http_peer_sync.pull_peer_snapshot(self.local_db_path, p304, local_host_id="loc").error_code, "etag_mismatch")
+        # Blank X-MeterMesh-SHA256 -> rejected!
+        hdr_case.update({"etag": f'W/"{cached_sha}"', "sha": "   "})
+        self.assertEqual(http_peer_sync.pull_peer_snapshot(self.local_db_path, p304, local_host_id="loc").error_code, "etag_mismatch")
+        # Inner whitespace or uppercase ETag -> rejected!
+        hdr_case.update({"etag": f'W/" {cached_sha} "', "sha": cached_sha})
+        self.assertEqual(http_peer_sync.pull_peer_snapshot(self.local_db_path, p304, local_host_id="loc").error_code, "etag_mismatch")
+        hdr_case.update({"etag": f'W/"{cached_sha.upper()}"', "sha": cached_sha})
+        self.assertEqual(http_peer_sync.pull_peer_snapshot(self.local_db_path, p304, local_host_id="loc").error_code, "etag_mismatch")
+        # Exact matching weak ETag + X-MeterMesh-SHA256 -> accepted!
+        hdr_case.update({"etag": f'W/"{cached_sha}"', "sha": cached_sha})
+        self.assertEqual(http_peer_sync.pull_peer_snapshot(self.local_db_path, p304, local_host_id="loc").status, "not_modified")
+
+        # 5. Early request-line errors (EOF without newline, overlong HEAD) never crash and HEAD emits no body!
+        with socket.create_connection(("127.0.0.1", ok_port), timeout=2.0) as s_inc:
+            s_inc.sendall(b"HEAD /api/export HTTP/1.1")
+            s_inc.shutdown(socket.SHUT_WR)
+            raw_inc = s_inc.recv(4096)
+            head_p, _, body_p = raw_inc.partition(b"\r\n\r\n")
+            self.assertIn(b"400", head_p.splitlines()[0])
+            self.assertEqual(body_p, b"")
+
+        with socket.create_connection(("127.0.0.1", ok_port), timeout=2.0) as s_long:
+            s_long.sendall(b"HEAD /" + (b"a" * 600) + b" HTTP/1.1\r\n\r\n")
+            chunks = []
+            while True:
+                c = s_long.recv(4096)
+                if not c:
+                    break
+                chunks.append(c)
+            head_p, _, body_p = b"".join(chunks).partition(b"\r\n\r\n")
+            self.assertIn(b"414", head_p.splitlines()[0])
+            self.assertEqual(body_p, b"")
+
 
 if __name__ == "__main__":
     unittest.main()

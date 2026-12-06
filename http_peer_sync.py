@@ -551,6 +551,8 @@ def _build_client_ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
                 cadata = raw.decode("ascii")
             except UnicodeDecodeError as exc:
                 raise PeerConfigError("Peer ca_cert must be ASCII PEM text") from exc
+            if not cadata.strip():
+                raise PeerConfigError("Peer ca_cert must not be empty")
         except OSError as exc:
             raise PeerConfigError(f"Peer ca_cert could not be opened: {sanitize_error(exc)}") from exc
         finally:
@@ -797,25 +799,25 @@ def pull_peer_snapshot(
                     error_message="Remote peer returned 304 Not Modified without a matching cached snapshot",
                 )
             resp_etag_raw = (resp.getheader("ETag") or "").strip()
-            resp_etag_norm: str | None = None
+            resp_etag_val: str | None = None
             if resp_etag_raw:
                 tag = resp_etag_raw
-                if tag.startswith("W/") or tag.startswith("w/"):
-                    tag = tag[2:].strip()
+                if tag.startswith("W/"):
+                    tag = tag[2:]
                 if len(tag) >= 2 and tag[0] == '"' and tag[-1] == '"':
-                    resp_etag_norm = tag[1:-1].strip().lower() or None
-            if resp_etag_norm != sent_etag.lower():
+                    resp_etag_val = tag[1:-1]
+            if resp_etag_val != sent_etag:
                 return PeerPullOutcome(
                     status="error",
                     error_code="etag_mismatch",
                     error_message="Remote peer returned 304 Not Modified with a mismatched or missing ETag",
                 )
-            resp_sha = (resp.getheader("X-MeterMesh-SHA256") or "").strip().lower()
-            if resp_sha and resp_sha != sent_etag.lower():
+            resp_sha = (resp.getheader("X-MeterMesh-SHA256") or "").strip()
+            if not resp_sha or resp_sha != sent_etag:
                 return PeerPullOutcome(
                     status="error",
                     error_code="etag_mismatch",
-                    error_message="Remote peer returned 304 Not Modified with a mismatched snapshot digest",
+                    error_message="Remote peer returned 304 Not Modified with a missing or mismatched snapshot digest",
                 )
             current_cached = read_cached_remote_host(unibase_path, peer.host_id)
             if (
@@ -1409,8 +1411,18 @@ class PeerSyncManager:
                     state = self._states.get(host_id)
                 if peer is None or not peer.enabled or is_host_ignored(self.unibase_path, host_id):
                     with self._lock:
-                        if self._peer_revisions.get(host_id) == expected_rev:
+                        current_peer = self._peers.get(host_id)
+                        current_rev = self._peer_revisions.get(host_id)
+                        if current_rev == expected_rev:
                             self._initial_pull_done.add(host_id)
+                        should_rerun = host_id in self._pending_rerun or (
+                            current_rev != expected_rev
+                            and current_peer is not None
+                            and current_peer.enabled
+                        )
+                        if should_rerun:
+                            self._pending_rerun.discard(host_id)
+                            continue
                     return
 
                 attempt_ts = utc_now()
