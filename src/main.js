@@ -2286,7 +2286,7 @@ function scheduleSourceSyncPoll(data) {
       const nextPeerSyncPending = Object.hasOwn(payload, "peer_sync_pending")
         ? Boolean(payload.peer_sync_pending)
         : currentData.peer_sync_pending;
-      if (remoteIssuesChanged || ((peerSyncJustFinished || peerHealthChanged) && activeTableView === "diagnostics")) {
+      if (remoteIssuesChanged || peerSyncJustFinished || peerHealthChanged) {
         cancelDiagnosticsRequest();
         diagnosticsCache.clear();
         diagnosticsErrors.clear();
@@ -3100,11 +3100,12 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
     }
     let conflictBeforeLoad = pendingSourceSyncConflict;
     let data = await load(activeRange, startupAttempt > 0);
-    if (data.host && data.host !== activeHost && !data.inbox_scan_pending && !data.peer_sync_pending && data.peer_sync?.state !== "running") {
+    const remotePending = Boolean(data.inbox_scan_pending || data.peer_sync_pending || data.peer_sync?.state === "running");
+    if (data.host && data.host !== activeHost && !remotePending) {
       activeHost = normalizeHost(data.host);
       syncUrl();
     }
-    if (shouldFallbackUnavailableProvider(activeProvider, data.available_providers)) {
+    if (!remotePending && shouldFallbackUnavailableProvider(activeProvider, data.available_providers)) {
       // Availability has changed. Drop scoped renders and fetch the new scope before showing its totals.
       abortDashboardExport();
       fellBackToAll = true;

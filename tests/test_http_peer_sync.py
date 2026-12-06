@@ -1217,6 +1217,109 @@ class HttpPeerSyncTests(unittest.TestCase):
         )
         self.assertEqual(enriched[0]["transport"], "inbox")
 
+    def test_second_review_edge_cases(self):
+        # 1. reset_empty database keeps stable ETag across unchanged rebuild checks.
+        empty_db_path = self.root / "reset-empty" / "unibase.sqlite3"
+        empty_db = unibase.Unibase(empty_db_path)
+        with empty_db.connect() as conn:
+            conn.execute("update app_settings set state = 'reset_empty' where id = 1")
+            conn.commit()
+        cm_empty = export_server.ExportCacheManager(empty_db_path, host_id="empty-vps", display_name="Empty", cooldown_seconds=0.0)
+        self.assertTrue(cm_empty.rebuild_from_unibase(force=True))
+        etag1 = cm_empty.current().sha256
+        self.assertFalse(cm_empty.rebuild_from_unibase(force=False))
+        self.assertEqual(cm_empty.current().sha256, etag1)
+
+        # 2. Missing relative token file does NOT disclose filename in ExportConfigError.
+        with self.assertRaises(export_server.ExportConfigError) as ctx_err:
+            export_server.load_export_token(token_file=Path("secret-relative-name-xyz.token"))
+        self.assertNotIn("secret-relative-name-xyz.token", str(ctx_err.exception))
+
+        # 3. Repeated conflicting Content-Length headers on GET -> 400.
+        self._add_event(self.remote_db, "cliproxy", "cl-1", "s-cl", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        _, _, exp_port = self._start_exporter(host_id="cl-vps", display_name="CL")
+        import socket
+        with socket.create_connection(("127.0.0.1", exp_port), timeout=3.0) as sock:
+            raw_req = (
+                f"GET /api/export/meta HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{exp_port}\r\n"
+                f"Authorization: Bearer {VALID_TOKEN}\r\n"
+                f"Content-Length: 0\r\n"
+                f"Content-Length: 5\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_req)
+            resp_head = sock.recv(4096).decode("iso-8859-1", errors="replace")
+            self.assertIn("400", resp_head.splitlines()[0])
+
+        # 4. Unknown home-dir user (~no_such_user_xyz) in peers.json does NOT crash load or start_scheduler.
+        token_file = self._write_private_file(self.root / "edge.token", VALID_TOKEN, mode=0o600)
+        tilde_cfg = self._write_private_file(
+            self.root / "tilde-peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [
+                    {"host_id": "bad-tilde", "url": "https://example.com:8766", "token_file": "~no_such_user_metermesh_xyz/tok"},
+                    {"host_id": "cl-vps", "url": f"http://127.0.0.1:{exp_port}", "token_file": str(token_file)},
+                ],
+            }),
+            mode=0o600,
+        )
+        peers, issues = http_peer_sync.load_peers_config(tilde_cfg)
+        self.assertEqual([p.host_id for p in peers], ["cl-vps"])
+        self.assertTrue(any(i.get("host_id") == "bad-tilde" for i in issues))
+
+        # 5. Forgotten enabled peer after restart must NOT keep is_peer_sync_pending("all") True.
+        host_snapshots.forget_remote_host(self.local_db_path, "cl-vps", "FORGET cl-vps")
+        mgr_f = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=tilde_cfg, explicit_peers_file=True)
+        self.addCleanup(mgr_f.stop)
+        mgr_f.reload_config(force=True)
+        self.assertFalse(mgr_f.is_peer_sync_pending("all"))
+        self.assertFalse(mgr_f.is_peer_sync_pending("cl-vps"))
+        host_snapshots.unforget_remote_host(self.local_db_path, "cl-vps")
+
+        # 6. Replacement worker enqueued during on_snapshot_updated is NOT wiped by exiting worker's finally.
+        release_second = threading.Event()
+        second_started = threading.Event()
+        pull_calls = {"count": 0}
+        real_pull = http_peer_sync.pull_peer_snapshot
+
+        def guarded_pull(*args, **kwargs):
+            pull_calls["count"] += 1
+            if pull_calls["count"] == 2:
+                second_started.set()
+                release_second.wait(timeout=3.0)
+            return real_pull(*args, **kwargs)
+
+        def on_updated(h_id):
+            if pull_calls["count"] == 1:
+                mgr_w._enqueue_peer(h_id)
+                second_started.wait(timeout=3.0)
+
+        mgr_w = http_peer_sync.PeerSyncManager(
+            self.local_db_path,
+            peers_file=tilde_cfg,
+            explicit_peers_file=True,
+            on_snapshot_updated=on_updated,
+        )
+        self.addCleanup(mgr_w.stop)
+        mgr_w.reload_config(force=True)
+        with patch.object(http_peer_sync, "pull_peer_snapshot", side_effect=guarded_pull):
+            mgr_w.trigger_refresh(reload=False)
+            self.assertTrue(second_started.wait(timeout=3.0))
+            time.sleep(0.05)  # Give worker #1 time to exit its finally block.
+            # Worker #2 is still running, so cl-vps MUST remain in_flight and syncing!
+            self.assertEqual(mgr_w.status_snapshot()["state"], "running")
+            self.assertIn("cl-vps", mgr_w.status_snapshot()["active_hosts"])
+            release_second.set()
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if mgr_w.status_snapshot()["state"] == "idle":
+                    break
+                time.sleep(0.05)
+        self.assertEqual(mgr_w.status_snapshot()["state"], "idle")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5235,6 +5235,12 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     parser.add_argument("--antigravity-dir", type=Path, default=resolve_antigravity_dir())
     parser.add_argument("--host-id", default=None)
     parser.add_argument("--host-name", default=None)
+    parser.add_argument(
+        "--meta-out",
+        type=Path,
+        default=None,
+        help="Optional path to write JSON export metadata (including transactional source_generation).",
+    )
     args = parser.parse_args(argv)
 
     unibase_path = args.unibase_db.expanduser()
@@ -5284,6 +5290,25 @@ def run_export_cli(argv: list[str] | None = None) -> None:
         display_name=args.host_name,
         to_stdout=to_stdout,
     )
+    if args.meta_out is not None:
+        meta_path = Path(args.meta_out).expanduser()
+        meta_payload = {
+            "host_id": meta["host_id"],
+            "event_count": meta["event_count"],
+            "source_generation": list(meta["source_generation"]) if meta.get("source_generation") is not None else None,
+        }
+        tmp_meta = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(meta_payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_meta, meta_path)
+        finally:
+            if tmp_meta.exists():
+                with suppress(OSError):
+                    tmp_meta.unlink()
     print(
         f"Exported host snapshot {meta['host_id']} ({meta['display_name']}): "
         f"{meta['event_count']} active events",

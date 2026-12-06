@@ -45,6 +45,7 @@ from host_snapshots import (
     SNAPSHOT_SUFFIX,
     STREAM_CHUNK_BYTES,
     SnapshotValidationError,
+    _INBOX_LOCK,
     _mkdir_private,
     is_host_ignored,
     list_ignored_hosts,
@@ -193,8 +194,8 @@ def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PeerConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & ~0o600) != 0:
-            raise PeerConfigError(f"{label} must have exact owner-only non-executable permissions (0600)")
+        if os.name == "posix" and stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
+            raise PeerConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
         if st.st_size > max_bytes:
             raise PeerConfigError(f"{label} exceeds maximum allowed size")
         with os.fdopen(fd, "rb") as handle:
@@ -371,7 +372,17 @@ def load_peers_config(
                     "message": "Peer token_file must be a non-empty path string",
                 })
                 continue
-            token_file = Path(raw_token_file.strip()).expanduser()
+            try:
+                token_file = Path(raw_token_file.strip()).expanduser()
+            except (RuntimeError, ValueError, OSError):
+                issues.append({
+                    "kind": "peers_config_error",
+                    "host_id": host_id,
+                    "label": display_name,
+                    "severity": "bad",
+                    "message": "Peer token_file path could not be expanded",
+                })
+                continue
         else:
             if not isinstance(raw_token_env, str) or not ENV_VAR_NAME_RE.match(raw_token_env.strip()):
                 issues.append({
@@ -417,7 +428,17 @@ def load_peers_config(
                     "message": "Peer ca_cert must be a non-empty path string",
                 })
                 continue
-            ca_cert = Path(raw_ca.strip()).expanduser()
+            try:
+                ca_cert = Path(raw_ca.strip()).expanduser()
+            except (RuntimeError, ValueError, OSError):
+                issues.append({
+                    "kind": "peers_config_error",
+                    "host_id": host_id,
+                    "label": display_name,
+                    "severity": "bad",
+                    "message": "Peer ca_cert path could not be expanded",
+                })
+                continue
 
         raw_interval = entry.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS)
         if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)):
@@ -561,17 +582,92 @@ def pull_peer_snapshot(
     deadline_timer.daemon = True
     deadline_timer.start()
 
+    def _resolve_addresses(host: str, port: int) -> list[tuple]:
+        result_box: dict[str, object] = {}
+        done = threading.Event()
+
+        def _lookup() -> None:
+            try:
+                result_box["addrs"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+            except BaseException as exc:  # noqa: BLE001
+                result_box["error"] = exc
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_lookup, name="metermesh-peer-dns", daemon=True)
+        t.start()
+        if not done.wait(_remaining_timeout()):
+            raise TimeoutError("DNS resolution exceeded total pull deadline")
+        if "error" in result_box:
+            raise result_box["error"]  # type: ignore[misc]
+        addrs = result_box.get("addrs")
+        if not isinstance(addrs, list) or not addrs:
+            raise OSError("Could not resolve remote peer address")
+        return addrs
+
+    def _connect_deadline_socket(host: str, port: int) -> socket.socket:
+        nonlocal active_sock
+        last_err: BaseException | None = None
+        for af, socktype, proto, _, sa in _resolve_addresses(host, port):
+            if timed_out_event.is_set():
+                raise TimeoutError("Total pull deadline exceeded")
+            sock: socket.socket | None = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(_remaining_timeout())
+                with abort_lock:
+                    if timed_out_event.is_set():
+                        raise TimeoutError("Total pull deadline exceeded")
+                    active_sock = sock
+                sock.connect(sa)
+                return sock
+            except BaseException as exc:  # noqa: BLE001
+                last_err = exc
+                with abort_lock:
+                    if active_sock is sock:
+                        active_sock = None
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                if timed_out_event.is_set() or time.monotonic() >= deadline_mono:
+                    raise TimeoutError("Total pull deadline exceeded") from exc
+        if last_err is not None:
+            raise last_err
+        raise OSError("Could not connect to remote peer")
+
+    class _DeadlineHTTPConnection(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self.sock = _connect_deadline_socket(self.host, self.port)
+
+    class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            nonlocal active_sock
+            raw_sock = _connect_deadline_socket(self.host, self.port)
+            try:
+                raw_sock.settimeout(_remaining_timeout())
+                tls_sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+                with abort_lock:
+                    active_sock = tls_sock
+                self.sock = tls_sock
+            except BaseException:
+                with abort_lock:
+                    if active_sock is raw_sock:
+                        active_sock = None
+                with contextlib.suppress(OSError):
+                    raw_sock.close()
+                raise
+
     try:
         initial_timeout = _remaining_timeout()
         if peer.scheme == "https":
-            next_conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            next_conn: http.client.HTTPConnection = _DeadlineHTTPSConnection(
                 peer.connect_host,
                 peer.port,
                 timeout=initial_timeout,
                 context=ssl_context,
             )
         else:
-            next_conn = http.client.HTTPConnection(
+            next_conn = _DeadlineHTTPConnection(
                 peer.connect_host,
                 peer.port,
                 timeout=initial_timeout,
@@ -580,8 +676,6 @@ def pull_peer_snapshot(
             conn = next_conn
 
         conn.connect()
-        with abort_lock:
-            active_sock = conn.sock
         _apply_socket_timeout()
         conn.request("GET", "/api/export", headers=headers)
         _apply_socket_timeout()
@@ -919,7 +1013,7 @@ class PeerSyncManager:
         self._states: dict[str, PeerRuntimeState] = {}
         self._config_issues: list[dict[str, object]] = []
         self._config_sig: tuple[bool, int, int, int, int, int, int, int] | None = None
-        self._in_flight: set[str] = set()
+        self._in_flight: dict[str, object] = {}
         self._pending_rerun: set[str] = set()
         self._initial_pull_done: set[str] = set()
         self._configured = False
@@ -953,7 +1047,7 @@ class PeerSyncManager:
                 return self._configured
 
         if not exists:
-            with self._lock:
+            with _INBOX_LOCK, self._lock:
                 self._config_sig = sig
                 self._peers.clear()
                 self._states.clear()
@@ -972,9 +1066,20 @@ class PeerSyncManager:
                 return self._configured
 
         resolved_local_id = self.local_host_id or resolve_local_host_id(self.unibase_path)
-        loaded_peers, issues = load_peers_config(self.peers_file, local_host_id=resolved_local_id)
+        try:
+            loaded_peers, issues = load_peers_config(self.peers_file, local_host_id=resolved_local_id)
+        except Exception as exc:  # noqa: BLE001
+            loaded_peers = []
+            issues = [{
+                "kind": "peers_config_error",
+                "label": "HTTP peers config",
+                "severity": "bad",
+                "message": sanitize_error(exc) or "Could not parse peers.json",
+            }]
 
-        with self._lock:
+        # Acquire _INBOX_LOCK -> self._lock so peer ownership updates are strictly serialized
+        # with snapshot publication (which also acquires _INBOX_LOCK -> self._lock).
+        with _INBOX_LOCK, self._lock:
             self._config_sig = sig
             self._configured = True
             self._config_issues = issues
@@ -1004,6 +1109,7 @@ class PeerSyncManager:
 
         Sample BEFORE open_federated_connection() so a first pull completing mid-read
         can never return host='all' with peer_sync_pending=False for a bookmarked peer.
+        Forgotten peers are excluded so they never keep polling stuck at 1s.
         """
         if host_scope in {"", "local"}:
             return False
@@ -1011,18 +1117,22 @@ class PeerSyncManager:
             if not self._configured:
                 return False
             if host_scope == "all":
-                return any(
-                    peer.enabled and (h_id in self._in_flight or h_id not in self._initial_pull_done)
+                candidates = [
+                    h_id
                     for h_id, peer in self._peers.items()
-                )
-            peer = self._peers.get(host_scope)
-            if peer is None or not peer.enabled:
-                return False
-            if host_scope in self._in_flight:
-                return True
-            if host_scope in self._initial_pull_done:
-                return False
-        return not is_host_ignored(self.unibase_path, host_scope)
+                    if peer.enabled and (h_id in self._in_flight or h_id not in self._initial_pull_done)
+                ]
+            else:
+                peer = self._peers.get(host_scope)
+                if peer is None or not peer.enabled:
+                    return False
+                if host_scope not in self._in_flight and host_scope in self._initial_pull_done:
+                    return False
+                candidates = [host_scope]
+        if not candidates:
+            return False
+        ignored_ids = {str(item["host_id"]) for item in list_ignored_hosts(self.unibase_path)}
+        return any(h_id not in ignored_ids for h_id in candidates)
 
     def configured_enabled_host_ids(self) -> frozenset[str]:
         """Return enabled, non-forgotten HTTP peer host_ids (for inbox coexistence checks)."""
@@ -1087,6 +1197,7 @@ class PeerSyncManager:
         return triggered
 
     def _enqueue_peer(self, host_id: str) -> None:
+        worker_token = object()
         with self._lock:
             if host_id in self._in_flight:
                 self._pending_rerun.add(host_id)
@@ -1094,7 +1205,7 @@ class PeerSyncManager:
             peer = self._peers.get(host_id)
             if peer is None or not peer.enabled:
                 return
-            self._in_flight.add(host_id)
+            self._in_flight[host_id] = worker_token
             state = self._states.get(host_id)
             if state is not None:
                 state.syncing = True
@@ -1105,15 +1216,17 @@ class PeerSyncManager:
                 )
             executor = self._executor
         try:
-            executor.submit(self._run_peer_pull, host_id)
+            executor.submit(self._run_peer_pull, host_id, worker_token)
         except RuntimeError:
             with self._lock:
-                self._in_flight.discard(host_id)
-                state = self._states.get(host_id)
-                if state is not None:
-                    state.syncing = False
+                if self._in_flight.get(host_id) is worker_token:
+                    self._in_flight.pop(host_id, None)
+                    self._pending_rerun.discard(host_id)
+                    state = self._states.get(host_id)
+                    if state is not None:
+                        state.syncing = False
 
-    def _run_peer_pull(self, host_id: str) -> None:
+    def _run_peer_pull(self, host_id: str, worker_token: object) -> None:
         try:
             while True:
                 with self._lock:
@@ -1121,11 +1234,7 @@ class PeerSyncManager:
                     state = self._states.get(host_id)
                 if peer is None or not peer.enabled or is_host_ignored(self.unibase_path, host_id):
                     with self._lock:
-                        self._in_flight.discard(host_id)
-                        self._pending_rerun.discard(host_id)
                         self._initial_pull_done.add(host_id)
-                        if state is not None:
-                            state.syncing = False
                     return
 
                 attempt_ts = utc_now()
@@ -1188,8 +1297,8 @@ class PeerSyncManager:
                     should_rerun = host_id in self._pending_rerun
                     if should_rerun:
                         self._pending_rerun.discard(host_id)
-                    else:
-                        self._in_flight.discard(host_id)
+                    elif self._in_flight.get(host_id) is worker_token:
+                        self._in_flight.pop(host_id, None)
                         if state is not None:
                             state.syncing = False
 
@@ -1201,14 +1310,21 @@ class PeerSyncManager:
                     return
         finally:
             with self._lock:
-                self._in_flight.discard(host_id)
-                self._pending_rerun.discard(host_id)
-                state = self._states.get(host_id)
-                if state is not None:
-                    state.syncing = False
+                # Only clear ownership if this exact worker still holds the slot, so an exiting
+                # worker after on_snapshot_updated can never wipe a newly enqueued replacement pull.
+                if self._in_flight.get(host_id) is worker_token:
+                    self._in_flight.pop(host_id, None)
+                    self._pending_rerun.discard(host_id)
+                    state = self._states.get(host_id)
+                    if state is not None:
+                        state.syncing = False
 
     def start_scheduler(self, *, tick_seconds: float = SCHEDULER_TICK_SECONDS) -> bool:
-        if not self.reload_config(force=True):
+        try:
+            active = self.reload_config(force=True)
+        except Exception:  # noqa: BLE001
+            return False
+        if not active:
             return False
         if not self._ensure_scheduler_thread(tick_seconds=tick_seconds):
             return False

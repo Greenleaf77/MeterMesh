@@ -94,7 +94,7 @@ class CachedExportSnapshot:
     snapshot_path: Path
     gzip_path: Path | None
     gzip_size_bytes: int | None
-    unibase_generation: int | None
+    unibase_generation: tuple[int, str] | None
 
     def meta_dict(self) -> dict[str, object]:
         return {
@@ -190,13 +190,14 @@ def read_private_secret_file(path: Path, *, label: str = "Token file") -> str:
     try:
         fd = os.open(expanded, flags)
     except OSError as exc:
-        raise ExportConfigError(f"{label} could not be opened: {sanitize_error(exc)}") from exc
+        reason = exc.strerror or exc.__class__.__name__
+        raise ExportConfigError(f"{label} could not be opened ({reason})") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ExportConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & ~0o600) != 0:
-            raise ExportConfigError(f"{label} must have exact owner-only non-executable permissions (0600)")
+        if os.name == "posix" and stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
+            raise ExportConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
         if st.st_size > 16 * 1024:
             raise ExportConfigError(f"{label} is unexpectedly large")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
@@ -255,7 +256,7 @@ def build_tls_context(tls_cert: Path, tls_key: Path) -> ssl.SSLContext:
     try:
         context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
     except (ssl.SSLError, OSError) as exc:
-        raise ExportConfigError(f"Could not load TLS certificate/key: {sanitize_error(exc)}") from exc
+        raise ExportConfigError("Could not load TLS certificate/key") from exc
     return context
 
 
@@ -286,8 +287,8 @@ def _export_flock(lock_path: Path, *, blocking: bool = False):
             os.close(fd)
 
 
-def _read_unibase_generation(unibase_path: Path) -> int | None:
-    """Read main Unibase generation read-only from app_settings without blocking writers."""
+def _read_unibase_generation(unibase_path: Path) -> tuple[int, str] | None:
+    """Read main Unibase (generation, state) read-only from app_settings without blocking writers."""
     if not unibase_path.is_file():
         return None
     uri = unibase_path.resolve().as_uri() + "?mode=ro"
@@ -298,9 +299,7 @@ def _read_unibase_generation(unibase_path: Path) -> int | None:
             row = conn.execute("select generation, state from app_settings where id = 1").fetchone()
             if row is None:
                 return None
-            if str(row[1] or "") == "reset_empty":
-                return None
-            return int(row[0])
+            return (int(row[0]), str(row[1] or ""))
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return None
 
@@ -421,7 +420,7 @@ class ExportCacheManager:
         self,
         staged_path: Path,
         *,
-        generation: int | None,
+        generation: tuple[int, str] | None,
     ) -> CachedExportSnapshot:
         validated = validate_snapshot_file(staged_path, max_bytes=MAX_SNAPSHOT_BYTES)
         sha256_hex, size_bytes = _hash_file_sha256(staged_path)
@@ -518,8 +517,8 @@ class ExportCacheManager:
                     )
                     snapshot_generation = export_meta.get("source_generation")
                     resolved_gen = (
-                        int(snapshot_generation)
-                        if isinstance(snapshot_generation, int)
+                        (int(snapshot_generation[0]), str(snapshot_generation[1]))
+                        if isinstance(snapshot_generation, (tuple, list)) and len(snapshot_generation) == 2
                         else generation
                     )
                     self._promote_staged_export(staged_path, generation=resolved_gen)
@@ -548,6 +547,7 @@ class ExportCacheManager:
                     return False
 
                 staged_path = self.cache_dir / f".refresh.{os.getpid()}.{secrets.token_hex(6)}{SNAPSHOT_SUFFIX}"
+                meta_out_path = self.cache_dir / f".refresh-meta.{os.getpid()}.{secrets.token_hex(6)}.json"
                 cmd = [
                     sys.executable,
                     str(self.dashboard_script_path),
@@ -556,6 +556,8 @@ class ExportCacheManager:
                     "--refresh",
                     "--unibase-db",
                     str(self.unibase_path),
+                    "--meta-out",
+                    str(meta_out_path),
                     *self.refresh_provider_args,
                 ]
                 if self.host_id:
@@ -579,7 +581,13 @@ class ExportCacheManager:
                         with self._state_lock:
                             self._last_error = "Refresh did not produce a snapshot file"
                         return False
-                    generation = _read_unibase_generation(self.unibase_path)
+                    generation: tuple[int, str] | None = None
+                    if meta_out_path.is_file() and not meta_out_path.is_symlink():
+                        with contextlib.suppress(OSError, ValueError, TypeError, json.JSONDecodeError):
+                            parsed_meta = json.loads(meta_out_path.read_text(encoding="utf-8"))
+                            sg = parsed_meta.get("source_generation")
+                            if isinstance(sg, list) and len(sg) == 2:
+                                generation = (int(sg[0]), str(sg[1]))
                     self._promote_staged_export(staged_path, generation=generation)
                     self._last_build_monotonic = time.monotonic()
                     return True
@@ -588,9 +596,10 @@ class ExportCacheManager:
                         self._last_error = sanitize_error(exc) or "Refresh failed"
                     return False
                 finally:
-                    if staged_path.exists():
-                        with contextlib.suppress(OSError):
-                            staged_path.unlink()
+                    for tmp_file in (staged_path, meta_out_path):
+                        if tmp_file.exists():
+                            with contextlib.suppress(OSError):
+                                tmp_file.unlink()
 
 
 class _AuthFailureTracker:
@@ -877,7 +886,7 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
 
     def _reject_request_body(self, *, head_only: bool = False) -> bool:
-        if self.headers.get("Transfer-Encoding"):
+        if self.headers.get_all("Transfer-Encoding"):
             self.close_connection = True
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -885,10 +894,18 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
                 head_only=head_only,
             )
             return False
-        raw_cl = self.headers.get("Content-Length")
-        if raw_cl is not None:
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1:
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Ambiguous Content-Length headers"},
+                head_only=head_only,
+            )
+            return False
+        if len(cl_values) == 1:
             try:
-                cl = int(raw_cl.strip())
+                cl = int(cl_values[0].strip())
             except ValueError:
                 self.close_connection = True
                 self._send_json(

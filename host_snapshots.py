@@ -913,7 +913,7 @@ def export_host_snapshot(
             dst_conn.executescript(SNAPSHOT_SCHEMA_SQL)
 
             event_count = 0
-            source_generation: int | None = None
+            source_generation: tuple[int, str] | None = None
             with _connect_readonly_untrusted(unibase_path) as src_conn:
                 src_conn.execute("begin")
                 src_conn.row_factory = None
@@ -921,8 +921,8 @@ def export_host_snapshot(
                     gen_row = src_conn.execute(
                         "select generation, state from main.app_settings where id = 1"
                     ).fetchone()
-                    if gen_row is not None and str(gen_row[1] or "") != "reset_empty":
-                        source_generation = int(gen_row[0])
+                    if gen_row is not None:
+                        source_generation = (int(gen_row[0]), str(gen_row[1] or ""))
                 except (sqlite3.Error, ValueError, TypeError):
                     source_generation = None
                 last_scan_row = src_conn.execute(
