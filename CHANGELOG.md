@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.1 - 2026-12-06
+
+- Renamed the Settings → General `Sources` section to `Local sources` with explicit copy explaining that these entries index local sources on this machine into the local Unibase.
+- Added a read-only `Remote hosts` section in Settings → General (automatically hidden in single-host setups) showing cached remote hosts (transport badge, provider badges, event count, and sync/error state), configured uncached HTTP peers, and forgotten hosts with an interactive **Restore** button (`POST /api/hosts/unforget`) that preserves unsaved Settings drafts, survives tab switches and close/reopen races, and offers **Retry refresh** if the post-restore refresh fails.
+- Added a `Contributors` section in `README.md` and `contributors` metadata in `package.json` crediting `@Greenleaf77`, `@nisaev`, `@maximkuzmin`, and `@derban7ikus`.
+
 ## 2.6.0 - 2026-12-06
 
 - Added offline, read-side multi-machine usage federation via standalone validated SQLite host snapshots (`*.mm.sqlite`, format v1) in `host_snapshots.py`, leaving `unibase.py` and `SCHEMA_VERSION = 15` untouched. Includes CLI export (`python3 dashboard_api.py export <path|-> [--refresh] [--host-id ...] [--host-name ...] [--meta-out ...]`), read-only inbox discovery (`--sync-dir` / `METERMESH_SYNC_DIR`), opt-in auto-export (`--export-dir` / `METERMESH_EXPORT_DIR`), private `0700`/`0600` immutable cache storage with `O_NOFOLLOW`, strict schema/UTF-8/NUL/overflow validation, coalesced background inbox scanning off the read path, and read-only `ATTACH DATABASE` (`trusted_schema = OFF`, `query_only = ON`) federation across Usage, Requests (`v2:` filter-bound pagination tokens), Wrapped (`(host, provider, stream)` session scoping), and Data Health (#13, #23).

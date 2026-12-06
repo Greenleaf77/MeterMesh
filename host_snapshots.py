@@ -39,7 +39,7 @@ from unibase import (
     utc_now,
 )
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 SNAPSHOT_FORMAT_VERSION = 1
 SNAPSHOT_SUFFIX = ".mm.sqlite"
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
