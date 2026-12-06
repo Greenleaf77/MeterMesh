@@ -2133,6 +2133,7 @@ def load_unibase_usage(
         None if usage_start_ts is None or chart_start_ts is None else min(usage_start_ts, chart_start_ts)
     )
     envelope_end_ts = None if usage_end_ts is None or chart_end_ts is None else max(usage_end_ts, chart_end_ts)
+    inbox_scan_pending = is_inbox_scan_pending(unibase_path, sync_dirs=sync_dirs)
     ctx_cm = (
         nullcontext(federated_ctx)
         if federated_ctx is not None
@@ -2183,7 +2184,6 @@ def load_unibase_usage(
         remote_versions = [list(item) for item in ctx.version_fingerprint]
         host_coverage = ctx.remote_coverage
         scoped_remote_issues = _scoped_remote_issues(ctx)
-        inbox_scan_pending = is_inbox_scan_pending(unibase_path, sync_dirs=sync_dirs)
         diagnostics_ctx = ctx
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
@@ -2549,6 +2549,7 @@ def load_requests(
         ]
 
         if snapshot:
+            min_sqlite_int64 = -(1 << 63)
             max_sqlite_int64 = (1 << 63) - 1
 
             def _parse_nonneg_int64(val: object, *, from_json: bool) -> int:
@@ -2565,6 +2566,13 @@ def load_requests(
                 if parsed < 0 or parsed > max_sqlite_int64:
                     raise ValueError("Snapshot integer out of bounds")
                 return parsed
+
+            def _parse_signed_int64(val: object) -> int:
+                if isinstance(val, bool) or not isinstance(val, int):
+                    raise ValueError("Invalid snapshot integer")
+                if val < min_sqlite_int64 or val > max_sqlite_int64:
+                    raise ValueError("Snapshot integer out of bounds")
+                return val
 
             if snapshot.startswith("v2:"):
                 try:
@@ -2602,9 +2610,9 @@ def load_requests(
                     ):
                         raise ValueError("Invalid snapshot filter types")
                     if raw_filters[2] is not None:
-                        _parse_nonneg_int64(raw_filters[2], from_json=True)
+                        _parse_signed_int64(raw_filters[2])
                     if raw_filters[3] is not None:
-                        _parse_nonneg_int64(raw_filters[3], from_json=True)
+                        _parse_signed_int64(raw_filters[3])
                     host_bounds = {}
                     for k, v in raw_bounds.items():
                         if not isinstance(k, str) or not k:
@@ -4179,6 +4187,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             provider = str(filters["provider"])
             include_diagnostics = bool(filters["include_diagnostics"])
+            # Sample initial-scan state BEFORE resolving the host context so a scan finishing
+            # mid-read can never return host="all" with inbox_scan_pending=False.
+            inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
 
             # Use ONE federated attachment context for cache key, query execution,
             # available_providers, and diagnostics so versions/issues never diverge.
@@ -4274,7 +4285,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload["sync"] = sync
                 payload["fresh_at"] = fresh_at
                 payload["remote_issues"] = scoped_issues
-                payload["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+                payload["inbox_scan_pending"] = inbox_scan_pending
                 payload["available_providers"] = available_providers(
                     database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
                     zcode_live_db=self.zcode_db_path,
@@ -4408,6 +4419,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         query = parse_qs(query_string)
         try:
             database = Unibase(self.unibase_path, migrate=False)
+            inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
             payload = load_requests(
                 self.unibase_path,
                 provider=query.get("provider", ["all"])[0],
@@ -4427,7 +4439,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_display_name=self.host_name,
             )
             payload["sync"] = source_refresh_status()
-            payload["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            payload["inbox_scan_pending"] = inbox_scan_pending
             status = 200
         except SnapshotConflict as exc:
             payload = {"error": str(exc)}
@@ -4698,6 +4710,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             status = database.operation_status(query.get("operation_id", [None])[0])
             status["source_sync"] = source_refresh_status()
+            inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
             with open_federated_connection(
                 self.unibase_path,
                 host=requested_host,
@@ -4712,7 +4725,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 status["all_remote_versions"] = [[r.host_id, r.version] for r in ctx.all_remotes]
                 status["remote_hosts"] = [record.to_public_dict() for record in ctx.all_remotes]
                 status["remote_issues"] = _scoped_remote_issues(ctx)
-                status["inbox_scan_pending"] = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+                status["inbox_scan_pending"] = inbox_scan_pending
                 if ctx.includes_local:
                     status["fresh_at"] = unibase_freshness(database, provider)
                 elif ctx.attached_remotes:

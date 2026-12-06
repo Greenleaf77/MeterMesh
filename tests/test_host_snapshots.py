@@ -901,6 +901,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}, digest="0" * 64),
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}, digest="A" * 20),
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", "bad-ts", None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", True, None, False, "UTC", "none"]}),
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": ["local", "all", None, None, "false", "UTC", "none"]}),
             make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [], "f": [123, "all", None, None, False, "UTC", "none"]}),
             f"1:{10**40}:{'0' * 20}",
@@ -923,6 +924,15 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             self.assertEqual(ctx_err.exception.code, 409)
             ctx_err.exception.close()
 
+            # A server-issued v2 token for a pre-1970 custom range (negative Unix timestamp) must be accepted.
+            with urlopen(f"http://127.0.0.1:{port}/api/requests?host=local&range=custom&start=1969-12-30&end=1969-12-31") as resp:
+                first_page = json.loads(resp.read().decode("utf-8"))
+            pre1970_tok = first_page["snapshot"]
+            with urlopen(f"http://127.0.0.1:{port}/api/requests?host=local&range=custom&start=1969-12-30&end=1969-12-31&snapshot={pre1970_tok}") as resp:
+                self.assertEqual(resp.status, 200)
+                second_page = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(second_page["snapshot"], pre1970_tok)
+
     def test_inbox_scan_pending_reflects_initial_background_scan_lifecycle(self):
         import threading
 
@@ -942,13 +952,27 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             self.assertTrue(host_snapshots.schedule_inbox_sync(self.local_db_path, local_host_id="local-box"))
             self.assertTrue(entered.wait(timeout=5.0))
             self.assertTrue(host_snapshots.is_inbox_scan_pending(self.local_db_path))
-            release.set()
 
-        # Wait briefly for worker thread to exit.
-        import time
-        deadline = time.monotonic() + 5.0
-        while host_snapshots.is_inbox_scan_pending(self.local_db_path) and time.monotonic() < deadline:
-            time.sleep(0.02)
+            # Even if the scan finishes while open_federated_connection is in flight,
+            # sampling inbox_scan_pending beforehand preserves True so cold-start bookmarks stay intact.
+            orig_open = dashboard_api.open_federated_connection
+
+            def open_and_finish_scan(*args, **kwargs):
+                release.set()
+                deadline_inner = time.monotonic() + 5.0
+                while host_snapshots.is_inbox_scan_pending(self.local_db_path) and time.monotonic() < deadline_inner:
+                    time.sleep(0.01)
+                return orig_open(*args, **kwargs)
+
+            import time
+            with (
+                patch.object(dashboard_api, "open_federated_connection", side_effect=open_and_finish_scan),
+                patch.object(dashboard_api, "load_pricing", return_value=self.pricing),
+            ):
+                usage = dashboard_api.load_unibase_usage(self.local_db_path, host="peer-1", pricing=self.pricing)
+            self.assertTrue(usage["inbox_scan_pending"])
+
+        # After the scan has completed, subsequent reads see inbox_scan_pending=False.
         self.assertFalse(host_snapshots.is_inbox_scan_pending(self.local_db_path))
 
 

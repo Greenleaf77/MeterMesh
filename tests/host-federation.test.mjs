@@ -220,7 +220,7 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
     let settingsError = null, settingsData = null;
     const usageCache = new Map(), diagnosticsCache = new Map(), diagnosticsErrors = new Map(), expandedModels = new Set();
     function abortDashboardExport() {}
-    function cancelDiagnosticsRequest() {}
+    function cancelDiagnosticsRequest() { cancelDiagnosticsHook(); }
     function invalidateRequests() {}
     function resetUsageTablePages() {}
     function saveActiveChartState() {}
@@ -243,7 +243,9 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
     ].join("\n"),
     ctx
   );
+  let cancelDiagnosticsCount = 0;
   ctx.renderCountHook = () => { renderCount += 1; };
+  ctx.cancelDiagnosticsHook = () => { cancelDiagnosticsCount += 1; };
 
   // 1) Initial load while inbox_scan_pending=true preserves activeHost="peer-1" without rewriting URL!
   await vm.runInContext("refresh()", ctx);
@@ -260,20 +262,25 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
   assert.equal(vm.runInContext("currentData.host", ctx), "peer-1");
   assert.match(requestedUsageUrls[1], /host=peer-1/);
 
-  // 3) On Data Health tab, a background change in remote_issues invalidates diagnosticsCache & re-renders (both appear and clear).
+  // 3) On Data Health tab, a background change in remote_issues cancels any in-flight diagnostics fetch,
+  //    invalidates diagnosticsCache & re-renders (both appear and clear).
   vm.runInContext('activeTableView = "diagnostics"; diagnosticsCache.set(diagnosticsKey(currentData), { summary: {} });', ctx);
   const rendersBeforeIssue = renderCount;
+  const cancelsBeforeIssue = cancelDiagnosticsCount;
   const [id2, t2] = [...timers.entries()][0];
   timers.delete(id2);
   await t2.cb();
+  assert.equal(cancelDiagnosticsCount, cancelsBeforeIssue + 1);
   assert.equal(vm.runInContext("diagnosticsCache.size", ctx), 0);
   assert.equal(renderCount, rendersBeforeIssue + 1);
 
   vm.runInContext('diagnosticsCache.set(diagnosticsKey(currentData), { summary: {} });', ctx);
   const rendersBeforeClear = renderCount;
+  const cancelsBeforeClear = cancelDiagnosticsCount;
   const [id3, t3] = [...timers.entries()][0];
   timers.delete(id3);
   await t3.cb();
+  assert.equal(cancelDiagnosticsCount, cancelsBeforeClear + 1);
   assert.equal(vm.runInContext("diagnosticsCache.size", ctx), 0);
   assert.equal(renderCount, rendersBeforeClear + 1);
 });

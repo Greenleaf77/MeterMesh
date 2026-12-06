@@ -2187,6 +2187,7 @@ function scheduleSourceSyncPoll(data) {
       }
       const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
       if (remoteIssuesChanged) {
+        cancelDiagnosticsRequest();
         diagnosticsCache.clear();
         diagnosticsErrors.clear();
         usageCache.clear();
