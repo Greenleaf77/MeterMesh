@@ -2250,7 +2250,8 @@ function scheduleSourceSyncPoll(data) {
         || remoteScopeChanged
         || inboxScanFinished
         || peerSyncPendingFinished
-        || (peerSyncJustFinished && activeHost !== "all" && currentData.host !== activeHost);
+        || (peerSyncJustFinished && activeHost !== "all" && currentData.host !== activeHost)
+        || (peerSyncJustFinished && activeHost !== "local" && shouldFallbackUnavailableProvider(activeProvider, currentData.available_providers));
       const syncRunning = nextSync?.state === "running";
       const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
       const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
@@ -3100,7 +3101,8 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
     }
     let conflictBeforeLoad = pendingSourceSyncConflict;
     let data = await load(activeRange, startupAttempt > 0);
-    const remotePending = Boolean(data.inbox_scan_pending || data.peer_sync_pending || data.peer_sync?.state === "running");
+    const remotePending = activeHost !== "local"
+      && Boolean(data.inbox_scan_pending || data.peer_sync_pending || (activeHost === "all" && data.peer_sync?.state === "running"));
     if (data.host && data.host !== activeHost && !remotePending) {
       activeHost = normalizeHost(data.host);
       syncUrl();

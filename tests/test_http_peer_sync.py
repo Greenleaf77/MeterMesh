@@ -1320,6 +1320,50 @@ class HttpPeerSyncTests(unittest.TestCase):
                 time.sleep(0.05)
         self.assertEqual(mgr_w.status_snapshot()["state"], "idle")
 
+        # 7. CLI `export --meta-out` MUST refuse to overwrite source Unibase or snapshot output!
+        snap_out = self.root / "safe-out.mm.sqlite"
+        with self.assertRaises(SystemExit) as ex1:
+            dashboard_api.run_export_cli([
+                str(snap_out),
+                "--unibase-db", str(self.remote_db_path),
+                "--meta-out", str(self.remote_db_path),
+            ])
+        self.assertEqual(ex1.exception.code, 1)
+        with self.assertRaises(SystemExit) as ex2:
+            dashboard_api.run_export_cli([
+                str(snap_out),
+                "--unibase-db", str(self.remote_db_path),
+                "--meta-out", str(snap_out),
+            ])
+        self.assertEqual(ex2.exception.code, 1)
+        self.assertFalse(snap_out.exists())
+
+        # 8. Unknown home-directory user in top-level --peers-file / METERMESH_PEERS_FILE must NOT crash!
+        bad_top_path, is_exp = http_peer_sync.resolve_peers_file(
+            self.local_db_path, cli_value="~no_such_user_metermesh_top/peers.json"
+        )
+        self.assertTrue(is_exp)
+        mgr_top = http_peer_sync.PeerSyncManager(self.local_db_path, peers_file=bad_top_path, explicit_peers_file=True)
+        self.addCleanup(mgr_top.stop)
+        self.assertTrue(mgr_top.reload_config(force=True))
+        self.assertEqual(mgr_top.status_snapshot()["issues"][0]["kind"], "peers_config_error")
+
+        # 9. Viewer missing relative token file must NOT disclose filename in peer health error!
+        rel_tok_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="rel-tok-peer",
+            display_name="Rel Tok",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=exp_port,
+            token_file=Path("viewer-secret-rel-name-xyz.token"),
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+        rel_res = http_peer_sync.pull_peer_snapshot(self.local_db_path, rel_tok_peer, local_host_id="loc")
+        self.assertEqual(rel_res.status, "error")
+        self.assertNotIn("viewer-secret-rel-name-xyz.token", rel_res.error_message or "")
+
 
 if __name__ == "__main__":
     unittest.main()

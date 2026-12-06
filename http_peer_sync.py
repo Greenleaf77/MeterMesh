@@ -107,8 +107,18 @@ class PeerRuntimeState:
     next_due_monotonic: float = 0.0
 
 
+def _safe_expand_path(raw: Path | str) -> tuple[Path, bool]:
+    """Expand '~' safely without raising RuntimeError on unknown home-directory users."""
+    p = Path(raw)
+    try:
+        return p.expanduser(), True
+    except (RuntimeError, ValueError, OSError):
+        return p, False
+
+
 def default_peers_file(unibase_path: Path) -> Path:
-    return Path(unibase_path).expanduser().parent / "peers.json"
+    expanded, _ = _safe_expand_path(unibase_path)
+    return expanded.parent / "peers.json"
 
 
 def resolve_peers_file(
@@ -121,7 +131,8 @@ def resolve_peers_file(
     env = os.environ if environ is None else environ
     raw = cli_value or env.get("METERMESH_PEERS_FILE")
     if raw:
-        return Path(raw).expanduser(), True
+        expanded, _ = _safe_expand_path(raw)
+        return expanded, True
     return default_peers_file(unibase_path), False
 
 
@@ -184,12 +195,15 @@ def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
 
 def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
     """Atomically open and read a regular non-symlink owner-only (0600 or 0400) file."""
-    expanded = Path(path).expanduser()
+    expanded, ok = _safe_expand_path(path)
+    if not ok:
+        raise PeerConfigError(f"{label} path could not be expanded")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(expanded, flags)
     except OSError as exc:
-        raise PeerConfigError(f"{label} could not be opened: {sanitize_error(exc)}") from exc
+        reason = exc.strerror or exc.__class__.__name__
+        raise PeerConfigError(f"{label} could not be opened ({reason})") from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -489,6 +503,55 @@ def _build_client_ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
     return context
 
 
+_DNS_EXECUTOR_LOCK = threading.Lock()
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_DNS_SEMAPHORE = threading.BoundedSemaphore(DEFAULT_MAX_PULL_WORKERS * 2)
+
+
+def _resolve_host_bounded(host: str, port: int, timeout: float) -> list[tuple]:
+    """Resolve host:port within timeout using a bounded resolver pool (zero threads for IP literals)."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if isinstance(addr, ipaddress.IPv6Address):
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (str(addr), port, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (str(addr), port))]
+
+    if not _DNS_SEMAPHORE.acquire(blocking=True, timeout=min(0.25, max(0.05, timeout))):
+        raise TimeoutError("DNS resolver pool saturated")
+
+    global _DNS_EXECUTOR
+    with _DNS_EXECUTOR_LOCK:
+        if _DNS_EXECUTOR is None:
+            _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=DEFAULT_MAX_PULL_WORKERS,
+                thread_name_prefix="metermesh-peer-dns",
+            )
+        executor = _DNS_EXECUTOR
+
+    def _lookup() -> list[tuple]:
+        try:
+            return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        finally:
+            _DNS_SEMAPHORE.release()
+
+    try:
+        fut = executor.submit(_lookup)
+    except RuntimeError:
+        _DNS_SEMAPHORE.release()
+        raise TimeoutError("DNS resolver pool unavailable")
+
+    try:
+        addrs = fut.result(timeout=timeout)
+    except concurrent.futures.TimeoutError as exc:
+        raise TimeoutError("DNS resolution exceeded total pull deadline") from exc
+    if not addrs:
+        raise OSError("Could not resolve remote peer address")
+    return addrs
+
+
 @dataclasses.dataclass(frozen=True)
 class PeerPullOutcome:
     status: str  # "updated", "not_modified", "skipped_ignored", "error"
@@ -583,27 +646,7 @@ def pull_peer_snapshot(
     deadline_timer.start()
 
     def _resolve_addresses(host: str, port: int) -> list[tuple]:
-        result_box: dict[str, object] = {}
-        done = threading.Event()
-
-        def _lookup() -> None:
-            try:
-                result_box["addrs"] = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-            except BaseException as exc:  # noqa: BLE001
-                result_box["error"] = exc
-            finally:
-                done.set()
-
-        t = threading.Thread(target=_lookup, name="metermesh-peer-dns", daemon=True)
-        t.start()
-        if not done.wait(_remaining_timeout()):
-            raise TimeoutError("DNS resolution exceeded total pull deadline")
-        if "error" in result_box:
-            raise result_box["error"]  # type: ignore[misc]
-        addrs = result_box.get("addrs")
-        if not isinstance(addrs, list) or not addrs:
-            raise OSError("Could not resolve remote peer address")
-        return addrs
+        return _resolve_host_bounded(host, port, _remaining_timeout())
 
     def _connect_deadline_socket(host: str, port: int) -> socket.socket:
         nonlocal active_sock
@@ -1000,14 +1043,19 @@ class PeerSyncManager:
         total_deadline: float = DEFAULT_TOTAL_PULL_DEADLINE,
         on_snapshot_updated=None,
     ) -> None:
-        self.unibase_path = Path(unibase_path).expanduser()
-        self.peers_file = Path(peers_file).expanduser() if peers_file is not None else default_peers_file(self.unibase_path)
+        self.unibase_path, _ = _safe_expand_path(unibase_path)
+        if peers_file is not None:
+            self.peers_file, self._peers_path_valid = _safe_expand_path(peers_file)
+        else:
+            self.peers_file = default_peers_file(self.unibase_path)
+            self._peers_path_valid = True
         self.explicit_peers_file = bool(explicit_peers_file)
         self.local_host_id = local_host_id
         self.connect_read_timeout = connect_read_timeout
         self.total_deadline = total_deadline
         self.on_snapshot_updated = on_snapshot_updated
 
+        self._reload_lock = threading.Lock()
         self._lock = threading.Lock()
         self._peers: dict[str, PeerEndpointConfig] = {}
         self._states: dict[str, PeerRuntimeState] = {}
@@ -1025,84 +1073,98 @@ class PeerSyncManager:
 
     def reload_config(self, *, force: bool = False) -> bool:
         """Reload peers.json if modified/chmodded/chowned (or force=True). Returns True if active."""
-        try:
-            st = os.lstat(self.peers_file)
-            exists = True
-            sig = (
-                True,
-                st.st_mtime_ns,
-                st.st_ctime_ns,
-                st.st_size,
-                st.st_ino,
-                st.st_mode,
-                st.st_uid,
-                st.st_gid,
-            )
-        except OSError:
-            exists = False
-            sig = (False, 0, 0, 0, 0, 0, 0, 0)
-
-        with self._lock:
-            if not force and self._config_sig == sig:
-                return self._configured
-
-        if not exists:
-            with _INBOX_LOCK, self._lock:
-                self._config_sig = sig
-                self._peers.clear()
-                self._states.clear()
-                self._initial_pull_done.clear()
-                if self.explicit_peers_file:
+        with self._reload_lock:
+            if not self._peers_path_valid:
+                with _INBOX_LOCK, self._lock:
+                    self._peers.clear()
+                    self._states.clear()
+                    self._initial_pull_done.clear()
                     self._configured = True
                     self._config_issues = [{
                         "kind": "peers_config_error",
                         "label": "HTTP peers config",
                         "severity": "bad",
-                        "message": "Configured peers.json file was not found",
+                        "message": "Configured peers.json path could not be expanded",
                     }]
-                else:
-                    self._configured = False
-                    self._config_issues = []
+                    return True
+            try:
+                st = os.lstat(self.peers_file)
+                exists = True
+                sig = (
+                    True,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    st.st_size,
+                    st.st_ino,
+                    st.st_mode,
+                    st.st_uid,
+                    st.st_gid,
+                )
+            except OSError:
+                exists = False
+                sig = (False, 0, 0, 0, 0, 0, 0, 0)
+
+            with self._lock:
+                if not force and self._config_sig == sig:
+                    return self._configured
+
+            if not exists:
+                with _INBOX_LOCK, self._lock:
+                    self._config_sig = sig
+                    self._peers.clear()
+                    self._states.clear()
+                    self._initial_pull_done.clear()
+                    if self.explicit_peers_file:
+                        self._configured = True
+                        self._config_issues = [{
+                            "kind": "peers_config_error",
+                            "label": "HTTP peers config",
+                            "severity": "bad",
+                            "message": "Configured peers.json file was not found",
+                        }]
+                    else:
+                        self._configured = False
+                        self._config_issues = []
+                    return self._configured
+
+            resolved_local_id = self.local_host_id or resolve_local_host_id(self.unibase_path)
+            try:
+                loaded_peers, issues = load_peers_config(self.peers_file, local_host_id=resolved_local_id)
+            except Exception as exc:  # noqa: BLE001
+                loaded_peers = []
+                issues = [{
+                    "kind": "peers_config_error",
+                    "label": "HTTP peers config",
+                    "severity": "bad",
+                    "message": sanitize_error(exc) or "Could not parse peers.json",
+                }]
+
+            # Acquire _INBOX_LOCK -> self._lock so peer ownership updates are strictly serialized
+            # with snapshot publication (which also acquires _INBOX_LOCK -> self._lock).
+            with _INBOX_LOCK, self._lock:
+                self._config_sig = sig
+                self._configured = True
+                self._config_issues = issues
+                new_peers = {peer.host_id: peer for peer in loaded_peers}
+                self._peers = new_peers
+                # Preserve runtime health for surviving peers and drop removed peers.
+                for host_id in list(self._states):
+                    if host_id not in new_peers:
+                        self._states.pop(host_id, None)
+                        self._initial_pull_done.discard(host_id)
+                for host_id, peer in new_peers.items():
+                    existing_state = self._states.get(host_id)
+                    if existing_state is None:
+                        self._states[host_id] = PeerRuntimeState(
+                            host_id=host_id,
+                            display_name=peer.display_name,
+                            enabled=peer.enabled,
+                            next_due_monotonic=0.0,
+                        )
+                    else:
+                        existing_state.display_name = peer.display_name
+                        existing_state.enabled = peer.enabled
                 return self._configured
-
-        resolved_local_id = self.local_host_id or resolve_local_host_id(self.unibase_path)
-        try:
-            loaded_peers, issues = load_peers_config(self.peers_file, local_host_id=resolved_local_id)
-        except Exception as exc:  # noqa: BLE001
-            loaded_peers = []
-            issues = [{
-                "kind": "peers_config_error",
-                "label": "HTTP peers config",
-                "severity": "bad",
-                "message": sanitize_error(exc) or "Could not parse peers.json",
-            }]
-
-        # Acquire _INBOX_LOCK -> self._lock so peer ownership updates are strictly serialized
-        # with snapshot publication (which also acquires _INBOX_LOCK -> self._lock).
-        with _INBOX_LOCK, self._lock:
-            self._config_sig = sig
-            self._configured = True
-            self._config_issues = issues
-            new_peers = {peer.host_id: peer for peer in loaded_peers}
-            self._peers = new_peers
-            # Preserve runtime health for surviving peers and drop removed peers.
-            for host_id in list(self._states):
-                if host_id not in new_peers:
-                    self._states.pop(host_id, None)
-                    self._initial_pull_done.discard(host_id)
-            for host_id, peer in new_peers.items():
-                existing_state = self._states.get(host_id)
-                if existing_state is None:
-                    self._states[host_id] = PeerRuntimeState(
-                        host_id=host_id,
-                        display_name=peer.display_name,
-                        enabled=peer.enabled,
-                        next_due_monotonic=0.0,
-                    )
-                else:
-                    existing_state.display_name = peer.display_name
-                    existing_state.enabled = peer.enabled
-            return self._configured
 
     def is_peer_sync_pending(self, host_scope: str) -> bool:
         """Return True while the initial HTTP pull for host_scope has not finished yet.
@@ -1456,8 +1518,12 @@ def get_peer_sync_manager(
     local_host_id: str | None = None,
     on_snapshot_updated=None,
 ) -> PeerSyncManager:
-    resolved_unibase = Path(unibase_path).expanduser()
-    resolved_peers = Path(peers_file).expanduser() if peers_file is not None else default_peers_file(resolved_unibase)
+    resolved_unibase, _ = _safe_expand_path(unibase_path)
+    resolved_peers = (
+        _safe_expand_path(peers_file)[0]
+        if peers_file is not None
+        else default_peers_file(resolved_unibase)
+    )
     key = (str(resolved_unibase), str(resolved_peers), bool(explicit_peers_file))
     with _PEER_MANAGERS_LOCK:
         mgr = _PEER_MANAGERS.get(key)

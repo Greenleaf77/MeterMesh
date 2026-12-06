@@ -47,6 +47,7 @@ from codex_usage import scan_rollout_deduplicated_usage as scan_codex_rollout
 from host_snapshots import (
     FederatedReadContext,
     SnapshotValidationError,
+    _check_not_source_db_target,
     auto_export_local_snapshot,
     export_host_snapshot,
     forget_remote_host,
@@ -2028,11 +2029,11 @@ def _peer_manager_for_handler(
     explicit_peers_file: bool = False,
     local_host_id: str | None = None,
 ) -> PeerSyncManager:
-    resolved_path, resolved_explicit = (
-        (Path(peers_file).expanduser(), explicit_peers_file)
-        if peers_file is not None
-        else resolve_peers_file(unibase_path)
-    )
+    if peers_file is not None:
+        resolved_path, _ = resolve_peers_file(unibase_path, cli_value=peers_file)
+        resolved_explicit = explicit_peers_file
+    else:
+        resolved_path, resolved_explicit = resolve_peers_file(unibase_path)
     return get_peer_sync_manager(
         unibase_path,
         peers_file=resolved_path,
@@ -5246,6 +5247,46 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     unibase_path = args.unibase_db.expanduser()
     to_stdout = args.output == "-"
     log_stream = sys.stderr if to_stdout else sys.stdout
+    meta_out_path: Path | None = None
+    if args.meta_out is not None:
+        try:
+            meta_out_path = Path(args.meta_out).expanduser()
+        except (RuntimeError, ValueError, OSError):
+            print("Export aborted: invalid --meta-out path", file=sys.stderr, flush=True)
+            sys.exit(1)
+        if meta_out_path.is_symlink():
+            print("Export aborted: --meta-out must not be a symlink", file=sys.stderr, flush=True)
+            sys.exit(1)
+        try:
+            _check_not_source_db_target(unibase_path, meta_out_path)
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        if not to_stdout:
+            output_resolved = Path(args.output).expanduser().resolve(strict=False)
+            meta_resolved = meta_out_path.resolve(strict=False)
+            if meta_resolved in {
+                output_resolved,
+                Path(str(output_resolved) + "-wal"),
+                Path(str(output_resolved) + "-shm"),
+                Path(str(output_resolved) + "-journal"),
+            }:
+                print(
+                    "Export aborted: --meta-out path must not overwrite the snapshot output path",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+            try:
+                if meta_out_path.exists() and Path(args.output).expanduser().exists() and os.path.samefile(meta_out_path, Path(args.output).expanduser()):
+                    print(
+                        "Export aborted: --meta-out path must not overwrite the snapshot output path",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    sys.exit(1)
+            except OSError:
+                pass
 
     with contextlib.redirect_stdout(log_stream):
         if args.refresh:
@@ -5290,21 +5331,21 @@ def run_export_cli(argv: list[str] | None = None) -> None:
         display_name=args.host_name,
         to_stdout=to_stdout,
     )
-    if args.meta_out is not None:
-        meta_path = Path(args.meta_out).expanduser()
+    if meta_out_path is not None:
+        meta_out_path.parent.mkdir(parents=True, exist_ok=True)
         meta_payload = {
             "host_id": meta["host_id"],
             "event_count": meta["event_count"],
             "source_generation": list(meta["source_generation"]) if meta.get("source_generation") is not None else None,
         }
-        tmp_meta = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
+        tmp_meta = meta_out_path.with_name(f".{meta_out_path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(meta_payload, handle)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp_meta, meta_path)
+            os.replace(tmp_meta, meta_out_path)
         finally:
             if tmp_meta.exists():
                 with suppress(OSError):
