@@ -1165,7 +1165,11 @@ function renderDataHealth(diagnostics, data) {
   const summary = diagnostics.summary;
   const sources = diagnostics.sources || [];
   const remoteHosts = diagnostics.remote_hosts || [];
+  const remotePeers = diagnostics.remote_peers || [];
   const remoteIssues = diagnostics.remote_issues || [];
+  const forgottenHosts = diagnostics.forgotten_hosts || [];
+  const cachedRemoteIds = new Set(remoteHosts.map((host) => host.host_id));
+  const uncachedPeers = remotePeers.filter((peer) => !cachedRemoteIds.has(peer.host_id) && !peer.forgotten);
   const hostScope = data.host || diagnostics.host || "all";
   const remoteOnlyScope = hostScope !== "all" && hostScope !== "local";
   const enabledSources = sources.filter((source) => source.enabled && source.status !== "not_installed");
@@ -1304,23 +1308,52 @@ function renderDataHealth(diagnostics, data) {
         </article>
       `;
     }).join("");
-  const remoteSnapshotSection = (remoteHosts.length || remoteIssues.length) ? `
+  const remoteSnapshotSection = (remoteHosts.length || uncachedPeers.length || remoteIssues.length || forgottenHosts.length) ? `
       <div class="health-section-heading health-sources-heading">
         <div><span>Remote host snapshots</span><strong>Cached read-only exports</strong></div>
-        <small>${full(remoteHosts.length)} cached · remote conflicts &amp; raw source diagnostics unavailable</small>
+        <small>${full(remoteHosts.length)} cached${remotePeers.length ? ` · ${full(remotePeers.length)} HTTP ${remotePeers.length === 1 ? "peer" : "peers"} configured` : ""} · remote conflicts &amp; raw source diagnostics unavailable</small>
       </div>
       <div class="health-source-list">
-        ${remoteHosts.map((host) => `
+        ${remoteHosts.map((host) => {
+          const transportLabel = host.transport === "http" ? "HTTP peer" : "Inbox";
+          const isSyncing = Boolean(host.syncing || host.status === "syncing");
+          const hasPeerError = Boolean(host.last_error_code);
+          const rowState = isSyncing ? "warn" : hasPeerError ? "bad" : "good";
+          const rowLabel = isSyncing ? "Syncing…" : hasPeerError ? "Sync error" : "Ready";
+          const syncDetail = host.transport === "http" && host.last_success_at
+            ? `exported · checked ${formatTimestamp(host.last_success_at, "Unknown")}`
+            : `exported · received ${formatTimestamp(host.received_at, "Unknown")}`;
+          return `
           <article class="health-source-row health-remote-row" data-remote-host="${escapeHtml(host.host_id)}">
             <div class="health-source-identity">
               <span class="health-source-logo">${icon("database")}</span>
-              <span><strong>${escapeHtml(host.display_name)}</strong><small>${escapeHtml(host.host_id)} · indexed ${escapeHtml(formatTimestamp(host.source_last_indexed_at, "Unknown"))}</small></span>
+              <span><strong>${escapeHtml(host.display_name)}</strong><small>${escapeHtml(host.host_id)} · ${escapeHtml(transportLabel)} · indexed ${escapeHtml(formatTimestamp(host.source_last_indexed_at, "Unknown"))}</small></span>
             </div>
             <div class="health-source-stat"><strong>${compactNumber(host.event_count)}</strong><small>snapshot events</small></div>
-            <div class="health-source-sync"><strong>${escapeHtml(formatTimestamp(host.exported_at, "Unknown"))}</strong><small>exported · received ${escapeHtml(formatTimestamp(host.received_at, "Unknown"))}</small></div>
-            <span class="health-status health-good"><i></i>Ready</span>
+            <div class="health-source-sync"><strong>${escapeHtml(formatTimestamp(host.exported_at, "Unknown"))}</strong><small>${escapeHtml(syncDetail)}</small></div>
+            <span class="health-status health-${rowState}"><i></i>${escapeHtml(rowLabel)}</span>
           </article>
-        `).join("")}
+        `;
+        }).join("")}
+        ${uncachedPeers.map((peer) => {
+          const isSyncing = Boolean(peer.syncing || peer.status === "syncing");
+          const rowState = !peer.enabled ? "muted" : isSyncing ? "warn" : peer.last_error_code ? "bad" : "muted";
+          const rowLabel = !peer.enabled ? "Disabled" : isSyncing ? "Syncing…" : peer.last_error_code ? "Error" : "Pending";
+          const subtitle = peer.last_error_message
+            ? `${peer.host_id} · HTTP peer · ${peer.last_error_message}`
+            : `${peer.host_id} · HTTP peer · waiting for initial snapshot`;
+          return `
+          <article class="health-source-row health-remote-row" data-remote-peer="${escapeHtml(peer.host_id)}">
+            <div class="health-source-identity">
+              <span class="health-source-logo">${icon("database")}</span>
+              <span><strong>${escapeHtml(peer.display_name)}</strong><small>${escapeHtml(subtitle)}</small></span>
+            </div>
+            <div class="health-source-stat"><strong>—</strong><small>no snapshot yet</small></div>
+            <div class="health-source-sync"><strong>${escapeHtml(formatTimestamp(peer.last_attempt_at, "Not attempted"))}</strong><small>last pull attempt</small></div>
+            <span class="health-status health-${rowState}"><i></i>${escapeHtml(rowLabel)}</span>
+          </article>
+        `;
+        }).join("")}
         ${remoteIssues.map((issue) => `
           <article class="health-source-row health-remote-issue">
             <div class="health-source-identity">
@@ -1330,6 +1363,17 @@ function renderDataHealth(diagnostics, data) {
             <div class="health-source-stat"><strong>—</strong><small>skipped</small></div>
             <div class="health-source-sync"><strong>${escapeHtml(String(issue.kind || "issue").replaceAll("_", " "))}</strong><small>validation status</small></div>
             <span class="health-status health-${issue.severity === "bad" ? "bad" : issue.severity === "warn" ? "warn" : "muted"}"><i></i>${issue.severity === "bad" ? "Error" : issue.severity === "warn" ? "Warning" : "Info"}</span>
+          </article>
+        `).join("")}
+        ${forgottenHosts.map((host) => `
+          <article class="health-source-row health-remote-row is-disabled" data-forgotten-host="${escapeHtml(host.host_id)}">
+            <div class="health-source-identity">
+              <span class="health-source-logo">${icon("database")}</span>
+              <span><strong>${escapeHtml(host.display_name)}</strong><small>${escapeHtml(host.host_id)} · forgotten${host.configured_peer ? " · paused in peers.json" : ""}</small></span>
+            </div>
+            <div class="health-source-stat"><strong>—</strong><small>ignored</small></div>
+            <div class="health-source-sync"><strong>${escapeHtml(formatTimestamp(host.forgotten_at, "Forgotten"))}</strong><small>forgotten at</small></div>
+            <button type="button" class="health-restore-btn" data-unforget-host="${escapeHtml(host.host_id)}">Restore</button>
           </article>
         `).join("")}
       </div>
@@ -2097,11 +2141,24 @@ async function refreshSourceChanges() {
       pendingSourceSyncConflict = null;
       if (currentData) {
         const { operation = currentData.operation } = conflict;
-        render({ ...currentData, sync: conflict.source_sync ?? currentData.sync, operation });
+        render({
+          ...currentData,
+          sync: conflict.source_sync ?? currentData.sync,
+          peer_sync: conflict.peer_sync ?? currentData.peer_sync,
+          operation
+        });
       }
       return;
     }
     if (!response.ok) throw new Error(`Source refresh returned HTTP ${response.status}`);
+    try {
+      const accepted = await response.json();
+      if (currentData && accepted?.peer_sync) {
+        render({ ...currentData, peer_sync: accepted.peer_sync });
+      }
+    } catch {
+      // Ignore empty or non-JSON 202 bodies.
+    }
     while (true) {
       await new Promise((resolve) => window.setTimeout(resolve, 500));
       const statusResponse = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
@@ -2123,7 +2180,8 @@ function scheduleSourceSyncPoll(data) {
   if (sourceSyncPollTimer) window.clearTimeout(sourceSyncPollTimer);
   const syncing = isWrappedSyncing(data, { syncStatusPending: pendingSourceSyncConflict !== null });
   const inboxScanPending = Boolean(data.inbox_scan_pending);
-  const delay = (syncing || inboxScanPending) ? 1000 : data.fresh_at ? 30000 : 2000;
+  const peerSyncActive = data.peer_sync?.state === "running";
+  const delay = (syncing || inboxScanPending || peerSyncActive) ? 1000 : data.fresh_at ? 30000 : 2000;
   const timer = window.setTimeout(async () => {
     const provider = activeProvider;
     const host = activeHost;
@@ -2150,11 +2208,18 @@ function scheduleSourceSyncPoll(data) {
       const remoteIssuesChanged = nextRemoteIssues !== currentRemoteIssues;
       const inboxScanFinished = Boolean(currentData.inbox_scan_pending) && payload.inbox_scan_pending === false;
       const remoteScopeChanged = Boolean(payload.host && currentData.host && payload.host !== currentData.host);
+      const nextSync = payload.source_sync || currentData.sync;
+      const nextPeerSync = payload.peer_sync ?? currentData.peer_sync;
+      const prevPeerRunning = currentData.peer_sync?.state === "running";
+      const peerSyncRunning = nextPeerSync?.state === "running";
+      const peerSyncJustFinished = prevPeerRunning && !peerSyncRunning;
+      const peerSyncChanged = nextPeerSync?.state !== currentData.peer_sync?.state
+        || JSON.stringify(nextPeerSync?.active_hosts || []) !== JSON.stringify(currentData.peer_sync?.active_hosts || []);
       const remoteChanged = nextRemoteVersions !== currentRemoteVersions
         || nextHostsSig !== currentHostsSig
         || remoteScopeChanged
-        || inboxScanFinished;
-      const nextSync = payload.source_sync || currentData.sync;
+        || inboxScanFinished
+        || (peerSyncJustFinished && activeHost !== "all" && currentData.host !== activeHost);
       const syncRunning = nextSync?.state === "running";
       const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
       const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
@@ -2167,10 +2232,11 @@ function scheduleSourceSyncPoll(data) {
         : generationChanged || remoteChanged || (syncJustFinished && !currentData.fresh_at);
       if (reloadDashboard) {
         // Publish newly active work now, but keep any waiting state until fresh usage arrives.
-        if ((syncRunning && syncStateChanged) || (operation && operationChanged)) {
+        if ((syncRunning && syncStateChanged) || (operation && operationChanged) || peerSyncChanged) {
           render({
             ...currentData,
             sync: syncRunning ? nextSync : currentData.sync,
+            peer_sync: nextPeerSync,
             operation: operation ?? currentData.operation
           });
         }
@@ -2186,20 +2252,24 @@ function scheduleSourceSyncPoll(data) {
         }
       }
       const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
-      if (remoteIssuesChanged) {
+      if (remoteIssuesChanged || (peerSyncJustFinished && activeTableView === "diagnostics")) {
         cancelDiagnosticsRequest();
         diagnosticsCache.clear();
         diagnosticsErrors.clear();
         usageCache.clear();
-        currentData = { ...currentData, remote_issues: payload.remote_issues || [] };
+        currentData = {
+          ...currentData,
+          remote_issues: Object.hasOwn(payload, "remote_issues") ? (payload.remote_issues || []) : currentData.remote_issues,
+          peer_sync: nextPeerSync
+        };
         if (activeTableView === "diagnostics") {
-          render({ ...currentData, sync: nextSync, operation, fresh_at: freshAt });
+          render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, operation, fresh_at: freshAt });
           return;
         }
       }
-      if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || freshAt !== currentData.fresh_at) {
+      if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || peerSyncChanged || freshAt !== currentData.fresh_at) {
         pendingSourceSyncConflict = null;
-        render({ ...currentData, sync: nextSync, operation, fresh_at: freshAt });
+        render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, operation, fresh_at: freshAt });
       }
     } catch (error) {
       console.warn("[MeterMesh timing] sync status poll failed", error);
@@ -2368,11 +2438,21 @@ function render(data) {
     ? ` · ${full(data.indexing.events)} events from ${full(data.indexing.files)} JSONL files`
     : "";
   const syncRunning = data.sync?.state === "running" || manualRefreshPending;
+  const peerSyncRunning = data.peer_sync?.state === "running";
+  const activePeerCount = Array.isArray(data.peer_sync?.active_hosts) ? data.peer_sync.active_hosts.length : 0;
   const wrappedSyncing = isWrappedSyncing(data, {
     manualRefreshPending,
     syncStatusPending: pendingSourceSyncConflict !== null
   });
-  const syncNote = syncRunning ? " · syncing sources" : "";
+  const syncNote = syncRunning && peerSyncRunning
+    ? " · syncing sources & remote peers"
+    : syncRunning
+      ? " · syncing sources"
+      : peerSyncRunning
+        ? (activePeerCount > 0
+          ? ` · syncing ${full(activePeerCount)} remote ${activePeerCount === 1 ? "peer" : "peers"}`
+          : " · syncing remote peers")
+        : "";
   const freshnessLabel = data.fresh_at
     ? `Unibase current as of ${formatTimestamp(data.fresh_at)}`
     : "Unibase not fully synced";
@@ -2392,7 +2472,7 @@ function render(data) {
             <span class="brand-scope">${escapeHtml(providerLabel)}</span>
           </div>
           <div class="brand-meta">
-            <span class="freshness-line">${escapeHtml(freshnessLabel)}${indexingNote}${syncNote}${data.host === "all" && data.host_coverage?.partial ? ` · <strong class="host-coverage-note">Partial coverage: ${full(data.host_coverage.attached)} of ${full(data.host_coverage.total)} remote hosts</strong>` : ""}<button class="source-refresh-trigger ${syncRunning ? "is-spinning" : ""}" id="source-refresh-trigger" type="button" aria-label="Check for source changes" title="Check for source changes" ${syncRunning ? "disabled" : ""}>${icon("refresh")}</button></span>
+            <span class="freshness-line">${escapeHtml(freshnessLabel)}${indexingNote}${syncNote}${data.host === "all" && data.host_coverage?.partial ? ` · <strong class="host-coverage-note">Partial coverage: ${full(data.host_coverage.attached)} of ${full(data.host_coverage.total)} remote hosts</strong>` : ""}<button class="source-refresh-trigger ${syncRunning || peerSyncRunning ? "is-spinning" : ""}" id="source-refresh-trigger" type="button" aria-label="Check for source changes" title="Check for source changes" ${syncRunning ? "disabled" : ""}>${icon("refresh")}</button></span>
             <strong>Showing ${escapeHtml(rangeSummary)}</strong>
           </div>
         </div>
@@ -2570,6 +2650,27 @@ function render(data) {
     refreshSourceChanges().catch((error) => {
       console.error("[MeterMesh timing] manual source refresh failed", error);
       window.alert(`Could not refresh sources: ${error.message}`);
+    });
+  });
+
+  document.querySelectorAll("[data-unforget-host]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const hostId = button.dataset.unforgetHost;
+      if (!hostId || button.disabled) return;
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/hosts/unforget", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host_id: hostId })
+        });
+        if (!response.ok) throw new Error(`Restore returned HTTP ${response.status}`);
+        invalidateDashboardCaches();
+        await refresh({ background: true });
+      } catch (error) {
+        button.disabled = false;
+        window.alert(`Could not restore remote host: ${error.message}`);
+      }
     });
   });
 
@@ -2985,7 +3086,7 @@ async function refresh({ background = false, startupAttempt = 0 } = {}) {
     }
     let conflictBeforeLoad = pendingSourceSyncConflict;
     let data = await load(activeRange, startupAttempt > 0);
-    if (data.host && data.host !== activeHost && !data.inbox_scan_pending) {
+    if (data.host && data.host !== activeHost && !data.inbox_scan_pending && data.peer_sync?.state !== "running") {
       activeHost = normalizeHost(data.host);
       syncUrl();
     }

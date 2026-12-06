@@ -39,6 +39,16 @@ if [[ "${1:-}" == "export" ]]; then
   exec python3 /app/dashboard_api.py export "${provider_args[@]}" "$@"
 fi
 
+if [[ "${1:-}" == "serve-export" ]]; then
+  shift
+  exec python3 /app/export_server.py "${provider_args[@]}" "$@"
+fi
+
+if [[ "${1:-}" == "unforget" ]]; then
+  shift
+  exec python3 /app/dashboard_api.py unforget --unibase-db "${METERMESH_UNIBASE_DB:-/data/unibase/unibase.sqlite3}" "$@"
+fi
+
 args=(
   --host 0.0.0.0
   --port 8765
@@ -49,6 +59,9 @@ if [[ -n "${METERMESH_SYNC_DIR:-}" ]]; then
 fi
 if [[ -n "${METERMESH_EXPORT_DIR:-}" ]]; then
   args+=(--export-dir "${METERMESH_EXPORT_DIR}")
+fi
+if [[ -n "${METERMESH_PEERS_FILE:-}" ]]; then
+  args+=(--peers-file "${METERMESH_PEERS_FILE}")
 fi
 if [[ -n "${METERMESH_HOST_ID:-}" ]]; then
   args+=(--host-id "${METERMESH_HOST_ID}")

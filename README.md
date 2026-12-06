@@ -341,7 +341,57 @@ Incoming snapshots from `~/.metermesh/inbox/` and any read-only `--sync-dir` (`M
 
 To automatically export this host's own snapshot after local refreshes into a shared folder (Syncthing, iCloud Drive, Dropbox, Tailscale Drive, NFS), set `--export-dir` / `METERMESH_EXPORT_DIR` explicitly alongside `--sync-dir` / `METERMESH_SYNC_DIR`.
 
-To remove a cached remote host permanently from a viewer, call `POST /api/hosts/forget` with `{"host_id": "<id>", "confirmation": "FORGET <id>"}`, which deletes its cached files and records `<id>` in `~/.metermesh/remotes/ignored_hosts.json` so inbox scans do not resurrect it. To restore a previously forgotten host later, remove its entry from `~/.metermesh/remotes/ignored_hosts.json` and trigger Refresh (or wait for the next inbox scan).
+To remove a cached remote host permanently from a viewer, call `POST /api/hosts/forget` with `{"host_id": "<id>", "confirmation": "FORGET <id>"}`, which deletes its cached files and records `<id>` in `~/.metermesh/remotes/ignored_hosts.json` so neither inbox scans nor HTTP peer pulls resurrect it. To restore a previously forgotten host later, click **Restore** in Data Health, call `POST /api/hosts/unforget` with `{"host_id": "<id>"}`, or run `python3 dashboard_api.py unforget <id>`.
+
+### Optional Live HTTP(S) Peer Sync
+
+For live pull-based sync from a remote host (such as a headless VPS running CLIProxy / `cpa-usage-keeper` or a second machine over Tailscale, WireGuard, or `ssh -L`), MeterMesh provides a standalone, read-only export server (`export_server.py`) and an opt-in viewer pull client (`peers.json`).
+
+**Remote exporter (standalone process — never mounts dashboard write/admin routes):**
+
+```bash
+# 1. Create a high-entropy bearer token (>= 32 chars, owner-only 0600):
+python3 -c 'import secrets; print(secrets.token_urlsafe(36))' > ~/.metermesh/export.token
+chmod 600 ~/.metermesh/export.token
+
+# 2a. Behind Caddy / nginx / tailscale serve (strictly binds to loopback):
+python3 export_server.py --behind-tls-proxy --host 127.0.0.1 --port 8766 \
+  --token-file ~/.metermesh/export.token --host-id vps-cliproxy --host-name "VPS CLIProxy" \
+  --refresh-interval 300
+
+# 2b. Direct TLS (Tailscale / WireGuard / private CA, stdlib ssl):
+python3 export_server.py --host 100.64.0.10 --port 8766 \
+  --tls-cert ~/.metermesh/certs/server.crt --tls-key ~/.metermesh/certs/server.key \
+  --token-file ~/.metermesh/export.token --refresh-interval 300
+
+# 2c. SSH tunnel (exporter on loopback 127.0.0.1:8766, viewer forwards ssh -L 18766:127.0.0.1:8766):
+python3 export_server.py --host 127.0.0.1 --port 8766 --token-file ~/.metermesh/export.token
+```
+
+In Docker, run `docker compose --profile export up -d` (or invoke the image entrypoint with `serve-export`).
+
+**Viewing host (`~/.metermesh/peers.json` or `--peers-file` / `METERMESH_PEERS_FILE`, strictly `0600` and read-only to the web UI):**
+
+```json
+{
+  "version": 1,
+  "peers": [
+    {
+      "host_id": "vps-cliproxy",
+      "display_name": "VPS CLIProxy",
+      "url": "https://cliproxy.tailnet.ts.net:8766",
+      "token_file": "/home/user/.metermesh/tokens/vps-cliproxy.token",
+      "ca_cert": "/home/user/.metermesh/certs/tailnet-ca.pem",
+      "poll_interval_seconds": 300,
+      "enabled": true
+    }
+  ]
+}
+```
+
+- Non-loopback `http://` URLs are strictly rejected; only `https://` (with TLS verification) or literal loopback `http://127.0.0.1` / `http://[::1]` (for `ssh -L` tunnels) are permitted.
+- Downloads never follow 3xx redirects, stream through a strict uncompressed byte cap, verify `host_meta.host_id == peer.host_id`, and publish through the same immutable validation cache as offline snapshots (preserving the last valid cached version on any error).
+- Clicking **Refresh** triggers asynchronous peer pulls in parallel with local sync; `/api/unibase/status` exposes in-flight `peer_sync` state so the UI updates automatically as peers finish (`304 Not Modified` updates `last_success_at`).
 
 Each host should index its own independent provider history; if two installations index the same copied provider files (or both local CLI logs and a shared CLIProxy instance proxying those same requests), federated totals will count overlapping turns twice.
 
@@ -355,6 +405,7 @@ GET  /api/wrapped
 GET  /api/settings
 POST /api/settings
 POST /api/hosts/forget
+POST /api/hosts/unforget
 POST /api/unibase/reset
 POST /api/unibase/resync
 GET  /api/unibase/status

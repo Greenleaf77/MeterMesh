@@ -1,0 +1,894 @@
+import datetime as dt
+import gzip
+import http.client
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import dashboard_api
+import export_server
+import host_snapshots
+import http_peer_sync
+import unibase
+import wrapped_usage
+
+
+VALID_TOKEN = "metermesh-test-bearer-token-0123456789abcdef"
+
+
+class HttpPeerSyncTests(unittest.TestCase):
+    def setUp(self):
+        host_snapshots.reset_inbox_cache()
+        http_peer_sync.reset_peer_sync_managers()
+        with dashboard_api.USAGE_RESPONSE_CACHE_LOCK:
+            dashboard_api.USAGE_RESPONSE_CACHE.clear()
+        with wrapped_usage.RESPONSE_CACHE_LOCK:
+            wrapped_usage.RESPONSE_CACHE.clear()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.root = Path(self.temp_dir.name)
+        self.local_db_path = self.root / "local" / "unibase.sqlite3"
+        self.remote_db_path = self.root / "remote" / "unibase.sqlite3"
+        self.local_db = unibase.Unibase(self.local_db_path)
+        self.remote_db = unibase.Unibase(self.remote_db_path)
+
+    def tearDown(self):
+        http_peer_sync.reset_peer_sync_managers()
+        host_snapshots.reset_inbox_cache()
+
+    def _add_event(
+        self,
+        db: unibase.Unibase,
+        provider: str,
+        event_key: str,
+        stream_key: str,
+        timestamp: str,
+        model: str = "gpt-5.5",
+        *,
+        input_tokens: int = 100,
+        output_tokens: int = 50,
+    ) -> None:
+        source_id = f"{provider}-live"
+        db.register_source(unibase.DiscoveredSource(
+            source_id, provider, "live", Path(f"/private/{provider}"), "live", f"Live {provider}",
+            True, 1000, None, None, "ready",
+        ))
+        parsed = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        db.add_event(source_id, None, {
+            "provider": provider,
+            "event_key": event_key,
+            "stream_key": stream_key,
+            "timestamp_utc": timestamp,
+            "occurred_at": int(parsed.timestamp()),
+            "model": model,
+            "native_provider_id": provider,
+            "semantics": "exact",
+            "classification": "usage_update",
+            "input_tokens": input_tokens,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "cache_write_1h_tokens": 0,
+            "output_tokens": output_tokens,
+            "reasoning_tokens": 0,
+            "cost_usd": None,
+            "cost_kind": "unavailable",
+        }, 1)
+
+    def _write_private_file(self, path: Path, content: str, mode: int = 0o600) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+    def _start_exporter(
+        self,
+        *,
+        host_id: str = "vps-cliproxy",
+        display_name: str = "VPS CLIProxy",
+        token: str = VALID_TOKEN,
+        tls_context=None,
+    ) -> tuple[export_server.ExportHTTPServer, export_server.ExportCacheManager, int]:
+        cache_mgr = export_server.ExportCacheManager(
+            self.remote_db_path,
+            host_id=host_id,
+            display_name=display_name,
+            cooldown_seconds=0.0,
+        )
+        self.assertTrue(cache_mgr.rebuild_from_unibase(force=True))
+        server = export_server.ExportHTTPServer(
+            ("127.0.0.1", 0),
+            export_server.ExportRequestHandler,
+            cache_manager=cache_mgr,
+            bearer_token=token,
+            tls_context=tls_context,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, cache_mgr, port
+
+    def test_export_server_never_imports_dashboard_api(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, export_server; assert 'dashboard_api' not in sys.modules",
+            ],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_export_server_bind_tls_and_token_validation(self):
+        # Non-loopback plaintext forbidden with and without --behind-tls-proxy.
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.validate_bind_and_tls(
+                host="0.0.0.0", tls_cert=None, tls_key=None, behind_tls_proxy=False
+            )
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.validate_bind_and_tls(
+                host="0.0.0.0", tls_cert=None, tls_key=None, behind_tls_proxy=True
+            )
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.validate_bind_and_tls(
+                host="100.64.0.10", tls_cert=None, tls_key=None, behind_tls_proxy=True
+            )
+
+        # Loopback allowed with --behind-tls-proxy (IPv4 and IPv6).
+        self.assertEqual(
+            export_server.validate_bind_and_tls(
+                host="127.0.0.1", tls_cert=None, tls_key=None, behind_tls_proxy=True
+            ),
+            (False, False),
+        )
+        self.assertEqual(
+            export_server.validate_bind_and_tls(
+                host="::1", tls_cert=None, tls_key=None, behind_tls_proxy=True
+            ),
+            (False, True),
+        )
+
+        # Direct TLS allows non-loopback, rejects half-specified cert/key or proxy combo.
+        cert = self.root / "cert.pem"
+        key = self.root / "key.pem"
+        self.assertEqual(
+            export_server.validate_bind_and_tls(
+                host="100.64.0.10", tls_cert=cert, tls_key=key, behind_tls_proxy=False
+            ),
+            (True, False),
+        )
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.validate_bind_and_tls(
+                host="127.0.0.1", tls_cert=cert, tls_key=None, behind_tls_proxy=False
+            )
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.validate_bind_and_tls(
+                host="127.0.0.1", tls_cert=cert, tls_key=key, behind_tls_proxy=True
+            )
+
+        # Token security checks: missing, short, permissive 0644, symlink.
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(environ={})
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(token_env="T", environ={"T": "too-short"})
+        bad_mode_token = self._write_private_file(self.root / "open.token", VALID_TOKEN, mode=0o644)
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(token_file=bad_mode_token)
+        good_token = self._write_private_file(self.root / "good.token", VALID_TOKEN + "\n", mode=0o600)
+        link_token = self.root / "link.token"
+        link_token.symlink_to(good_token)
+        with self.assertRaises(export_server.ExportConfigError):
+            export_server.load_export_token(token_file=link_token)
+        self.assertEqual(export_server.load_export_token(token_file=good_token), VALID_TOKEN)
+        self.assertEqual(
+            export_server.load_export_token(token_env="MY_TOK", environ={"MY_TOK": VALID_TOKEN}),
+            VALID_TOKEN,
+        )
+
+    def test_export_server_auth_methods_gzip_and_304(self):
+        self._add_event(self.remote_db, "cliproxy", "ev-1", "sess-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        _, _, port = self._start_exporter()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(conn.close)
+
+        # Missing auth -> 401.
+        conn.request("GET", "/api/export/meta")
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 401)
+        self.assertIn("Bearer", resp.getheader("WWW-Authenticate") or "")
+
+        # Wrong auth -> 401.
+        conn.request("GET", "/api/export", headers={"Authorization": "Bearer wrong-token"})
+        resp = conn.getresponse()
+        resp.read()
+        self.assertEqual(resp.status, 401)
+
+        # Write methods -> 405.
+        for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+            conn.request(method, "/api/export", headers={"Authorization": f"Bearer {VALID_TOKEN}"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 405)
+            self.assertEqual(resp.getheader("Allow"), "GET, HEAD")
+
+        # Dashboard routes never exist -> 404.
+        for route in ("/", "/api/usage", "/api/settings", "/api/hosts/forget"):
+            conn.request("GET", route, headers={"Authorization": f"Bearer {VALID_TOKEN}"})
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+
+        # Authenticated /api/export/meta -> 200 JSON.
+        auth = {"Authorization": f"Bearer {VALID_TOKEN}"}
+        conn.request("GET", "/api/export/meta", headers=auth)
+        resp = conn.getresponse()
+        meta = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(meta["snapshot_format"], 1)
+        self.assertEqual(meta["host_id"], "vps-cliproxy")
+        self.assertEqual(meta["event_count"], 1)
+        etag = resp.getheader("ETag")
+        self.assertEqual(etag, f'"{meta["sha256"]}"')
+
+        # Authenticated /api/export with gzip -> 200 compressed, SHA-256 matches uncompressed SQLite.
+        conn.request("GET", "/api/export", headers={**auth, "Accept-Encoding": "gzip"})
+        resp = conn.getresponse()
+        gz_body = resp.read()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+        self.assertEqual(resp.getheader("X-MeterMesh-SHA256"), meta["sha256"])
+        raw_sqlite = gzip.decompress(gz_body)
+        self.assertEqual(len(raw_sqlite), meta["size_bytes"])
+
+        # Conditional If-None-Match -> 304 Not Modified.
+        conn.request("GET", "/api/export", headers={**auth, "If-None-Match": etag})
+        resp = conn.getresponse()
+        body_304 = resp.read()
+        self.assertEqual(resp.status, 304)
+        self.assertEqual(body_304, b"")
+        self.assertEqual(resp.getheader("ETag"), etag)
+
+    def test_peers_config_strict_validation_and_sanitization(self):
+        token_file = self._write_private_file(self.root / "peer.token", VALID_TOKEN, mode=0o600)
+
+        # 0644 peers.json rejected.
+        bad_perm = self._write_private_file(
+            self.root / "bad_perm.json",
+            json.dumps({"version": 1, "peers": []}),
+            mode=0o644,
+        )
+        peers, issues = http_peer_sync.load_peers_config(bad_perm)
+        self.assertEqual(peers, [])
+        self.assertEqual(issues[0]["kind"], "peers_config_error")
+        self.assertIn("0600", issues[0]["message"])
+
+        # Symlink peers.json rejected.
+        good_empty = self._write_private_file(
+            self.root / "empty.json",
+            json.dumps({"version": 1, "peers": []}),
+            mode=0o600,
+        )
+        sym = self.root / "sym.json"
+        sym.symlink_to(good_empty)
+        peers, issues = http_peer_sync.load_peers_config(sym)
+        self.assertEqual(peers, [])
+        self.assertEqual(issues[0]["kind"], "peers_config_error")
+
+        # URL policy, inline token rejection, duplicate host_id, self host skip.
+        cfg_file = self._write_private_file(
+            self.root / "peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [
+                    {
+                        "host_id": "ok-https",
+                        "display_name": "HTTPS Peer",
+                        "url": "https://cliproxy.tailnet.ts.net:8766",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "ok-loopback-v4",
+                        "url": "http://127.0.0.1:18766",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "ok-loopback-v6",
+                        "url": "http://[::1]:18766",
+                        "token_env": "METERMESH_PEER_TOK",
+                    },
+                    {
+                        "host_id": "bad-http-lan",
+                        "url": "http://100.64.0.10:8766",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "bad-http-localhost",
+                        "url": "http://localhost:18766",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "bad-inline-token",
+                        "url": "https://secret-host.example:8766",
+                        "token": VALID_TOKEN,
+                    },
+                    {
+                        "host_id": "bad-path-url",
+                        "url": "https://example.com:8766/custom/path",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "ok-https",
+                        "url": "https://dup.example:8766",
+                        "token_file": str(token_file),
+                    },
+                    {
+                        "host_id": "my-local-host",
+                        "url": "https://self.example:8766",
+                        "token_file": str(token_file),
+                    },
+                ],
+            }),
+            mode=0o600,
+        )
+        peers, issues = http_peer_sync.load_peers_config(cfg_file, local_host_id="my-local-host")
+        self.assertEqual([p.host_id for p in peers], ["ok-https", "ok-loopback-v4", "ok-loopback-v6"])
+        issue_hosts = {item.get("host_id") for item in issues}
+        self.assertTrue({"bad-http-lan", "bad-http-localhost", "bad-inline-token", "bad-path-url", "my-local-host"}.issubset(issue_hosts))
+        # Ensure secrets/URLs never appear in diagnostic messages.
+        serialized = json.dumps(issues)
+        self.assertNotIn(VALID_TOKEN, serialized)
+        self.assertNotIn("secret-host.example", serialized)
+        self.assertNotIn("100.64.0.10", serialized)
+
+    def test_end_to_end_pull_304_updates_last_success_and_federated_read(self):
+        self._add_event(self.local_db, "codex", "loc-1", "s-loc", "2026-07-16T10:00:00Z", input_tokens=200)
+        self.local_db.rebuild_active_events()
+        self._add_event(self.remote_db, "cliproxy", "rem-1", "s-rem", "2026-07-16T12:00:00Z", input_tokens=500)
+        self.remote_db.rebuild_active_events()
+
+        _, cache_mgr, port = self._start_exporter(host_id="vps-cliproxy", display_name="VPS CLIProxy")
+        token_file = self._write_private_file(self.root / "vps.token", VALID_TOKEN, mode=0o600)
+        peers_file = self._write_private_file(
+            self.root / "peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "vps-cliproxy",
+                    "display_name": "VPS CLIProxy",
+                    "url": f"http://127.0.0.1:{port}",
+                    "token_file": str(token_file),
+                    "poll_interval_seconds": 300,
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+
+        mgr = http_peer_sync.PeerSyncManager(
+            self.local_db_path,
+            peers_file=peers_file,
+            explicit_peers_file=True,
+            local_host_id="laptop-main",
+        )
+        self.addCleanup(mgr.stop)
+        mgr.reload_config(force=True)
+        mgr.trigger_refresh(reload=False)
+
+        # Wait for first pull to complete.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap = mgr.status_snapshot()
+            if snap["state"] == "idle" and snap["peers"][0]["last_success_at"]:
+                break
+            time.sleep(0.05)
+
+        snap1 = mgr.status_snapshot()
+        self.assertEqual(snap1["state"], "idle")
+        self.assertEqual(snap1["peers"][0]["status"], "ready")
+        first_success = snap1["peers"][0]["last_success_at"]
+        self.assertIsNotNone(first_success)
+        # Never leaks URL or token into status payload.
+        serialized = json.dumps(snap1)
+        self.assertNotIn(VALID_TOKEN, serialized)
+        self.assertNotIn(f"127.0.0.1:{port}", serialized)
+        self.assertNotIn(str(token_file), serialized)
+
+        # Cached snapshot is published with transport="http" and readable via federated query!
+        cached = host_snapshots.read_cached_remote_host(self.local_db_path, "vps-cliproxy")
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached.transport, "http")
+        self.assertEqual(cached.event_count, 1)
+
+        with host_snapshots.open_federated_connection(
+            self.local_db_path, host="all", local_host_id="laptop-main"
+        ) as ctx:
+            total_input = ctx.conn.execute(
+                ctx.cte_sql + "select sum(input_tokens) from unified_active_events",
+                ctx.cte_params,
+            ).fetchone()[0]
+            self.assertEqual(total_input, 700)
+
+        # Trigger second pull while unchanged -> 304 Not Modified must advance last_success_at!
+        time.sleep(0.02)
+        mgr.trigger_refresh(reload=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            snap2 = mgr.status_snapshot()
+            if snap2["state"] == "idle" and snap2["peers"][0]["last_success_at"] != first_success:
+                break
+            time.sleep(0.05)
+
+        snap2 = mgr.status_snapshot()
+        self.assertEqual(snap2["peers"][0]["status"], "ready")
+        self.assertEqual(snap2["peers"][0]["consecutive_failures"], 0)
+        self.assertGreater(snap2["peers"][0]["last_success_at"], first_success)
+
+        # Add another remote event, rebuild exporter cache, pull again -> updated snapshot!
+        self._add_event(self.remote_db, "cliproxy", "rem-2", "s-rem", "2026-07-16T13:00:00Z", input_tokens=300)
+        self.remote_db.rebuild_active_events()
+        self.assertTrue(cache_mgr.rebuild_from_unibase(force=True))
+
+        mgr.trigger_refresh(reload=False)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cached2 = host_snapshots.read_cached_remote_host(self.local_db_path, "vps-cliproxy")
+            if cached2 and cached2.event_count == 2:
+                break
+            time.sleep(0.05)
+        cached2 = host_snapshots.read_cached_remote_host(self.local_db_path, "vps-cliproxy")
+        self.assertEqual(cached2.event_count, 2)
+
+    def test_pull_rejects_redirects_host_mismatch_gzip_bomb_and_preserves_last_good(self):
+        # Seed a valid cached snapshot first.
+        self._add_event(self.remote_db, "cliproxy", "good-1", "s-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        _, _, good_port = self._start_exporter(host_id="peer-a", display_name="Peer A")
+        token_file = self._write_private_file(self.root / "tok.token", VALID_TOKEN, mode=0o600)
+
+        good_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="peer-a",
+            display_name="Peer A",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=good_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+        ok = http_peer_sync.pull_peer_snapshot(self.local_db_path, good_peer, local_host_id="local-host")
+        self.assertEqual(ok.status, "updated")
+        good_record = host_snapshots.read_cached_remote_host(self.local_db_path, "peer-a")
+        self.assertIsNotNone(good_record)
+
+        # 1. Host ID mismatch (exporter serves "peer-other", viewer expects "peer-a").
+        _, _, mismatch_port = self._start_exporter(host_id="peer-other", display_name="Other")
+        mismatch_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="peer-a",
+            display_name="Peer A",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=mismatch_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+        res_mismatch = http_peer_sync.pull_peer_snapshot(self.local_db_path, mismatch_peer, local_host_id="local-host")
+        self.assertEqual(res_mismatch.status, "error")
+        self.assertEqual(res_mismatch.error_code, "host_id_mismatch")
+        # Last known good cached version must stay active!
+        self.assertEqual(
+            host_snapshots.read_cached_remote_host(self.local_db_path, "peer-a").version,
+            good_record.version,
+        )
+
+        # 2. Malicious server returning 302 redirect & gzip bomb.
+        mode = {"behavior": "redirect"}
+
+        class EvilHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if mode["behavior"] == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "http://127.0.0.1:1/steal")
+                    self.end_headers()
+                    return
+                if mode["behavior"] == "gzip_bomb":
+                    # 2 MiB of zeroes compresses to ~2 KiB, exceeding a 64 KiB max_bytes cap.
+                    compressed = gzip.compress(b"\x00" * (2 * 1024 * 1024))
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(compressed)))
+                    self.end_headers()
+                    self.wfile.write(compressed)
+                    return
+                if mode["behavior"] == "bad_sha":
+                    payload = b"not-a-valid-sqlite"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("X-MeterMesh-SHA256", "0" * 64)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+
+            def log_message(self, format, *args):
+                pass
+
+        evil_server = ThreadingHTTPServer(("127.0.0.1", 0), EvilHandler)
+        evil_port = evil_server.server_address[1]
+        threading.Thread(target=evil_server.serve_forever, daemon=True).start()
+        self.addCleanup(evil_server.server_close)
+        self.addCleanup(evil_server.shutdown)
+
+        evil_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="peer-a",
+            display_name="Peer A",
+            scheme="http",
+            connect_host="127.0.0.1",
+            port=evil_port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+
+        mode["behavior"] = "redirect"
+        res_redir = http_peer_sync.pull_peer_snapshot(self.local_db_path, evil_peer, local_host_id="local-host")
+        self.assertEqual(res_redir.status, "error")
+        self.assertEqual(res_redir.error_code, "redirect_rejected")
+
+        mode["behavior"] = "gzip_bomb"
+        res_bomb = http_peer_sync.pull_peer_snapshot(
+            self.local_db_path, evil_peer, local_host_id="local-host", max_bytes=64 * 1024
+        )
+        self.assertEqual(res_bomb.status, "error")
+        self.assertEqual(res_bomb.error_code, "size_limit_exceeded")
+
+        mode["behavior"] = "bad_sha"
+        res_sha = http_peer_sync.pull_peer_snapshot(self.local_db_path, evil_peer, local_host_id="local-host")
+        self.assertEqual(res_sha.status, "error")
+        self.assertEqual(res_sha.error_code, "checksum_mismatch")
+
+        # Verify staging dir is clean and last valid version is untouched!
+        staging_dir = host_snapshots.remotes_cache_dir(self.local_db_path) / ".staging"
+        if staging_dir.exists():
+            self.assertEqual(list(staging_dir.iterdir()), [])
+        self.assertEqual(
+            host_snapshots.read_cached_remote_host(self.local_db_path, "peer-a").version,
+            good_record.version,
+        )
+
+    def test_direct_tls_export_and_strict_verification(self):
+        if shutil.which("openssl") is None:
+            self.skipTest("openssl binary not available")
+        cert_path = self.root / "server.crt"
+        key_path = self.root / "server.key"
+        proc = subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path),
+                "-out", str(cert_path),
+                "-days", "1",
+                "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            self.skipTest(f"openssl cert generation failed: {proc.stderr}")
+
+        self._add_event(self.remote_db, "claude", "tls-1", "s-tls", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        tls_ctx = export_server.build_tls_context(cert_path, key_path)
+        _, _, port = self._start_exporter(host_id="tls-peer", display_name="TLS Peer", tls_context=tls_ctx)
+        token_file = self._write_private_file(self.root / "tls.token", VALID_TOKEN, mode=0o600)
+
+        # Without ca_cert, self-signed cert MUST fail TLS verification.
+        untrusted_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="tls-peer",
+            display_name="TLS Peer",
+            scheme="https",
+            connect_host="127.0.0.1",
+            port=port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=None,
+            poll_interval_seconds=300.0,
+        )
+        res_fail = http_peer_sync.pull_peer_snapshot(self.local_db_path, untrusted_peer, local_host_id="local-host")
+        self.assertEqual(res_fail.status, "error")
+        self.assertEqual(res_fail.error_code, "tls_verification_failed")
+
+        # With ca_cert, pull succeeds over TLS!
+        trusted_peer = http_peer_sync.PeerEndpointConfig(
+            host_id="tls-peer",
+            display_name="TLS Peer",
+            scheme="https",
+            connect_host="127.0.0.1",
+            port=port,
+            token_file=token_file,
+            token_env=None,
+            ca_cert=cert_path,
+            poll_interval_seconds=300.0,
+        )
+        res_ok = http_peer_sync.pull_peer_snapshot(self.local_db_path, trusted_peer, local_host_id="local-host")
+        self.assertEqual(res_ok.status, "updated")
+
+    def test_forget_vs_peers_json_unforget_and_inbox_coexistence(self):
+        self._add_event(self.remote_db, "cliproxy", "e-1", "s-1", "2026-07-16T12:00:00Z", input_tokens=400)
+        self.remote_db.rebuild_active_events()
+        _, _, port = self._start_exporter(host_id="vps-box", display_name="VPS Box")
+
+        token_file = self._write_private_file(self.root / "vps.token", VALID_TOKEN, mode=0o600)
+        peers_file = self._write_private_file(
+            self.root / "peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "vps-box",
+                    "display_name": "VPS Box",
+                    "url": f"http://127.0.0.1:{port}",
+                    "token_file": str(token_file),
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+
+        # Also drop a snapshot for the SAME host_id into an inbox dir to test coexistence conflict!
+        sync_dir = self.root / "sync-inbox"
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        host_snapshots.export_host_snapshot(
+            self.remote_db_path, sync_dir / "vps-box.mm.sqlite", host_id="vps-box", display_name="VPS Box"
+        )
+
+        mgr = http_peer_sync.get_peer_sync_manager(
+            self.local_db_path,
+            peers_file=peers_file,
+            explicit_peers_file=True,
+            local_host_id="laptop",
+        )
+        mgr.reload_config(force=True)
+        inbox_issues = host_snapshots.sync_inbox_snapshots(
+            self.local_db_path,
+            sync_dirs=(sync_dir,),
+            local_host_id="laptop",
+            excluded_host_ids=mgr.configured_enabled_host_ids(),
+        )
+        self.assertTrue(any(item["kind"] == "transport_conflict" for item in inbox_issues))
+        # Inbox must NOT have published the HTTP-managed host.
+        self.assertIsNone(host_snapshots.read_cached_remote_host(self.local_db_path, "vps-box"))
+
+        # Pull via HTTP succeeds.
+        peer_cfg = mgr._peers["vps-box"]
+        self.assertEqual(
+            http_peer_sync.pull_peer_snapshot(self.local_db_path, peer_cfg, local_host_id="laptop").status,
+            "updated",
+        )
+        self.assertIsNotNone(host_snapshots.read_cached_remote_host(self.local_db_path, "vps-box"))
+
+        # Start a real DashboardHandler test server to test /api/hosts/forget, /api/hosts/unforget, and /api/unibase/status.
+        target_db = self.local_db_path
+        target_sync_dirs = (sync_dir,)
+        target_peers_file = peers_file
+
+        class TestHandler(dashboard_api.DashboardHandler):
+            unibase_path = target_db
+            sync_dirs = target_sync_dirs
+            peers_file = target_peers_file
+            explicit_peers_file = True
+            host_id = "laptop"
+            host_name = "Laptop"
+
+            def log_message(self, format, *args):
+                pass
+
+        dash_server = ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        dash_port = dash_server.server_address[1]
+        threading.Thread(target=dash_server.serve_forever, daemon=True).start()
+        self.addCleanup(dash_server.server_close)
+        self.addCleanup(dash_server.shutdown)
+
+        conn = http.client.HTTPConnection("127.0.0.1", dash_port, timeout=5)
+        self.addCleanup(conn.close)
+
+        # Forget the enabled HTTP peer -> returns configured_peer=True and warning!
+        conn.request(
+            "POST",
+            "/api/hosts/forget",
+            body=json.dumps({"host_id": "vps-box", "confirmation": "FORGET vps-box"}),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        forget_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(forget_body["forgotten"])
+        self.assertTrue(forget_body["configured_peer"])
+        self.assertIn("peers.json", forget_body["warning"])
+
+        # Subsequent pull skips forgotten peer (no resurrection!).
+        self.assertEqual(
+            http_peer_sync.pull_peer_snapshot(self.local_db_path, peer_cfg, local_host_id="laptop").status,
+            "skipped_ignored",
+        )
+        self.assertIsNone(host_snapshots.read_cached_remote_host(self.local_db_path, "vps-box"))
+
+        # /api/unibase/status shows peer as forgotten and lists it in forgotten_hosts.
+        conn.request("GET", "/api/unibase/status")
+        resp = conn.getresponse()
+        status_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(status_body["peer_sync"]["configured"])
+        self.assertEqual(status_body["peer_sync"]["peers"][0]["status"], "forgotten")
+        self.assertEqual(status_body["forgotten_hosts"][0]["host_id"], "vps-box")
+        self.assertTrue(status_body["forgotten_hosts"][0]["configured_peer"])
+
+        # Explicit unforget via POST /api/hosts/unforget restores and triggers pull!
+        conn.request(
+            "POST",
+            "/api/hosts/unforget",
+            body=json.dumps({"host_id": "vps-box"}),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        unforget_body = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(resp.status, 200)
+        self.assertFalse(unforget_body["forgotten"])
+        self.assertTrue(unforget_body["was_forgotten"])
+        self.assertTrue(unforget_body["peer_sync_triggered"])
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if host_snapshots.read_cached_remote_host(self.local_db_path, "vps-box") is not None:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(host_snapshots.read_cached_remote_host(self.local_db_path, "vps-box"))
+
+    def test_zero_default_footprint_without_peers_file(self):
+        mgr = http_peer_sync.PeerSyncManager(self.local_db_path)
+        self.addCleanup(mgr.stop)
+        self.assertFalse(mgr.reload_config(force=True))
+        snap = mgr.status_snapshot()
+        self.assertFalse(snap["configured"])
+        self.assertEqual(snap["state"], "idle")
+        self.assertEqual(snap["peers"], [])
+        self.assertEqual(snap["issues"], [])
+        self.assertEqual(mgr.trigger_refresh(), [])
+
+    def test_exporter_refresh_and_rebuild_subprocess_preserves_cache_on_failure(self):
+        self._add_event(self.remote_db, "cliproxy", "e-1", "s-1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        cache_mgr = export_server.ExportCacheManager(
+            self.remote_db_path,
+            host_id="vps-headless",
+            display_name="VPS Headless",
+            cooldown_seconds=0.0,
+        )
+        self.assertTrue(cache_mgr.rebuild_from_unibase(force=True))
+        first_version = cache_mgr.current().version
+
+        # Simulate subprocess failure (e.g. lock contention) -> last cached version must stay active.
+        with patch.object(
+            export_server.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="busy"),
+        ):
+            self.assertFalse(cache_mgr.refresh_and_rebuild(force=True))
+        self.assertEqual(cache_mgr.current().version, first_version)
+        self.assertIn("busy", cache_mgr.last_error() or "")
+
+    def test_in_flight_peer_pull_visible_in_status_and_cli_unforget(self):
+        # Verify /api/unibase/status surfaces active peer_sync state while a pull is blocked in-flight.
+        pull_started = threading.Event()
+        release_pull = threading.Event()
+
+        class SlowExportHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                pull_started.set()
+                release_pull.wait(timeout=5.0)
+                self.send_response(304)
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        slow_server = ThreadingHTTPServer(("127.0.0.1", 0), SlowExportHandler)
+        slow_port = slow_server.server_address[1]
+        threading.Thread(target=slow_server.serve_forever, daemon=True).start()
+        self.addCleanup(slow_server.server_close)
+        self.addCleanup(slow_server.shutdown)
+
+        token_file = self._write_private_file(self.root / "slow.token", VALID_TOKEN, mode=0o600)
+        peers_file = self._write_private_file(
+            self.root / "slow-peers.json",
+            json.dumps({
+                "version": 1,
+                "peers": [{
+                    "host_id": "slow-vps",
+                    "display_name": "Slow VPS",
+                    "url": f"http://127.0.0.1:{slow_port}",
+                    "token_file": str(token_file),
+                    "enabled": True,
+                }],
+            }),
+            mode=0o600,
+        )
+
+        target_db = self.local_db_path
+        target_peers_file = peers_file
+
+        class StatusHandler(dashboard_api.DashboardHandler):
+            unibase_path = target_db
+            peers_file = target_peers_file
+            explicit_peers_file = True
+            host_id = "laptop"
+            host_name = "Laptop"
+
+            def log_message(self, format, *args):
+                pass
+
+        dash_server = ThreadingHTTPServer(("127.0.0.1", 0), StatusHandler)
+        dash_port = dash_server.server_address[1]
+        threading.Thread(target=dash_server.serve_forever, daemon=True).start()
+        self.addCleanup(dash_server.server_close)
+        self.addCleanup(dash_server.shutdown)
+
+        mgr = http_peer_sync.get_peer_sync_manager(
+            self.local_db_path,
+            peers_file=peers_file,
+            explicit_peers_file=True,
+            local_host_id="laptop",
+        )
+        mgr.trigger_refresh(reload=True)
+        self.assertTrue(pull_started.wait(timeout=5.0))
+
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", dash_port, timeout=5)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/api/unibase/status")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body["peer_sync"]["state"], "running")
+            self.assertEqual(body["peer_sync"]["active_hosts"], ["slow-vps"])
+            self.assertEqual(body["peer_sync"]["peers"][0]["status"], "syncing")
+        finally:
+            release_pull.set()
+
+        # Wait for pull to finish and return to idle.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if mgr.status_snapshot()["state"] == "idle":
+                break
+            time.sleep(0.05)
+        self.assertEqual(mgr.status_snapshot()["state"], "idle")
+
+        # Verify CLI `dashboard_api.py unforget <host_id>` restores a forgotten host.
+        host_snapshots.forget_remote_host(self.local_db_path, "slow-vps", "FORGET slow-vps")
+        self.assertTrue(host_snapshots.is_host_ignored(self.local_db_path, "slow-vps"))
+        dashboard_api.run_unforget_cli(["slow-vps", "--unibase-db", str(self.local_db_path)])
+        self.assertFalse(host_snapshots.is_host_ignored(self.local_db_path, "slow-vps"))
+
+
+if __name__ == "__main__":
+    unittest.main()

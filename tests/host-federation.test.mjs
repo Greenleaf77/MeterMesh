@@ -284,3 +284,74 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
   assert.equal(vm.runInContext("diagnosticsCache.size", ctx), 0);
   assert.equal(renderCount, rendersBeforeClear + 1);
 });
+
+test("Data Health renders HTTP peer transport state, uncached peers, and forgotten host restore", () => {
+  const html = renderHealth(
+    { provider: "all", host: "all", available_providers: ["cliproxy"] },
+    {
+      host: "all",
+      summary: { deduplicated_usage_updates: 10, conflicts: 0 },
+      sources: [],
+      provider_breakdown: { cliproxy: { events: 10 } },
+      remote_hosts: [
+        {
+          host_id: "vps-cliproxy",
+          display_name: "VPS CLIProxy",
+          transport: "http",
+          syncing: true,
+          event_count: 10,
+          exported_at: "2026-07-16T12:10:00Z",
+          source_last_indexed_at: "2026-07-16T12:05:00Z",
+          last_success_at: "2026-07-16T12:11:00Z",
+          providers: ["cliproxy"]
+        }
+      ],
+      remote_peers: [
+        {
+          host_id: "vps-cliproxy",
+          display_name: "VPS CLIProxy",
+          transport: "http",
+          enabled: true,
+          forgotten: false,
+          syncing: true,
+          status: "syncing"
+        },
+        {
+          host_id: "vps-new",
+          display_name: "New <Peer>",
+          transport: "http",
+          enabled: true,
+          forgotten: false,
+          syncing: false,
+          status: "error",
+          last_attempt_at: "2026-07-16T12:12:00Z",
+          last_error_code: "connection_failed",
+          last_error_message: "Could not reach remote peer"
+        }
+      ],
+      forgotten_hosts: [
+        {
+          host_id: "old-vps",
+          display_name: "Old VPS",
+          forgotten_at: "2026-07-15T09:00:00Z",
+          configured_peer: true
+        }
+      ],
+      remote_issues: []
+    }
+  );
+  assert.match(html, /HTTP peer/);
+  assert.match(html, /Syncing…/);
+  assert.match(html, /New &lt;Peer&gt;/);
+  assert.match(html, /Could not reach remote peer/);
+  assert.match(html, /paused in peers\.json/);
+  assert.match(html, /data-unforget-host="old-vps"/);
+});
+
+test("Header sync status and polling track active peer_sync state", () => {
+  assert.match(mainSource, /const peerSyncRunning = data\.peer_sync\?\.state === "running"/);
+  assert.match(mainSource, /syncing sources & remote peers/);
+  assert.match(mainSource, /const peerSyncActive = data\.peer_sync\?\.state === "running"/);
+  assert.match(mainSource, /const delay = \(syncing \|\| inboxScanPending \|\| peerSyncActive\) \? 1000/);
+  assert.match(mainSource, /\/api\/hosts\/unforget/);
+});

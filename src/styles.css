@@ -274,6 +274,27 @@ h2 {
   font-weight: 600;
 }
 
+.health-restore-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.health-restore-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.health-restore-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .seg {
   min-height: 30px;
   padding: 6px 10px;

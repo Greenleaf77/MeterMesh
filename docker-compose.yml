@@ -71,5 +71,50 @@ services:
     cap_drop:
       - ALL
 
+  # Optional export-only listener (opt-in via `docker compose --profile export up`).
+  # Serves only read-only authenticated *.mm.sqlite exports without exposing the dashboard API.
+  metermesh-export:
+    profiles: ["export"]
+    build: .
+    image: metermesh:local
+    container_name: metermesh-export
+    init: true
+    user: "${METERMESH_UID:-10001}:${METERMESH_GID:-10001}"
+    group_add:
+      - "10001"
+    command: ["serve-export"]
+    ports:
+      - "127.0.0.1:8766:8766"
+    environment:
+      HOME: ${HOME:?HOME must be set}
+      METERMESH_UNIBASE_DB: /data/unibase/unibase.sqlite3
+      METERMESH_EXPORT_HOST: ${METERMESH_EXPORT_HOST:-0.0.0.0}
+      METERMESH_EXPORT_PORT: ${METERMESH_EXPORT_PORT:-8766}
+      # Direct TLS is required when binding non-loopback inside a container bridge network.
+      # For --behind-tls-proxy on loopback (127.0.0.1), use network_mode: host or a shared proxy netns.
+      METERMESH_EXPORT_TLS_CERT: ${METERMESH_EXPORT_TLS_CERT:-/certs/export.crt}
+      METERMESH_EXPORT_TLS_KEY: ${METERMESH_EXPORT_TLS_KEY:-/certs/export.key}
+      METERMESH_EXPORT_TOKEN_FILE: ${METERMESH_EXPORT_TOKEN_FILE:-/secrets/export.token}
+      # Optional headless refresh loop (seconds, >= 15) for VPS hosts without the dashboard running:
+      # METERMESH_EXPORT_REFRESH_INTERVAL: "300"
+      # METERMESH_HOST_ID: vps-cliproxy
+      # METERMESH_HOST_NAME: VPS CLIProxy
+    volumes:
+      - metermesh-unibase:/data/unibase
+      # Mount your 0600 bearer token file and TLS cert/key read-only:
+      # - type: bind
+      #   source: ${HOME:?HOME must be set}/.metermesh/export.token
+      #   target: /secrets/export.token
+      #   read_only: true
+      # - type: bind
+      #   source: ${HOME:?HOME must be set}/.metermesh/certs
+      #   target: /certs
+      #   read_only: true
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
 volumes:
   metermesh-unibase:
