@@ -5259,14 +5259,14 @@ def run_export_cli(argv: list[str] | None = None) -> None:
             ("CLIProxy database", args.cliproxy_db.expanduser()),
         )
         dst_resolved = target_path.expanduser().resolve(strict=False)
-        dst_norm = os.path.normcase(str(dst_resolved))
+        dst_norm = os.path.normcase(str(dst_resolved)).casefold()
         for db_label, db_path in protected_dbs:
             src_resolved = db_path.expanduser().resolve(strict=False)
             forbidden = {
-                os.path.normcase(str(src_resolved)),
-                os.path.normcase(str(src_resolved) + "-wal"),
-                os.path.normcase(str(src_resolved) + "-shm"),
-                os.path.normcase(str(src_resolved) + "-journal"),
+                os.path.normcase(str(src_resolved)).casefold(),
+                os.path.normcase(str(src_resolved) + "-wal").casefold(),
+                os.path.normcase(str(src_resolved) + "-shm").casefold(),
+                os.path.normcase(str(src_resolved) + "-journal").casefold(),
             }
             if dst_norm in forbidden:
                 raise ValueError(
@@ -5289,11 +5289,11 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     def _guard_meta_vs_output(meta_target: Path, snap_target: Path) -> None:
         output_resolved = snap_target.expanduser().resolve(strict=False)
         meta_resolved = meta_target.expanduser().resolve(strict=False)
-        if os.path.normcase(str(meta_resolved)) in {
-            os.path.normcase(str(output_resolved)),
-            os.path.normcase(str(output_resolved) + "-wal"),
-            os.path.normcase(str(output_resolved) + "-shm"),
-            os.path.normcase(str(output_resolved) + "-journal"),
+        if os.path.normcase(str(meta_resolved)).casefold() in {
+            os.path.normcase(str(output_resolved)).casefold(),
+            os.path.normcase(str(output_resolved) + "-wal").casefold(),
+            os.path.normcase(str(output_resolved) + "-shm").casefold(),
+            os.path.normcase(str(output_resolved) + "-journal").casefold(),
         }:
             raise ValueError("--meta-out path must not overwrite the snapshot output path")
         for candidate in (

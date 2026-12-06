@@ -1423,6 +1423,10 @@ class PeerSyncManager:
                         if should_rerun:
                             self._pending_rerun.discard(host_id)
                             continue
+                        if self._in_flight.get(host_id) is worker_token:
+                            self._in_flight.pop(host_id, None)
+                            if state is not None:
+                                state.syncing = False
                     return
 
                 attempt_ts = utc_now()

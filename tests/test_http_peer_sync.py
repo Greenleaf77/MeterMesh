@@ -1721,30 +1721,38 @@ class HttpPeerSyncTests(unittest.TestCase):
         with self.assertRaises(http_peer_sync.PeerConfigError):
             http_peer_sync._build_client_ssl_context(ws_ca)
 
-        # 2. Case-insensitive normcase preflight + post-refresh re-guard before writing --meta-out.
+        # 2. Case-folded preflight (works natively on macOS APFS without mocking normcase) + post-refresh re-guard.
         ci_dir = self.root / "ci-test"
         ci_dir.mkdir(parents=True, exist_ok=True)
         ci_unibase = ci_dir / "unibase.db"
         ci_meta_upper = ci_dir / "Unibase.db"
         ci_snap = ci_dir / "out.mm.sqlite"
-        with patch.object(os.path, "normcase", side_effect=lambda p: str(p).lower()):
-            with self.assertRaises(SystemExit) as ex_ci:
-                dashboard_api.run_export_cli([
-                    str(ci_snap),
-                    "--unibase-db", str(ci_unibase),
-                    "--meta-out", str(ci_meta_upper),
-                ])
-            self.assertEqual(ex_ci.exception.code, 1)
+        with self.assertRaises(SystemExit) as ex_ci:
+            dashboard_api.run_export_cli([
+                str(ci_snap),
+                "--unibase-db", str(ci_unibase),
+                "--meta-out", str(ci_meta_upper),
+            ])
+        self.assertEqual(ex_ci.exception.code, 1)
+        # Absent provider DB with differing case must also be blocked in preflight.
+        with self.assertRaises(SystemExit) as ex_prov_ci:
+            dashboard_api.run_export_cli([
+                str(ci_snap),
+                "--unibase-db", str(ci_unibase),
+                "--db", str(ci_dir / "codex.db"),
+                "--meta-out", str(ci_dir / "Codex.db"),
+            ])
+        self.assertEqual(ex_prov_ci.exception.code, 1)
         # Also verify post-refresh re-guard catches a samefile collision created during --refresh.
         real_samefile = os.path.samefile
 
         def sim_apfs_samefile(a, b):
-            if {Path(a).name, Path(b).name} == {"unibase.db", "Unibase.db"}:
+            if {Path(a).name, Path(b).name} == {"unibase.db", "alias.db"}:
                 return True
             return real_samefile(a, b)
 
         ci_unibase_2 = ci_dir / "case2" / "unibase.db"
-        ci_meta_2 = ci_dir / "case2" / "Unibase.db"
+        ci_meta_2 = ci_dir / "case2" / "alias.db"
         ci_snap_2 = ci_dir / "case2" / "out.mm.sqlite"
         with patch.object(os.path, "samefile", side_effect=sim_apfs_samefile), patch.object(
             Path, "exists", autospec=True, side_effect=lambda p: (
@@ -1895,11 +1903,17 @@ class HttpPeerSyncTests(unittest.TestCase):
             s_long.sendall(b"HEAD /" + (b"a" * 600) + b" HTTP/1.1\r\n\r\n")
             chunks = []
             while True:
-                c = s_long.recv(4096)
+                try:
+                    c = s_long.recv(4096)
+                except ConnectionResetError:
+                    # On macOS/BSD, closing the socket with unread request bytes may send TCP RST after the 414 headers.
+                    break
                 if not c:
                     break
                 chunks.append(c)
-            head_p, _, body_p = b"".join(chunks).partition(b"\r\n\r\n")
+            raw_long = b"".join(chunks)
+            self.assertIn(b"\r\n\r\n", raw_long)
+            head_p, _, body_p = raw_long.partition(b"\r\n\r\n")
             self.assertIn(b"414", head_p.splitlines()[0])
             self.assertEqual(body_p, b"")
 
