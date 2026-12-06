@@ -321,20 +321,46 @@ It uses its own compose project name and tears itself down afterwards, so it wil
 - **Full reindex** builds a staging Unibase from live sources and enabled backups, runs invariants and `PRAGMA integrity_check`, then atomically swaps the database.
 - Usage, Requests, and Data Health continue reading the previous committed database while staging is built.
 
+## Multi-Host Snapshots
+
+MeterMesh can combine usage across multiple machines without modifying the local Unibase schema or adding SSH/peer networking to the dashboard process.
+
+Each machine indexes its own providers locally and exports a standalone, read-only SQLite snapshot (`*.mm.sqlite`) containing only `host_meta` and committed `active_events` (no prompts, credentials, or raw file paths):
+
+```bash
+# Export the last committed local index:
+python3 dashboard_api.py export /path/to/myhost.mm.sqlite
+
+# Refresh local sources first and stream binary SQLite to stdout (e.g. over SSH):
+ssh myserver "python3 /path/to/MeterMesh/dashboard_api.py export --refresh -" \
+  > ~/.metermesh/inbox/.myserver.mm.sqlite.tmp \
+  && mv ~/.metermesh/inbox/.myserver.mm.sqlite.tmp ~/.metermesh/inbox/myserver.mm.sqlite
+```
+
+Incoming snapshots from `~/.metermesh/inbox/` and any read-only `--sync-dir` (`METERMESH_SYNC_DIR`, safe for Docker `:ro` mounts) are scanned in the background (at startup, periodically, and on Refresh), copied into MeterMesh's private cache (`~/.metermesh/remotes/<host_id>/`), validated strictly, and federated read-only via SQLite `ATTACH DATABASE`. Host IDs must be 2–64 lowercase alphanumeric/dash/underscore slugs (`^[a-z0-9][a-z0-9_-]{1,63}$`).
+
+To automatically export this host's own snapshot after local refreshes into a shared folder (Syncthing, iCloud Drive, Dropbox, Tailscale Drive, NFS), set `--export-dir` / `METERMESH_EXPORT_DIR` explicitly alongside `--sync-dir` / `METERMESH_SYNC_DIR`.
+
+To remove a cached remote host permanently from a viewer, call `POST /api/hosts/forget` with `{"host_id": "<id>", "confirmation": "FORGET <id>"}`, which deletes its cached files and records `<id>` in `~/.metermesh/remotes/ignored_hosts.json` so inbox scans do not resurrect it. To restore a previously forgotten host later, remove its entry from `~/.metermesh/remotes/ignored_hosts.json` and trigger Refresh (or wait for the next inbox scan).
+
+Each host should index its own independent provider history; if two installations index the same copied provider files (or both local CLI logs and a shared CLIProxy instance proxying those same requests), federated totals will count overlapping turns twice.
+
 ## API
 
 ```text
 GET  /api/usage
 GET  /data.json              compatibility alias
 GET  /api/requests
+GET  /api/wrapped
 GET  /api/settings
 POST /api/settings
+POST /api/hosts/forget
 POST /api/unibase/reset
-POST /api/unibase/reindex
+POST /api/unibase/resync
 GET  /api/unibase/status
 ```
 
-The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, `provider=antigravity`, `provider=zcode`, or `provider=cliproxy` to select a single provider. Usage responses include `available_providers`, the list of connected providers.
+The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, `provider=antigravity`, `provider=zcode`, or `provider=cliproxy` to select a single provider. When remote host snapshots are cached, use `host=all`, `host=local`, or `host=<host_id>` across `/api/usage`, `/data.json`, `/api/requests`, and `/api/wrapped`. Usage responses include `available_providers` scoped to the active host.
 
 Active time accepts `workdays=1`. When enabled, configured non-working weekdays are excluded from totals and averages but remain visible as dimmed chart activity. The persistent **Workdays only** toggle switches the visualization back to all calendar days.
 

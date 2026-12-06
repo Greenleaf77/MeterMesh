@@ -32,7 +32,7 @@ RUN groupadd --system --gid 10001 metermesh \
 WORKDIR /app
 
 COPY --from=frontend-builder /app/dist ./dist
-COPY dashboard_api.py unibase.py codex_usage.py claude_usage.py opencode_usage.py antigravity_usage.py zcode_usage.py cliproxy_usage.py wrapped_usage.py ./
+COPY dashboard_api.py unibase.py host_snapshots.py codex_usage.py claude_usage.py opencode_usage.py antigravity_usage.py zcode_usage.py cliproxy_usage.py wrapped_usage.py ./
 COPY docker/ ./docker/
 
 # A fresh named volume inherits its owner and mode from the image directory it

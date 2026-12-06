@@ -10,7 +10,7 @@ let activeDialog;
 
 const isLiteLLMPricing = (source) => source === "LiteLLM live" || source === "LiteLLM cached";
 
-export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPricingRefreshed } = {}) {
+export function openWrappedOverlay({ provider = "all", host = "all", remoteVersionsKey = "", timezone = "UTC", onPricingRefreshed } = {}) {
   if (!WRAPPED_ENABLED) return;
   if (activeDialog) {
     if (activeDialog.open) activeDialog.querySelector("[data-wrapped-close]").focus();
@@ -18,6 +18,8 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   }
 
   provider = normalizeProvider(provider);
+  let hostScope = typeof host === "string" && /^(all|local|[a-z0-9][a-z0-9_-]{1,63})$/.test(host) ? host : "all";
+  let fallbackHost = null;
   const dialog = document.createElement("dialog");
   dialog.className = "ww-dialog";
   dialog.setAttribute("aria-label", `MeterMesh ${WRAPPED_YEAR} Wrapped`);
@@ -79,8 +81,36 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   let background;
   let wrappedExportJob;
 
+  function hasUnexpectedHostFallback(result) {
+    if (hostScope === "all") return false;
+    const returnedHost = result?.meta?.host;
+    return typeof returnedHost === "string" && returnedHost !== hostScope;
+  }
+
+  function wrappedHostExportSlug(snapshotPayload) {
+    const effectiveHost = snapshotPayload?.meta?.host || hostScope || "all";
+    const multiHost = Array.isArray(snapshotPayload?.meta?.hosts) && snapshotPayload.meta.hosts.length > 1;
+    return (effectiveHost !== "all" || multiHost) ? `-${sanitizeExportName(effectiveHost)}` : "";
+  }
+
+  function wrappedHostHeadingLabel(snapshotPayload) {
+    const effectiveHost = snapshotPayload?.meta?.host || hostScope || "all";
+    const hosts = Array.isArray(snapshotPayload?.meta?.hosts) ? snapshotPayload.meta.hosts : [];
+    const coverage = effectiveHost === "all" && snapshotPayload?.meta?.host_coverage?.partial
+      ? snapshotPayload.meta.host_coverage
+      : null;
+    if (coverage) return `All hosts (${coverage.attached} of ${coverage.total} remote hosts)`;
+    if (effectiveHost === "all") return hosts.length > 1 ? "All hosts" : "";
+    if (effectiveHost === "local") return "Local";
+    const match = hosts.find((item) => item.host_id === effectiveHost);
+    return match?.display_name || effectiveHost;
+  }
+
   function syncExportButtons() {
-    const unavailable = status !== "ready" || !payload?.meta?.has_data || Boolean(pricingRequest);
+    const unavailable = status !== "ready"
+      || !payload?.meta?.has_data
+      || Boolean(pricingRequest)
+      || hasUnexpectedHostFallback(payload);
     const busy = Boolean(wrappedExportJob);
     for (const button of exportActions.querySelectorAll("button")) {
       button.disabled = unavailable;
@@ -138,7 +168,7 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     syncExportButtons();
     slideLifetime = new AbortController();
     slides = buildWrappedSlides(payload, {
-      provider, scope, status, pricingPending: Boolean(pricingRequest), pricingError, pricingRefreshed
+      provider, scope, status, hostScope, fallbackHost, pricingPending: Boolean(pricingRequest), pricingError, pricingRefreshed
     });
     index = navigateSlide(index, 0, slides.length);
     const slide = slides[index];
@@ -169,7 +199,12 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
 
   function wrappedUrl(providerScope) {
     const query = new URLSearchParams({ year: String(WRAPPED_YEAR), provider: providerScope, timezone });
+    if (hostScope !== "all") query.set("host", hostScope);
     return `/api/wrapped?${query}`;
+  }
+
+  function cacheKeyFor(providerScope) {
+    return `${hostScope}:${remoteVersionsKey}:${providerScope}`;
   }
 
   function cancelPricingRetry() {
@@ -223,6 +258,14 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       if (!wrapped.ok) throw new Error("Wrapped request failed");
       result = await wrapped.json();
       if (isStale()) return;
+      if (hasUnexpectedHostFallback(result)) {
+        fallbackHost = result.meta.host;
+        pricingRequest = null;
+        payload = null;
+        status = "host_unavailable";
+        render({ focusSlide: true });
+        return;
+      }
       if (!isLiteLLMPricing(result?.meta?.pricing_source)) throw new Error("Updated Wrapped pricing unavailable");
     } catch {
       if (isStale()) return;
@@ -232,7 +275,8 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       return;
     }
     pricingRequest = null;
-    payloads.set(scope, result);
+    fallbackHost = null;
+    payloads.set(cacheKeyFor(scope), result);
     payload = result;
     pricingRefreshed = pricing.live === true && result.meta.pricing_source === "LiteLLM live";
     renderPricing("[data-wrapped-next]");
@@ -244,10 +288,11 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     cancelPricingRetry();
     pricingError = "";
     pricingRefreshed = false;
+    fallbackHost = null;
     fetchController?.abort();
     scope = nextScope;
     index = 0;
-    payload = payloads.get(scope);
+    payload = payloads.get(cacheKeyFor(scope));
     status = payload ? "ready" : "loading";
     render({ keepScopeFocus: focusScope });
     if (payload) return;
@@ -266,9 +311,16 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       if (!response.ok) throw new Error("Wrapped request failed");
       const result = await response.json();
       if (isStale()) return;
-      payloads.set(scope, result);
-      payload = result;
-      status = "ready";
+      if (hasUnexpectedHostFallback(result)) {
+        fallbackHost = result.meta.host;
+        payload = null;
+        status = "host_unavailable";
+      } else {
+        fallbackHost = null;
+        payloads.set(cacheKeyFor(scope), result);
+        payload = result;
+        status = "ready";
+      }
     } catch {
       if (isStale()) return;
       status = "error";
@@ -289,12 +341,14 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   }
 
   async function save(button) {
+    if (status !== "ready" || !payload?.meta?.has_data || hasUnexpectedHostFallback(payload)) return;
     const canvas = content.querySelector("[data-wrapped-poster]");
     const message = content.querySelector("[data-wrapped-export-status]");
     const signal = slideLifetime.signal;
     button.disabled = true;
     try {
-      if (await downloadShareCard(canvas, payload.meta.year, signal)) message.textContent = "PNG downloaded.";
+      const hostSlug = wrappedHostExportSlug(payload);
+      if (await downloadShareCard(canvas, payload.meta.year, signal, hostSlug)) message.textContent = "PNG downloaded.";
     } catch {
       if (!signal.aborted) message.textContent = "Could not save the PNG. Try again.";
     } finally {
@@ -354,7 +408,14 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
   }
 
   async function exportWrapped(format) {
-    if (status !== "ready" || !payload?.meta?.has_data || pricingRequest || wrappedExportJob || !dialog.open) return;
+    if (
+      status !== "ready"
+      || !payload?.meta?.has_data
+      || hasUnexpectedHostFallback(payload)
+      || pricingRequest
+      || wrappedExportJob
+      || !dialog.open
+    ) return;
     const controller = new AbortController();
     const { signal } = controller;
     const job = { controller };
@@ -381,7 +442,8 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       }));
       const options = { signal };
       const year = snapshotPayload.meta.year ?? WRAPPED_YEAR;
-      const base = `metermesh-wrapped-${year}-${sanitizeExportName(snapshotScope)}`;
+      const hostSlug = wrappedHostExportSlug(snapshotPayload);
+      const base = `metermesh-wrapped-${year}${hostSlug}-${sanitizeExportName(snapshotScope)}`;
       let blob;
       let filename = `${base}.${format}`;
       if (format === "png") {
@@ -399,7 +461,10 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
       } else if (format === "zip") {
         blob = await captureCardsAsZip(cards, options);
       } else {
-        const heading = `MeterMesh ${year} Wrapped - ${snapshotPayload.summary.provider_label}`;
+        const hostHeading = wrappedHostHeadingLabel(snapshotPayload);
+        const heading = hostHeading
+          ? `MeterMesh ${year} Wrapped - ${hostHeading} - ${snapshotPayload.summary.provider_label}`
+          : `MeterMesh ${year} Wrapped - ${snapshotPayload.summary.provider_label}`;
         blob = await captureCardsAsPdf(cards, heading, options);
       }
       assertCurrent();
@@ -449,6 +514,15 @@ export function openWrappedOverlay({ provider = "all", timezone = "UTC", onPrici
     if ("wrappedReplay" in dataset) show(0);
     if ("wrappedRetry" in dataset) void load(scope);
     if (dataset.action === "retry-pricing") void retryPricing();
+    if (dataset.wrappedSwitchHost) {
+      const nextHost = dataset.wrappedSwitchHost;
+      if (/^(all|local|[a-z0-9][a-z0-9_-]{1,63})$/.test(nextHost)) {
+        hostScope = nextHost;
+        fallbackHost = null;
+        payloads.clear();
+        void load(scope);
+      }
+    }
     if (dataset.wrappedProvider && dataset.wrappedProvider !== scope) void load(dataset.wrappedProvider, true);
     if ("wrappedSave" in dataset) void save(button);
     if ("wrappedExportPng" in dataset) void exportWrapped("png");
