@@ -47,10 +47,13 @@ from codex_usage import scan_rollout_deduplicated_usage as scan_codex_rollout
 from host_snapshots import (
     FederatedReadContext,
     SnapshotValidationError,
+    _check_not_source_db_target,
     auto_export_local_snapshot,
     export_host_snapshot,
     forget_remote_host,
+    get_last_inbox_host_ids,
     is_inbox_scan_pending,
+    list_ignored_hosts,
     list_remote_hosts,
     normalize_host_scope,
     open_federated_connection,
@@ -60,6 +63,12 @@ from host_snapshots import (
     resolve_sync_dirs,
     schedule_inbox_sync,
     start_inbox_sync_scheduler,
+    unforget_remote_host,
+)
+from http_peer_sync import (
+    PeerSyncManager,
+    get_peer_sync_manager,
+    resolve_peers_file,
 )
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
@@ -2004,12 +2013,135 @@ def _scoped_remote_issues(ctx: FederatedReadContext | None) -> list[dict[str, ob
     ]
 
 
+def _invalidate_federated_response_caches(_host_id: str | None = None) -> None:
+    with USAGE_RESPONSE_CACHE_LOCK:
+        USAGE_RESPONSE_CACHE.clear()
+    with suppress(Exception):
+        import wrapped_usage
+        with wrapped_usage.RESPONSE_CACHE_LOCK:
+            wrapped_usage.RESPONSE_CACHE.clear()
+
+
+def _peer_manager_for_handler(
+    unibase_path: Path,
+    *,
+    peers_file: Path | None = None,
+    explicit_peers_file: bool = False,
+    local_host_id: str | None = None,
+) -> PeerSyncManager:
+    if peers_file is not None:
+        resolved_path, _ = resolve_peers_file(unibase_path, cli_value=peers_file)
+        resolved_explicit = explicit_peers_file
+    else:
+        resolved_path, resolved_explicit = resolve_peers_file(unibase_path)
+    return get_peer_sync_manager(
+        unibase_path,
+        peers_file=resolved_path,
+        explicit_peers_file=resolved_explicit,
+        local_host_id=local_host_id,
+        on_snapshot_updated=_invalidate_federated_response_caches,
+    )
+
+
+def _merge_remote_peer_health(
+    unibase_path: Path,
+    *,
+    host_scope: str,
+    remote_hosts: list[dict[str, object]],
+    remote_issues: list[dict[str, object]],
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+    peers_file: Path | None = None,
+    explicit_peers_file: bool = False,
+    local_host_id: str | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], dict[str, object], list[dict[str, object]]]:
+    """Attach sanitized HTTP peer transport health onto remote_hosts and remote_issues without I/O."""
+    peer_mgr = _peer_manager_for_handler(
+        unibase_path,
+        peers_file=peers_file,
+        explicit_peers_file=explicit_peers_file,
+        local_host_id=local_host_id,
+    )
+    peer_status = peer_mgr.status_snapshot()
+    peers_by_id = {
+        str(entry["host_id"]): entry
+        for entry in peer_status.get("peers", [])
+        if isinstance(entry, dict) and entry.get("host_id")
+    }
+
+    enriched_hosts: list[dict[str, object]] = []
+    for item in remote_hosts:
+        copy = dict(item)
+        h_id = str(copy.get("host_id") or "")
+        published_transport = str(copy.get("transport") or "inbox")
+        copy["transport"] = published_transport
+        peer_entry = peers_by_id.get(h_id)
+        peer_active = bool(peer_entry and peer_entry.get("enabled") and not peer_entry.get("forgotten"))
+        if peer_entry is not None and (peer_active or published_transport == "http"):
+            copy["syncing"] = bool(peer_entry.get("syncing"))
+            copy["last_attempt_at"] = peer_entry.get("last_attempt_at")
+            copy["last_success_at"] = peer_entry.get("last_success_at")
+            copy["last_error_code"] = peer_entry.get("last_error_code")
+            copy["last_error_message"] = peer_entry.get("last_error_message")
+            if peer_entry.get("syncing"):
+                copy["status"] = "syncing"
+            elif peer_entry.get("last_error_code"):
+                copy["status"] = "error"
+        else:
+            copy.setdefault("syncing", False)
+            copy.setdefault("last_attempt_at", None)
+            copy.setdefault("last_success_at", copy.get("received_at"))
+            copy.setdefault("last_error_code", None)
+        enriched_hosts.append(copy)
+
+    merged_issues: list[dict[str, object]] = [dict(issue) for issue in remote_issues]
+    existing_conflicts = {
+        str(issue.get("host_id") or "")
+        for issue in merged_issues
+        if issue.get("kind") == "transport_conflict"
+    }
+
+    if host_scope != "local":
+        for issue in peer_status.get("issues", []):
+            if not isinstance(issue, dict):
+                continue
+            if host_scope != "all" and issue.get("host_id") != host_scope:
+                continue
+            merged_issues.append(dict(issue))
+
+        inbox_host_ids = get_last_inbox_host_ids(unibase_path, sync_dirs=sync_dirs)
+        for h_id in sorted(inbox_host_ids):
+            peer_entry = peers_by_id.get(h_id)
+            if not peer_entry or not peer_entry.get("enabled") or peer_entry.get("forgotten"):
+                continue
+            if h_id in existing_conflicts:
+                continue
+            if host_scope != "all" and host_scope != h_id:
+                continue
+            merged_issues.append({
+                "kind": "transport_conflict",
+                "host_id": h_id,
+                "label": str(peer_entry.get("display_name") or h_id),
+                "severity": "warn",
+                "message": "Host is configured in both peers.json and inbox/sync-dir; HTTP peer transport is authoritative",
+            })
+
+    forgotten_hosts = list_ignored_hosts(unibase_path) if host_scope == "all" else []
+    for item in forgotten_hosts:
+        h_id = str(item.get("host_id") or "")
+        peer_entry = peers_by_id.get(h_id)
+        item["configured_peer"] = bool(peer_entry and peer_entry.get("enabled"))
+    return enriched_hosts, merged_issues, peer_status, forgotten_hosts
+
+
 def _diagnostics_from_unibase(
     unibase: Unibase,
     provider: str,
     groups: list[dict],
     *,
     ctx: FederatedReadContext | None = None,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+    peers_file: Path | None = None,
+    explicit_peers_file: bool = False,
 ) -> dict:
     providers = SOURCE_PROVIDERS if provider == "all" else (provider,)
     include_local = True if ctx is None else ctx.includes_local
@@ -2082,14 +2214,44 @@ def _diagnostics_from_unibase(
     else:
         remote_hosts = [record.to_public_dict() for record in ctx.attached_remotes]
     remote_issues = _scoped_remote_issues(ctx)
+    host_scope = ctx.host if ctx else "local"
+    remote_hosts, remote_issues, peer_status, forgotten_hosts = _merge_remote_peer_health(
+        unibase.path,
+        host_scope=host_scope,
+        remote_hosts=remote_hosts,
+        remote_issues=remote_issues,
+        sync_dirs=sync_dirs,
+        peers_file=peers_file,
+        explicit_peers_file=explicit_peers_file,
+        local_host_id=ctx.local_host_id if ctx else None,
+    )
+    visible_peers = (
+        list(peer_status.get("peers", []))
+        if host_scope == "all"
+        else [
+            entry for entry in peer_status.get("peers", [])
+            if isinstance(entry, dict) and entry.get("host_id") == host_scope
+        ]
+        if host_scope != "local"
+        else []
+    )
     return {
-        "host": ctx.host if ctx else "local",
+        "host": host_scope,
         "summary": summary,
         "rows": [],
         "provider_breakdown": provider_breakdown,
         "sources": safe_sources,
         "remote_hosts": remote_hosts,
+        "remote_peers": visible_peers,
         "remote_issues": remote_issues,
+        "forgotten_hosts": forgotten_hosts,
+        "peer_sync": {
+            "configured": bool(peer_status.get("configured")),
+            "state": peer_status.get("state", "idle"),
+            "active_hosts": list(peer_status.get("active_hosts", [])),
+            "configured_count": int(peer_status.get("configured_count", 0)),
+            "enabled_count": int(peer_status.get("enabled_count", 0)),
+        },
         "remote_diagnostics_available": False,
     }
 
@@ -2114,6 +2276,8 @@ def load_unibase_usage(
     local_host_id: str | None = None,
     local_display_name: str | None = None,
     federated_ctx: FederatedReadContext | None = None,
+    peers_file: Path | None = None,
+    explicit_peers_file: bool = False,
 ) -> dict:
     started_at = time.perf_counter()
     if pricing is None:
@@ -2362,7 +2526,15 @@ def load_unibase_usage(
         "peak_day_tokens": peak["total_tokens"] if peak else 0,
     }
     if include_diagnostics:
-        result["diagnostics"] = _diagnostics_from_unibase(unibase, provider, groups, ctx=diagnostics_ctx)
+        result["diagnostics"] = _diagnostics_from_unibase(
+            unibase,
+            provider,
+            groups,
+            ctx=diagnostics_ctx,
+            sync_dirs=sync_dirs,
+            peers_file=peers_file,
+            explicit_peers_file=explicit_peers_file,
+        )
     print(
         f"[MeterMesh timing] usage aggregation total: {(time.perf_counter() - started_at) * 1000:.0f} ms; "
         f"groups={len(groups)}; chart_groups={len(chart_rows)}",
@@ -2894,6 +3066,8 @@ def settings_payload(
     *,
     sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     local_host_id: str | None = None,
+    peers_file: Path | None = None,
+    explicit_peers_file: bool = False,
 ) -> dict:
     database = Unibase(unibase_path, migrate=False)
     settings = database.settings()
@@ -2945,6 +3119,16 @@ def settings_payload(
         }
         remote_hosts = [record.to_public_dict() for record in ctx.all_remotes]
         conn.commit()
+    remote_hosts, _, peer_status, forgotten_hosts = _merge_remote_peer_health(
+        unibase_path,
+        host_scope="all",
+        remote_hosts=remote_hosts,
+        remote_issues=[],
+        sync_dirs=sync_dirs,
+        peers_file=peers_file,
+        explicit_peers_file=explicit_peers_file,
+        local_host_id=local_host_id,
+    )
     for row in rows:
         groups[row["provider"]].append({
             "source_id": row["source_id"],
@@ -2976,6 +3160,8 @@ def settings_payload(
         "sources": groups,
         "models": model_groups,
         "remote_hosts": remote_hosts,
+        "forgotten_hosts": forgotten_hosts,
+        "peer_sync": peer_status,
         "unibase": {
             "path": display_path(unibase_path),
             "generation": settings["generation"],
@@ -3214,10 +3400,16 @@ def refresh_enabled_sources(
     host_id: str | None = None,
     host_name: str | None = None,
     nonblocking_lock: bool = False,
+    excluded_inbox_host_ids_fn=None,
 ) -> None:
     if sync_dirs is not None:
         with suppress(Exception):
-            schedule_inbox_sync(unibase_path, sync_dirs=sync_dirs, local_host_id=host_id)
+            schedule_inbox_sync(
+                unibase_path,
+                sync_dirs=sync_dirs,
+                local_host_id=host_id,
+                excluded_host_ids_fn=excluded_inbox_host_ids_fn,
+            )
     started_at = time.perf_counter()
     zcode_live_db = zcode_live_db or resolve_zcode_db()
     cliproxy_live_db = cliproxy_live_db or resolve_cliproxy_db()
@@ -3378,6 +3570,7 @@ def schedule_enabled_sources_refresh(
     sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     host_id: str | None = None,
     host_name: str | None = None,
+    excluded_inbox_host_ids_fn=None,
 ) -> bool:
     global SOURCE_REFRESH_ERROR, SOURCE_REFRESH_REASON
     global SOURCE_REFRESH_RUNNING, SOURCE_REFRESH_STARTED_AT
@@ -3388,6 +3581,7 @@ def schedule_enabled_sources_refresh(
                 unibase_path,
                 sync_dirs=sync_dirs,
                 local_host_id=host_id,
+                excluded_host_ids_fn=excluded_inbox_host_ids_fn,
             )
 
     if Unibase(unibase_path, migrate=False).settings()["state"] == "reset_empty":
@@ -3462,11 +3656,16 @@ def start_source_refresh_scheduler(
     sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     host_id: str | None = None,
     host_name: str | None = None,
+    excluded_inbox_host_ids_fn=None,
+    peer_manager: PeerSyncManager | None = None,
 ) -> None:
+    if peer_manager is not None:
+        peer_manager.start_scheduler()
     start_inbox_sync_scheduler(
         unibase_path,
         sync_dirs=sync_dirs,
         local_host_id=host_id,
+        excluded_host_ids_fn=excluded_inbox_host_ids_fn,
     )
 
     def worker() -> None:
@@ -4070,6 +4269,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     unibase_path: Path | None = None
     sync_dirs: tuple[Path, ...] = ()
     export_dir: Path | None = None
+    peers_file: Path | None = None
+    explicit_peers_file: bool = False
     host_id: str | None = None
     host_name: str | None = None
 
@@ -4131,6 +4332,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/hosts/forget":
                 self.forget_host_request()
                 return
+            if parsed.path == "/api/hosts/unforget":
+                self.unforget_host_request()
+                return
             self.send_error(404)
         finally:
             print(
@@ -4187,9 +4391,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             provider = str(filters["provider"])
             include_diagnostics = bool(filters["include_diagnostics"])
-            # Sample initial-scan state BEFORE resolving the host context so a scan finishing
-            # mid-read can never return host="all" with inbox_scan_pending=False.
+            # Sample initial-scan and initial peer-pull state BEFORE resolving the host context
+            # so a scan/pull finishing mid-read can never return host="all" with pending=False.
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=resolved_local_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
 
             # Use ONE federated attachment context for cache key, query execution,
             # available_providers, and diagnostics so versions/issues never diverge.
@@ -4200,7 +4411,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_host_id=resolved_local_id,
                 local_display_name=self.host_name,
             ) as ctx:
-                scoped_issues = _scoped_remote_issues(ctx)
+                _, merged_issues, peer_status, _ = _merge_remote_peer_health(
+                    self.unibase_path,
+                    host_scope=ctx.host,
+                    remote_hosts=[],
+                    remote_issues=_scoped_remote_issues(ctx),
+                    sync_dirs=self.sync_dirs,
+                    peers_file=self.peers_file,
+                    explicit_peers_file=self.explicit_peers_file,
+                    local_host_id=resolved_local_id,
+                )
                 issues_sig = tuple(
                     (
                         str(item.get("kind") or ""),
@@ -4209,13 +4429,42 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         str(item.get("severity") or ""),
                         str(item.get("message") or ""),
                     )
-                    for item in scoped_issues
+                    for item in merged_issues
+                )
+                peer_diag_sig = (
+                    (
+                        peer_status.get("state"),
+                        tuple(
+                            (
+                                str(p.get("host_id") or ""),
+                                str(p.get("status") or ""),
+                                str(p.get("last_attempt_at") or ""),
+                                str(p.get("last_success_at") or ""),
+                                str(p.get("last_error_code") or ""),
+                                bool(p.get("syncing")),
+                            )
+                            for p in peer_status.get("peers", [])
+                            if isinstance(p, dict)
+                        ),
+                        tuple(
+                            (
+                                str(item.get("kind") or ""),
+                                str(item.get("host_id") or ""),
+                                str(item.get("message") or ""),
+                            )
+                            for item in peer_status.get("issues", [])
+                            if isinstance(item, dict)
+                        ),
+                        tuple(str(item["host_id"]) for item in list_ignored_hosts(self.unibase_path)),
+                    )
+                    if include_diagnostics
+                    else ()
                 )
                 cache_key = (
                     str(self.unibase_path), generation, settings_revision, today.isoformat(),
                     ctx.host, ctx.version_fingerprint,
                     tuple((r.host_id, r.version) for r in ctx.all_remotes),
-                    issues_sig,
+                    issues_sig, peer_diag_sig,
                     pricing["loaded_at"], pricing["source"], pricing["error"], pricing.get("catalog_version"),
                     filters["range"], filters["start_day"], filters["end_day"],
                     bool(filters["ignore_auto_review"]), filters["chart_range"], filters["chart_start_day"],
@@ -4254,6 +4503,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             local_host_id=resolved_local_id,
                             local_display_name=self.host_name,
                             federated_ctx=ctx,
+                            peers_file=self.peers_file,
+                            explicit_peers_file=self.explicit_peers_file,
                         )
                     sync = source_refresh_status()
                     active_operation = database.active_operation()
@@ -4283,9 +4534,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
                             USAGE_RESPONSE_CACHE.popitem(last=False)
                 payload["sync"] = sync
+                payload["peer_sync"] = {
+                    "configured": bool(peer_status.get("configured")),
+                    "state": peer_status.get("state", "idle"),
+                    "active_hosts": list(peer_status.get("active_hosts", [])),
+                    "configured_count": int(peer_status.get("configured_count", 0)),
+                    "enabled_count": int(peer_status.get("enabled_count", 0)),
+                }
                 payload["fresh_at"] = fresh_at
-                payload["remote_issues"] = scoped_issues
+                payload["remote_issues"] = merged_issues
                 payload["inbox_scan_pending"] = inbox_scan_pending
+                payload["peer_sync_pending"] = peer_sync_pending
                 payload["available_providers"] = available_providers(
                     database, opencode_live_db=self.opencode_db_path, codex_state_db=self.db_path,
                     zcode_live_db=self.zcode_db_path,
@@ -4419,7 +4678,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
         query = parse_qs(query_string)
         try:
             database = Unibase(self.unibase_path, migrate=False)
+            requested_host = normalize_host_scope(query.get("host", ["all"])[0])
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=self.host_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
             payload = load_requests(
                 self.unibase_path,
                 provider=query.get("provider", ["all"])[0],
@@ -4433,13 +4700,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 snapshot=query.get("snapshot", [None])[0],
                 bucket_start=query.get("bucket_start", [None])[0],
                 child_page=int(query.get("child_page", ["1"])[0]),
-                host=query.get("host", ["all"])[0],
+                host=requested_host,
                 sync_dirs=self.sync_dirs,
                 local_host_id=self.host_id,
                 local_display_name=self.host_name,
             )
             payload["sync"] = source_refresh_status()
             payload["inbox_scan_pending"] = inbox_scan_pending
+            payload["peer_sync_pending"] = peer_sync_pending
             status = 200
         except SnapshotConflict as exc:
             payload = {"error": str(exc)}
@@ -4478,7 +4746,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 print("[MeterMesh timing] settings source discovery skipped: source refresh is running", flush=True)
             self.send_json(200, settings_payload(
-                self.unibase_path, sync_dirs=self.sync_dirs, local_host_id=self.host_id
+                self.unibase_path,
+                sync_dirs=self.sync_dirs,
+                local_host_id=self.host_id,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
             ))
         except Exception as exc:  # noqa: BLE001
             print(f"[MeterMesh timing] settings failed: {exc.__class__.__name__}: {exc}", flush=True)
@@ -4541,7 +4813,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     host_name=self.host_name,
                 )
             self.send_json(200, settings_payload(
-                self.unibase_path, sync_dirs=self.sync_dirs, local_host_id=self.host_id
+                self.unibase_path,
+                sync_dirs=self.sync_dirs,
+                local_host_id=self.host_id,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
             ))
         except (RevisionConflict, OperationConflict) as exc:
             self.send_json(409, {"error": str(exc)})
@@ -4575,14 +4851,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload = self.read_json_body()
             if payload:
                 raise ValueError("Refresh body must be empty")
-            # Always trigger a coalesced background inbox scan on explicit Refresh
-            # without blocking local refresh or read endpoints.
+            # Always trigger coalesced background inbox scan and async HTTP peer pulls
+            # on explicit Refresh without blocking local refresh or read endpoints.
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=self.host_id,
+            )
+            with suppress(Exception):
+                peer_mgr.trigger_refresh(reload=True, start_scheduler_if_active=True)
             with suppress(Exception):
                 schedule_inbox_sync(
                     self.unibase_path,
                     sync_dirs=self.sync_dirs,
                     local_host_id=self.host_id,
+                    excluded_host_ids_fn=peer_mgr.configured_enabled_host_ids,
                 )
+            peer_status = peer_mgr.status_snapshot()
             database = Unibase(self.unibase_path)
             active_operation = database.active_operation()
             if active_operation:
@@ -4590,6 +4876,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "error": "A Unibase operation is already running",
                     "operation": active_operation,
                     "source_sync": source_refresh_status(),
+                    "peer_sync": peer_status,
                 })
                 return
             if database.settings()["state"] == "reset_empty":
@@ -4612,9 +4899,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_json(409, {
                     "error": "A source refresh is already running",
                     "source_sync": source_refresh_status(),
+                    "peer_sync": peer_status,
                 })
                 return
-            self.send_json(202, source_refresh_status())
+            self.send_json(202, {**source_refresh_status(), "peer_sync": peer_status})
         except OperationConflict as exc:
             self.send_json(409, {"error": str(exc)})
         except (ValueError, json.JSONDecodeError):
@@ -4686,17 +4974,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 str(payload["host_id"]),
                 str(payload["confirmation"]),
             )
-            with USAGE_RESPONSE_CACHE_LOCK:
-                USAGE_RESPONSE_CACHE.clear()
-            with suppress(Exception):
-                import wrapped_usage
-                with wrapped_usage.RESPONSE_CACHE_LOCK:
-                    wrapped_usage.RESPONSE_CACHE.clear()
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=self.host_id,
+            )
+            configured_peer = peer_mgr.is_peer_configured(str(result["host_id"]), enabled_only=True)
+            result["configured_peer"] = configured_peer
+            if configured_peer:
+                result["warning"] = (
+                    "Host is still enabled in peers.json; HTTP pulls are paused while forgotten. "
+                    "Remove it from peers.json or unforget it to resume."
+                )
+            _invalidate_federated_response_caches()
             self.send_json(200, result)
         except (ValueError, SnapshotValidationError, json.JSONDecodeError) as exc:
             self.send_json(400, {"error": sanitize_error(exc) or "Invalid forget host request."})
         except Exception:
             self.send_json(503, {"error": "Could not forget cached remote host."})
+
+    def unforget_host_request(self) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        try:
+            payload = self.read_json_body()
+            if set(payload) != {"host_id"}:
+                raise ValueError("Invalid unforget host payload")
+            result = unforget_remote_host(
+                self.unibase_path,
+                payload["host_id"],
+            )
+            _invalidate_federated_response_caches()
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=self.host_id,
+            )
+            triggered: list[str] = []
+            with suppress(Exception):
+                triggered = peer_mgr.trigger_refresh(
+                    host_ids={str(result["host_id"])},
+                    reload=True,
+                    start_scheduler_if_active=True,
+                )
+            with suppress(Exception):
+                schedule_inbox_sync(
+                    self.unibase_path,
+                    sync_dirs=self.sync_dirs,
+                    local_host_id=self.host_id,
+                    excluded_host_ids_fn=peer_mgr.configured_enabled_host_ids,
+                )
+            result["peer_sync_triggered"] = bool(triggered)
+            self.send_json(200, result)
+        except (ValueError, SnapshotValidationError, json.JSONDecodeError) as exc:
+            self.send_json(400, {"error": sanitize_error(exc) or "Invalid unforget host request."})
+        except Exception:
+            self.send_json(503, {"error": "Could not restore forgotten remote host."})
 
     def serve_unibase_status(self, query_string: str) -> None:
         if not self.unibase_path:
@@ -4711,6 +5047,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             status = database.operation_status(query.get("operation_id", [None])[0])
             status["source_sync"] = source_refresh_status()
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
+            peer_mgr = _peer_manager_for_handler(
+                self.unibase_path,
+                peers_file=self.peers_file,
+                explicit_peers_file=self.explicit_peers_file,
+                local_host_id=resolved_local_id,
+            )
+            peer_sync_pending = peer_mgr.is_peer_sync_pending(requested_host)
             with open_federated_connection(
                 self.unibase_path,
                 host=requested_host,
@@ -4718,14 +5061,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 local_host_id=resolved_local_id,
                 local_display_name=self.host_name,
             ) as ctx:
+                enriched_hosts, merged_issues, peer_status, forgotten_hosts = _merge_remote_peer_health(
+                    self.unibase_path,
+                    host_scope=ctx.host,
+                    remote_hosts=[record.to_public_dict() for record in ctx.all_remotes],
+                    remote_issues=_scoped_remote_issues(ctx),
+                    sync_dirs=self.sync_dirs,
+                    peers_file=self.peers_file,
+                    explicit_peers_file=self.explicit_peers_file,
+                    local_host_id=resolved_local_id,
+                )
                 status["host"] = ctx.host
                 status["hosts"] = ctx.public_hosts()
                 status["host_coverage"] = ctx.remote_coverage
                 status["remote_versions"] = [list(item) for item in ctx.version_fingerprint]
                 status["all_remote_versions"] = [[r.host_id, r.version] for r in ctx.all_remotes]
-                status["remote_hosts"] = [record.to_public_dict() for record in ctx.all_remotes]
-                status["remote_issues"] = _scoped_remote_issues(ctx)
+                status["remote_hosts"] = enriched_hosts
+                status["remote_issues"] = merged_issues
                 status["inbox_scan_pending"] = inbox_scan_pending
+                status["peer_sync_pending"] = peer_sync_pending
+                status["forgotten_hosts"] = forgotten_hosts
+                status["peer_sync"] = peer_status
                 if ctx.includes_local:
                     status["fresh_at"] = unibase_freshness(database, provider)
                 elif ctx.attached_remotes:
@@ -4880,11 +5236,107 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     parser.add_argument("--antigravity-dir", type=Path, default=resolve_antigravity_dir())
     parser.add_argument("--host-id", default=None)
     parser.add_argument("--host-name", default=None)
+    parser.add_argument(
+        "--meta-out",
+        type=Path,
+        default=None,
+        help="Optional path to write JSON export metadata (including transactional source_generation).",
+    )
     args = parser.parse_args(argv)
 
     unibase_path = args.unibase_db.expanduser()
     to_stdout = args.output == "-"
     log_stream = sys.stderr if to_stdout else sys.stdout
+
+    def _guard_protected_db_target(target_path: Path, *, target_label: str) -> None:
+        if target_path.is_symlink():
+            raise ValueError(f"{target_label} must not be a symlink")
+        protected_dbs = (
+            ("Unibase database", unibase_path),
+            ("Codex database", args.db.expanduser()),
+            ("OpenCode database", args.opencode_db.expanduser()),
+            ("ZCode database", args.zcode_db.expanduser()),
+            ("CLIProxy database", args.cliproxy_db.expanduser()),
+        )
+        dst_resolved = target_path.expanduser().resolve(strict=False)
+        dst_norm = os.path.normcase(str(dst_resolved))
+        for db_label, db_path in protected_dbs:
+            src_resolved = db_path.expanduser().resolve(strict=False)
+            forbidden = {
+                os.path.normcase(str(src_resolved)),
+                os.path.normcase(str(src_resolved) + "-wal"),
+                os.path.normcase(str(src_resolved) + "-shm"),
+                os.path.normcase(str(src_resolved) + "-journal"),
+            }
+            if dst_norm in forbidden:
+                raise ValueError(
+                    f"{target_label} must not overwrite the configured {db_label} or its SQLite sidecars"
+                )
+            for candidate in (
+                db_path,
+                Path(str(db_path) + "-wal"),
+                Path(str(db_path) + "-shm"),
+                Path(str(db_path) + "-journal"),
+            ):
+                try:
+                    if target_path.exists() and candidate.exists() and os.path.samefile(candidate, target_path):
+                        raise ValueError(
+                            f"{target_label} must not overwrite the configured {db_label} or its SQLite sidecars"
+                        )
+                except OSError:
+                    pass
+
+    def _guard_meta_vs_output(meta_target: Path, snap_target: Path) -> None:
+        output_resolved = snap_target.expanduser().resolve(strict=False)
+        meta_resolved = meta_target.expanduser().resolve(strict=False)
+        if os.path.normcase(str(meta_resolved)) in {
+            os.path.normcase(str(output_resolved)),
+            os.path.normcase(str(output_resolved) + "-wal"),
+            os.path.normcase(str(output_resolved) + "-shm"),
+            os.path.normcase(str(output_resolved) + "-journal"),
+        }:
+            raise ValueError("--meta-out path must not overwrite the snapshot output path")
+        for candidate in (
+            snap_target,
+            Path(str(snap_target) + "-wal"),
+            Path(str(snap_target) + "-shm"),
+            Path(str(snap_target) + "-journal"),
+        ):
+            try:
+                if meta_target.exists() and candidate.exists() and os.path.samefile(meta_target, candidate):
+                    raise ValueError("--meta-out path must not overwrite the snapshot output path")
+            except OSError:
+                pass
+
+    output_path: Path | None = None
+    if not to_stdout:
+        try:
+            output_path = Path(args.output).expanduser()
+        except (RuntimeError, ValueError, OSError):
+            print("Export aborted: invalid output path", file=sys.stderr, flush=True)
+            sys.exit(1)
+        try:
+            _check_not_source_db_target(unibase_path, output_path)
+            _guard_protected_db_target(output_path, target_label="Export output path")
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+
+    meta_out_path: Path | None = None
+    if args.meta_out is not None:
+        try:
+            meta_out_path = Path(args.meta_out).expanduser()
+        except (RuntimeError, ValueError, OSError):
+            print("Export aborted: invalid --meta-out path", file=sys.stderr, flush=True)
+            sys.exit(1)
+        try:
+            _check_not_source_db_target(unibase_path, meta_out_path)
+            _guard_protected_db_target(meta_out_path, target_label="--meta-out path")
+            if output_path is not None:
+                _guard_meta_vs_output(meta_out_path, output_path)
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
 
     with contextlib.redirect_stdout(log_stream):
         if args.refresh:
@@ -4922,13 +5374,50 @@ def run_export_cli(argv: list[str] | None = None) -> None:
             )
             sys.exit(1)
 
+    # Re-run target guards after --refresh so newly created DB files on case-insensitive
+    # filesystems (e.g. macOS APFS) are caught via os.path.samefile before any write.
+    if output_path is not None:
+        try:
+            _check_not_source_db_target(unibase_path, output_path)
+            _guard_protected_db_target(output_path, target_label="Export output path")
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+
     meta = export_host_snapshot(
         unibase_path,
-        None if to_stdout else Path(args.output),
+        None if to_stdout else output_path,
         host_id=args.host_id,
         display_name=args.host_name,
         to_stdout=to_stdout,
     )
+    if meta_out_path is not None:
+        try:
+            _check_not_source_db_target(unibase_path, meta_out_path)
+            _guard_protected_db_target(meta_out_path, target_label="--meta-out path")
+            if output_path is not None:
+                _guard_meta_vs_output(meta_out_path, output_path)
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        meta_out_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_payload = {
+            "host_id": meta["host_id"],
+            "event_count": meta["event_count"],
+            "source_generation": list(meta["source_generation"]) if meta.get("source_generation") is not None else None,
+        }
+        tmp_meta = meta_out_path.with_name(f".{meta_out_path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(meta_payload, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_meta, meta_out_path)
+        finally:
+            if tmp_meta.exists():
+                with suppress(OSError):
+                    tmp_meta.unlink()
     print(
         f"Exported host snapshot {meta['host_id']} ({meta['display_name']}): "
         f"{meta['event_count']} active events",
@@ -4937,11 +5426,33 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     )
 
 
+def run_unforget_cli(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="dashboard_api.py unforget",
+        description="Restore a previously forgotten remote host so inbox scans or HTTP peer pulls can sync it again.",
+    )
+    parser.add_argument("host_id", help="Remote host_id to restore from ignored_hosts.json.")
+    parser.add_argument("--unibase-db", type=Path, default=resolve_unibase_path())
+    args = parser.parse_args(argv)
+    try:
+        result = unforget_remote_host(args.unibase_db.expanduser(), args.host_id)
+    except SnapshotValidationError as exc:
+        print(f"Unforget failed: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    if result["was_forgotten"]:
+        print(f"Restored forgotten remote host: {result['host_id']}", flush=True)
+    else:
+        print(f"Remote host {result['host_id']} was not forgotten.", flush=True)
+
+
 def main() -> None:
     global PRICING_DISK_CACHE_PATH
 
     if sys.argv[1:2] == ["export"]:
         run_export_cli(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ["unforget"]:
+        run_unforget_cli(sys.argv[2:])
         return
 
     parser = argparse.ArgumentParser(description="Serve the local MeterMesh usage dashboard.")
@@ -4974,6 +5485,12 @@ def main() -> None:
         default=None,
         help="Opt-in directory where this host atomically exports its own snapshot after local refresh.",
     )
+    parser.add_argument(
+        "--peers-file",
+        type=Path,
+        default=None,
+        help="Opt-in owner-only (0600) peers.json file for live pull-based HTTP(S) remote host sync.",
+    )
     parser.add_argument("--host-id", default=None, help="Explicit opaque host ID for local snapshot exports.")
     parser.add_argument("--host-name", default=None, help="Display name for this host.")
     parser.add_argument("--host", default="127.0.0.1")
@@ -4997,6 +5514,9 @@ def main() -> None:
     DashboardHandler.unibase_path = args.unibase_db.expanduser()
     DashboardHandler.sync_dirs = resolve_sync_dirs(args.sync_dir)
     DashboardHandler.export_dir = resolve_export_dir(args.export_dir)
+    DashboardHandler.peers_file, DashboardHandler.explicit_peers_file = resolve_peers_file(
+        DashboardHandler.unibase_path, cli_value=args.peers_file
+    )
     DashboardHandler.host_id = args.host_id
     DashboardHandler.host_name = args.host_name
     if "--claude-db" in os.sys.argv or os.environ.get("CLAUDE_USAGE_DB"):
@@ -5029,6 +5549,17 @@ def main() -> None:
         print(f"Sync dirs: {', '.join(str(p) for p in DashboardHandler.sync_dirs)}")
     if DashboardHandler.export_dir:
         print(f"Auto-export dir: {DashboardHandler.export_dir}")
+    peer_mgr = _peer_manager_for_handler(
+        DashboardHandler.unibase_path,
+        peers_file=DashboardHandler.peers_file,
+        explicit_peers_file=DashboardHandler.explicit_peers_file,
+        local_host_id=DashboardHandler.host_id,
+    )
+    try:
+        if peer_mgr.reload_config(force=True):
+            print("HTTP peers config: enabled")
+    except Exception as exc:  # noqa: BLE001
+        print(f"HTTP peers config warning: {sanitize_error(exc) or 'could not load peers config'}")
     schedule_enabled_sources_refresh(
         DashboardHandler.unibase_path,
         DashboardHandler.opencode_db_path,
@@ -5043,6 +5574,7 @@ def main() -> None:
         sync_dirs=DashboardHandler.sync_dirs,
         host_id=DashboardHandler.host_id,
         host_name=DashboardHandler.host_name,
+        excluded_inbox_host_ids_fn=peer_mgr.configured_enabled_host_ids,
     )
     start_source_refresh_scheduler(
         DashboardHandler.unibase_path,
@@ -5057,6 +5589,8 @@ def main() -> None:
         sync_dirs=DashboardHandler.sync_dirs,
         host_id=DashboardHandler.host_id,
         host_name=DashboardHandler.host_name,
+        excluded_inbox_host_ids_fn=peer_mgr.configured_enabled_host_ids,
+        peer_manager=peer_mgr,
     )
     try:
         server.serve_forever()
