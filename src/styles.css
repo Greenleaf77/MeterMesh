@@ -103,9 +103,10 @@ h2 {
 /* Header toolbar and segmented controls */
 .app-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 16px;
   margin-bottom: 18px;
   padding: 10px 14px;
   border: 1px solid var(--line-soft);
@@ -116,6 +117,8 @@ h2 {
 }
 
 .brand-block {
+  flex: 0 0 auto;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -127,6 +130,7 @@ h2 {
 
 .brand-pill {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 9px;
   min-height: 38px;
@@ -177,10 +181,12 @@ h2 {
   display: grid;
   gap: 2px;
   min-width: 0;
+  max-width: 340px;
   padding-left: 12px;
   border-left: 1px solid var(--line-soft);
   color: var(--text-tertiary);
   font-size: 11px;
+  line-height: 1.35;
 }
 
 .brand-meta strong {
@@ -190,6 +196,7 @@ h2 {
 
 .freshness-line {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -240,6 +247,51 @@ h2 {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.header-tools {
+  flex: 1 1 460px;
+}
+
+.header-utility-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.app-header.has-host-switch .header-tools {
+  flex: 1 0 100%;
+  width: 100%;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.app-header.has-host-switch .header-filter-row {
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.header-scope-filters {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.header-scope-filters .host-switch {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.app-header.has-host-switch .range-switch {
+  flex: 0 0 auto;
 }
 
 .segments {
@@ -3138,8 +3190,22 @@ td.empty,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .header-tools {
+  .header-tools,
+  .header-filter-row {
     width: 100%;
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
+
+  .app-header.has-host-switch .header-filter-row,
+  .header-scope-filters {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+
+  .header-utility-actions {
+    margin-left: 0;
+    justify-content: flex-start;
   }
 
   .viz-header {
@@ -3276,6 +3342,7 @@ td.empty,
 
   .brand-meta {
     width: 100%;
+    max-width: none;
     padding: 8px 0 0;
     border-top: 1px solid var(--line-soft);
     border-left: 0;

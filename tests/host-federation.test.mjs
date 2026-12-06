@@ -337,7 +337,22 @@ test("Data Health renders HTTP peer transport state, uncached peers, and forgott
           configured_peer: true
         }
       ],
-      remote_issues: []
+      remote_issues: [
+        {
+          kind: "peer_pull_failed",
+          host_id: "vps-new",
+          label: "New <Peer>",
+          severity: "bad",
+          message: "Could not reach remote peer"
+        },
+        {
+          kind: "transport_conflict",
+          host_id: "vps-cliproxy",
+          label: "VPS CLIProxy",
+          severity: "warn",
+          message: "Host is configured in both peers.json and inbox/sync-dir"
+        }
+      ]
     }
   );
   assert.match(html, /HTTP peer/);
@@ -346,6 +361,12 @@ test("Data Health renders HTTP peer transport state, uncached peers, and forgott
   assert.match(html, /Could not reach remote peer/);
   assert.match(html, /paused in peers\.json/);
   assert.match(html, /data-unforget-host="old-vps"/);
+  assert.match(html, /Needs attention/);
+  assert.match(html, /1 remote snapshot error/);
+  assert.match(html, /transport conflict/);
+  // peer_pull_failed is not duplicated as a second row when the peer row already shows the error
+  assert.doesNotMatch(html, /peer pull failed/);
+  assert.equal((html.match(/Could not reach remote peer/g) || []).length, 1);
 });
 
 test("Header sync status and polling track active peer_sync state and Restore binds inside bindTableView", async () => {

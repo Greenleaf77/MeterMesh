@@ -1170,6 +1170,13 @@ function renderDataHealth(diagnostics, data) {
   const forgottenHosts = diagnostics.forgotten_hosts || [];
   const cachedRemoteIds = new Set(remoteHosts.map((host) => host.host_id));
   const uncachedPeers = remotePeers.filter((peer) => !cachedRemoteIds.has(peer.host_id) && !peer.forgotten);
+  const peerErrorRowIds = new Set([
+    ...uncachedPeers.filter((peer) => peer.last_error_code && peer.last_error_message).map((peer) => peer.host_id),
+    ...remoteHosts.filter((host) => host.last_error_code && host.last_error_message).map((host) => host.host_id),
+  ]);
+  const visibleRemoteIssues = remoteIssues.filter(
+    (issue) => !(issue.kind === "peer_pull_failed" && issue.host_id && peerErrorRowIds.has(issue.host_id))
+  );
   const hostScope = data.host || diagnostics.host || "all";
   const remoteOnlyScope = hostScope !== "all" && hostScope !== "local";
   const enabledSources = sources.filter((source) => source.enabled && source.status !== "not_installed");
@@ -1308,7 +1315,7 @@ function renderDataHealth(diagnostics, data) {
         </article>
       `;
     }).join("");
-  const remoteSnapshotSection = (remoteHosts.length || uncachedPeers.length || remoteIssues.length || forgottenHosts.length) ? `
+  const remoteSnapshotSection = (remoteHosts.length || uncachedPeers.length || visibleRemoteIssues.length || forgottenHosts.length) ? `
       <div class="health-section-heading health-sources-heading">
         <div><span>Remote host snapshots</span><strong>Cached read-only exports</strong></div>
         <small>${full(remoteHosts.length)} cached${remotePeers.length ? ` · ${full(remotePeers.length)} HTTP ${remotePeers.length === 1 ? "peer" : "peers"} configured` : ""} · remote conflicts &amp; raw source diagnostics unavailable</small>
@@ -1323,11 +1330,14 @@ function renderDataHealth(diagnostics, data) {
           const syncDetail = host.transport === "http" && host.last_success_at
             ? `exported · checked ${formatTimestamp(host.last_success_at, "Unknown")}`
             : `exported · received ${formatTimestamp(host.received_at, "Unknown")}`;
+          const hostSubtitle = hasPeerError && host.last_error_message
+            ? `${host.host_id} · ${transportLabel} · ${host.last_error_message}`
+            : `${host.host_id} · ${transportLabel} · indexed ${formatTimestamp(host.source_last_indexed_at, "Unknown")}`;
           return `
           <article class="health-source-row health-remote-row" data-remote-host="${escapeHtml(host.host_id)}">
             <div class="health-source-identity">
               <span class="health-source-logo">${icon("database")}</span>
-              <span><strong>${escapeHtml(host.display_name)}</strong><small>${escapeHtml(host.host_id)} · ${escapeHtml(transportLabel)} · indexed ${escapeHtml(formatTimestamp(host.source_last_indexed_at, "Unknown"))}</small></span>
+              <span><strong>${escapeHtml(host.display_name)}</strong><small>${escapeHtml(hostSubtitle)}</small></span>
             </div>
             <div class="health-source-stat"><strong>${compactNumber(host.event_count)}</strong><small>snapshot events</small></div>
             <div class="health-source-sync"><strong>${escapeHtml(formatTimestamp(host.exported_at, "Unknown"))}</strong><small>${escapeHtml(syncDetail)}</small></div>
@@ -1354,7 +1364,7 @@ function renderDataHealth(diagnostics, data) {
           </article>
         `;
         }).join("")}
-        ${remoteIssues.map((issue) => `
+        ${visibleRemoteIssues.map((issue) => `
           <article class="health-source-row health-remote-issue">
             <div class="health-source-identity">
               <span class="health-source-logo">${icon("info")}</span>
@@ -2498,8 +2508,42 @@ function render(data) {
   document.documentElement.classList.toggle("settings-modal-open", settingsOpen);
   document.title = `MeterMesh · ${providerLabel}`;
 
+  const hasHostSwitch = Array.isArray(data.hosts) && data.hosts.length > 1;
+  const providerSwitchMarkup = `
+    <nav class="segments provider-switch" aria-label="Usage provider">
+      ${visibleProviderOptions(data.available_providers).map((option) => `<button class="seg provider-option ${activeProvider === option.value ? "active" : ""}" type="button" data-provider="${option.value}" aria-pressed="${activeProvider === option.value}">${providerLogo(option.value, "provider-option-logo")}<span>${option.label}</span></button>`).join("")}
+    </nav>
+  `;
+  const hostSwitchMarkup = hasHostSwitch ? `
+    <nav class="segments host-switch" aria-label="Host scope">
+      <button class="seg host-option ${activeHost === "all" ? "active" : ""}" type="button" data-host="all" aria-pressed="${activeHost === "all"}">${data.host_coverage?.partial ? `All hosts (${full(data.host_coverage.attached)}/${full(data.host_coverage.total)})` : "All hosts"}</button>
+      ${data.hosts.map((hostItem) => `<button class="seg host-option ${activeHost === hostItem.host_id ? "active" : ""}" type="button" data-host="${escapeHtml(hostItem.host_id)}" aria-pressed="${activeHost === hostItem.host_id}">${escapeHtml(hostItem.host_id === "local" ? "Local" : hostItem.display_name)}</button>`).join("")}
+    </nav>
+  ` : "";
+  const rangeSwitchMarkup = `
+    <nav class="segments range-switch" aria-label="Range">
+      ${rangeOptions.map((range) => `<button class="seg ${activeRange === range.value ? "active" : ""}" type="button" data-range="${range.value}" ${range.value === "custom" ? `id="custom-range-trigger" aria-haspopup="dialog" aria-expanded="${customRangeOpen}"` : ""}>${range.label}</button>`).join("")}
+    </nav>
+  `;
+  const wrappedButtonMarkup = isWrappedAvailable(data) ? `
+    <button class="wrapped-trigger" id="wrapped-trigger" type="button" aria-haspopup="dialog"
+      ${wrappedSyncing ? 'disabled aria-busy="true" title="Waiting for database sync to finish…"' : `title="Open your ${WRAPPED_YEAR} Wrapped"`}>
+      <span aria-hidden="true">✦</span> ${WRAPPED_YEAR} Wrapped${wrappedSyncing ? " · Syncing…" : ""}
+    </button>
+  ` : "";
+  const headerActionsMarkup = `
+    <div class="header-actions">
+      <button class="settings-trigger" id="export-trigger" type="button" aria-expanded="${exportMenuOpen}" aria-controls="export-menu">${icon("download")}<span>Export</span></button>
+      <div id="export-menu" class="export-menu" ${exportMenuOpen ? "" : "hidden"}>
+        <button type="button" data-export-zip>Download all as ZIP</button>
+        <button type="button" data-export-pdf>Save as PDF</button>
+      </div>
+      <button class="settings-trigger" id="settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="${settingsOpen}">${icon("settings")}<span>Settings</span></button>
+    </div>
+  `;
+
   app.innerHTML = `
-    <header class="app-header">
+    <header class="app-header${hasHostSwitch ? " has-host-switch" : ""}">
       <div class="brand-block">
         <div class="brand-identity">
           <div class="brand-pill">
@@ -2513,35 +2557,30 @@ function render(data) {
           </div>
         </div>
       </div>
-      <div class="header-tools">
-        <div class="header-filter-row">
-          <nav class="segments provider-switch" aria-label="Usage provider">
-            ${visibleProviderOptions(data.available_providers).map((option) => `<button class="seg provider-option ${activeProvider === option.value ? "active" : ""}" type="button" data-provider="${option.value}" aria-pressed="${activeProvider === option.value}">${providerLogo(option.value, "provider-option-logo")}<span>${option.label}</span></button>`).join("")}
-          </nav>
-          ${Array.isArray(data.hosts) && data.hosts.length > 1 ? `
-            <nav class="segments host-switch" aria-label="Host scope">
-              <button class="seg host-option ${activeHost === "all" ? "active" : ""}" type="button" data-host="all" aria-pressed="${activeHost === "all"}">${data.host_coverage?.partial ? `All hosts (${full(data.host_coverage.attached)}/${full(data.host_coverage.total)})` : "All hosts"}</button>
-              ${data.hosts.map((hostItem) => `<button class="seg host-option ${activeHost === hostItem.host_id ? "active" : ""}" type="button" data-host="${escapeHtml(hostItem.host_id)}" aria-pressed="${activeHost === hostItem.host_id}">${escapeHtml(hostItem.host_id === "local" ? "Local" : hostItem.display_name)}</button>`).join("")}
-            </nav>
-          ` : ""}
-          <nav class="segments range-switch" aria-label="Range">
-            ${rangeOptions.map((range) => `<button class="seg ${activeRange === range.value ? "active" : ""}" type="button" data-range="${range.value}" ${range.value === "custom" ? `id="custom-range-trigger" aria-haspopup="dialog" aria-expanded="${customRangeOpen}"` : ""}>${range.label}</button>`).join("")}
-          </nav>
-          ${isWrappedAvailable(data) ? `
-            <button class="wrapped-trigger" id="wrapped-trigger" type="button" aria-haspopup="dialog"
-              ${wrappedSyncing ? 'disabled aria-busy="true" title="Waiting for database sync to finish…"' : `title="Open your ${WRAPPED_YEAR} Wrapped"`}>
-              <span aria-hidden="true">✦</span> ${WRAPPED_YEAR} Wrapped${wrappedSyncing ? " · Syncing…" : ""}
-            </button>` : ""}
-          <div class="header-actions">
-            <button class="settings-trigger" id="export-trigger" type="button" aria-expanded="${exportMenuOpen}" aria-controls="export-menu">${icon("download")}<span>Export</span></button>
-            <div id="export-menu" class="export-menu" ${exportMenuOpen ? "" : "hidden"}>
-              <button type="button" data-export-zip>Download all as ZIP</button>
-              <button type="button" data-export-pdf>Save as PDF</button>
+      ${hasHostSwitch ? `
+        <div class="header-utility-actions">
+          ${wrappedButtonMarkup}
+          ${headerActionsMarkup}
+        </div>
+        <div class="header-tools">
+          <div class="header-filter-row">
+            <div class="header-scope-filters">
+              ${providerSwitchMarkup}
+              ${hostSwitchMarkup}
             </div>
-            <button class="settings-trigger" id="settings-trigger" type="button" aria-haspopup="dialog" aria-expanded="${settingsOpen}">${icon("settings")}<span>Settings</span></button>
+            ${rangeSwitchMarkup}
           </div>
         </div>
-      </div>
+      ` : `
+        <div class="header-tools">
+          <div class="header-filter-row">
+            ${providerSwitchMarkup}
+            ${rangeSwitchMarkup}
+            ${wrappedButtonMarkup}
+            ${headerActionsMarkup}
+          </div>
+        </div>
+      `}
     </header>
 
     ${customRangeOpen ? `
