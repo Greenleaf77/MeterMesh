@@ -66,6 +66,10 @@ function dashboard({
     let manualRefreshPending = false, settingsOpen = false;
     let settingsLoading = false, settingsError = null, settingsData = null, settingsDraft = null;
     let settingsApplyPending = false, settingsApplied = false, settingsActiveTab = "general";
+    let settingsSessionId = 0, settingsRemoteReloadError = null, settingsRemoteReloadPending = false;
+    let settingsRemoteReloadQueued = false, settingsRemoteReloadVersion = 0;
+    const settingsRestoringHosts = new Set();
+    const settingsRestoredDuringLoad = new Set();
     let operationPollTimer = null;
      let pendingSourceSyncConflict = null;
      let dashboardExportController = null, exportMenuOpen = false;

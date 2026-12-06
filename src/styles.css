@@ -2296,6 +2296,75 @@ th.num .table-sort-trigger {
   text-transform: uppercase;
 }
 
+.status-syncing {
+  color: var(--amber);
+}
+
+.status-waiting,
+.status-disabled {
+  color: var(--text-tertiary);
+}
+
+.settings-remote-list {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.settings-remote-host {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--surface-1);
+}
+
+.settings-remote-host > span {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 3px;
+}
+
+.settings-remote-host strong {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.settings-remote-host small {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-remote-forgotten {
+  opacity: 0.85;
+}
+
+.settings-remote-reload-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--coral) 45%, var(--border-soft));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--coral) 10%, var(--surface-1));
+  color: var(--coral);
+  font-size: 12px;
+}
+
 .settings-model-groups {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

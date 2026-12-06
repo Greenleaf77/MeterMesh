@@ -433,6 +433,13 @@ npm run check
 
 `npm run check` uses configured local provider data. Unit tests use synthetic privacy-safe fixtures.
 
+## Contributors
+
+- [@Greenleaf77](https://github.com/Greenleaf77) — creator and maintainer
+- [@nisaev](https://github.com/nisaev) — contributor
+- [@maximkuzmin](https://github.com/maximkuzmin) — contributor
+- [@derban7ikus](https://github.com/derban7ikus) — offline read-side host snapshot federation ([#23](https://github.com/Greenleaf77/MeterMesh/pull/23)) and optional export-only HTTP(S) peer pull sync ([#25](https://github.com/Greenleaf77/MeterMesh/pull/25))
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

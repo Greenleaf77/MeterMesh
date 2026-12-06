@@ -4,6 +4,24 @@
   "private": false,
   "version": "2.6.0",
   "license": "MIT",
+  "contributors": [
+    {
+      "name": "Greenleaf77",
+      "url": "https://github.com/Greenleaf77"
+    },
+    {
+      "name": "nisaev",
+      "url": "https://github.com/nisaev"
+    },
+    {
+      "name": "maximkuzmin",
+      "url": "https://github.com/maximkuzmin"
+    },
+    {
+      "name": "derban7ikus",
+      "url": "https://github.com/derban7ikus"
+    }
+  ],
   "type": "module",
   "scripts": {
     "start": "node dev.mjs",

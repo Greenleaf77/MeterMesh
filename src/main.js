@@ -189,6 +189,13 @@ let settingsError = null;
 let settingsApplyPending = false;
 let settingsApplied = false;
 let settingsActiveTab = "general";
+let settingsSessionId = 0;
+const settingsRestoringHosts = new Set();
+const settingsRestoredDuringLoad = new Set();
+let settingsRemoteReloadError = null;
+let settingsRemoteReloadPending = false;
+let settingsRemoteReloadQueued = false;
+let settingsRemoteReloadVersion = 0;
 let resetConfirmOpen = false;
 let resetConfirmation = "";
 let operationPollTimer = null;
@@ -1988,6 +1995,100 @@ function renderSourceGroup(provider, sources) {
   `;
 }
 
+function renderRemoteHostsSection(settingsLocked = false) {
+  const remoteHosts = Array.isArray(settingsData?.remote_hosts) ? settingsData.remote_hosts : [];
+  const peerEntries = Array.isArray(settingsData?.peer_sync?.peers) ? settingsData.peer_sync.peers : [];
+  const forgottenHosts = Array.isArray(settingsData?.forgotten_hosts) ? settingsData.forgotten_hosts : [];
+  const restoringHosts = typeof settingsRestoringHosts !== "undefined" ? settingsRestoringHosts : new Set();
+  const reloadError = typeof settingsRemoteReloadError !== "undefined" ? settingsRemoteReloadError : null;
+  const reloadPending = typeof settingsRemoteReloadPending !== "undefined" ? settingsRemoteReloadPending : false;
+  const cachedIds = new Set(remoteHosts.map((host) => host.host_id));
+  const uncachedPeers = peerEntries.filter((peer) => peer?.host_id && !cachedIds.has(peer.host_id) && !peer.forgotten);
+  if (!remoteHosts.length && !uncachedPeers.length && !forgottenHosts.length && !reloadError) return "";
+
+  const formatTime = (value, fallback) => (typeof formatTimestamp === "function" ? formatTimestamp(value, fallback) : (value || fallback));
+  const providerLabel = (name) => providerOptions.find((option) => option.value === name)?.label || name;
+
+  const cachedRows = remoteHosts.map((host) => {
+    const transportLabel = host.transport === "http" ? "HTTP peer" : "Inbox";
+    const isSyncing = Boolean(host.syncing || host.status === "syncing");
+    const hasError = Boolean(host.last_error_code);
+    const statusClass = isSyncing ? "status-syncing" : hasError ? "status-error" : "status-ready";
+    const statusLabel = isSyncing ? "Syncing…" : hasError ? "Sync error" : "Ready";
+    const providers = Array.isArray(host.providers) ? host.providers : [];
+    const providerBadges = providers.map((name) => `<span class="source-origin-badge">${escapeHtml(providerLabel(name))}</span>`).join("");
+    const syncDetail = hasError && host.last_error_message
+      ? host.last_error_message
+      : host.transport === "http" && host.last_success_at
+        ? `checked ${formatTime(host.last_success_at, "Unknown")}`
+        : `received ${formatTime(host.received_at, "Unknown")}`;
+    const metaText = `${host.host_id} · ${full(host.event_count)} events · ${syncDetail}`;
+    return `
+      <div class="settings-remote-host" data-settings-remote-host="${escapeHtml(host.host_id)}">
+        <span>
+          <strong>${escapeHtml(host.display_name)}<span class="source-origin-badge">${escapeHtml(transportLabel)}</span>${providerBadges}</strong>
+          <small title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</small>
+        </span>
+        <em class="source-status ${statusClass}">${escapeHtml(statusLabel)}</em>
+      </div>
+    `;
+  }).join("");
+
+  const uncachedRows = uncachedPeers.map((peer) => {
+    const isSyncing = Boolean(peer.syncing);
+    const hasError = Boolean(peer.last_error_code);
+    const isDisabled = peer.enabled === false;
+    const statusClass = isSyncing ? "status-syncing" : hasError ? "status-error" : isDisabled ? "status-disabled" : "status-waiting";
+    const statusLabel = isSyncing ? "Syncing…" : hasError ? "Sync error" : isDisabled ? "Disabled" : "Waiting";
+    const detail = hasError && peer.last_error_message
+      ? peer.last_error_message
+      : isDisabled
+        ? "disabled in peers.json"
+        : isSyncing
+          ? "fetching initial snapshot…"
+          : "waiting for first sync";
+    const metaText = `${peer.host_id} · ${detail}`;
+    return `
+      <div class="settings-remote-host" data-settings-remote-host="${escapeHtml(peer.host_id)}">
+        <span>
+          <strong>${escapeHtml(peer.display_name)}<span class="source-origin-badge">HTTP peer</span></strong>
+          <small title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</small>
+        </span>
+        <em class="source-status ${statusClass}">${escapeHtml(statusLabel)}</em>
+      </div>
+    `;
+  }).join("");
+
+  const forgottenRows = forgottenHosts.map((host) => {
+    const restoring = restoringHosts.has(host.host_id);
+    const metaText = `${host.host_id} · hidden from federation${host.forgotten_at ? ` · forgotten ${formatTime(host.forgotten_at, "Unknown")}` : ""}`;
+    return `
+      <div class="settings-remote-host settings-remote-forgotten" data-settings-forgotten-host="${escapeHtml(host.host_id)}">
+        <span>
+          <strong>${escapeHtml(host.display_name)}<span class="source-origin-badge">Forgotten</span></strong>
+          <small title="${escapeHtml(metaText)}">${escapeHtml(metaText)}</small>
+        </span>
+        <button class="health-restore-btn" id="settings-unforget-${escapeHtml(host.host_id)}" type="button" data-settings-unforget-host="${escapeHtml(host.host_id)}" ${settingsLocked || restoring ? "disabled" : ""}>${restoring ? "Restoring…" : "Restore"}</button>
+      </div>
+    `;
+  }).join("");
+
+  const reloadNotice = reloadError ? `
+    <div class="settings-remote-reload-error" role="alert">
+      <span>${escapeHtml(reloadError)}</span>
+      <button class="health-restore-btn" id="settings-remote-reload" type="button" ${settingsLocked || reloadPending ? "disabled" : ""}>${reloadPending ? "Refreshing…" : "Retry refresh"}</button>
+    </div>
+  ` : "";
+
+  return `
+    <section class="settings-section settings-remote-hosts">
+      <div class="settings-section-heading"><div><h3>Remote hosts</h3><p>Read-only snapshots from other machines configured via <code>peers.json</code> or snapshot inbox directories. Remote usage is federated on read and never written into your local Unibase.</p></div></div>
+      ${reloadNotice}
+      <div class="settings-remote-list">${cachedRows}${uncachedRows}${forgottenRows}</div>
+    </section>
+  `;
+}
+
 function renderModelGroup(group, models) {
   const settingsLocked = settingsApplyPending || ["queued", "running"].includes(settingsData?.unibase?.current_operation?.state);
   const metadata = {
@@ -2048,9 +2149,10 @@ function renderSettingsDialog() {
               <div class="settings-preference weekday-preference"><span><strong>Non-working days</strong><small>Used by the optional Workdays only filter in Active time.</small></span><div class="weekday-chips">${weekdayOptions.map((option, day) => `<label><input type="checkbox" data-non-working-weekday="${day}" aria-label="${option.full} is a non-working day" ${settingsDraft.non_working_weekdays.includes(day) ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span>${option.short}</span></label>`).join("")}</div></div>
             </section>
             <section class="settings-section">
-              <div class="settings-section-heading"><div><h3>Sources</h3><p>Original live sources are always enabled. Optional sources remain registered when unchecked.</p></div></div>
+              <div class="settings-section-heading"><div><h3>Local sources</h3><p>Sources indexed on this machine into your local Unibase. Original live sources are always enabled; optional sources remain registered when unchecked.</p></div></div>
               <div class="settings-source-groups">${providerOptions.slice(1).map(({ value }) => renderSourceGroup(value, settingsData.sources[value] || [])).join("")}</div>
             </section>
+            ${renderRemoteHostsSection(settingsLocked)}
             <section class="settings-section unibase-settings">
               <div>
                 <h3>Unibase</h3>
@@ -2098,28 +2200,50 @@ function renderCurrentData(patch = null) {
 async function openSettings() {
   const startedAt = Date.now();
   if (!settingsOpen) settingsActiveTab = "general";
+  settingsSessionId += 1;
+  const session = settingsSessionId;
   settingsOpen = true;
   settingsLoading = true;
   settingsError = null;
   settingsApplyPending = false;
   settingsApplied = false;
+  settingsRestoringHosts.clear();
+  settingsRestoredDuringLoad.clear();
+  settingsRemoteReloadError = null;
+  settingsRemoteReloadPending = false;
+  settingsRemoteReloadQueued = false;
+  settingsRemoteReloadVersion += 1;
+  const openVersion = settingsRemoteReloadVersion;
   renderCurrentData();
   console.info("[MeterMesh timing] settings fetch started");
   try {
     const response = await fetch("/api/settings", { cache: "no-store" });
     if (!response.ok) throw new Error(`Settings API returned HTTP ${response.status}`);
-    settingsData = await response.json();
+    const loaded = await response.json();
+    if (!settingsOpen || settingsSessionId !== session) return;
+    if (settingsRestoredDuringLoad.size && Array.isArray(loaded.forgotten_hosts)) {
+      loaded.forgotten_hosts = loaded.forgotten_hosts.filter((item) => !settingsRestoredDuringLoad.has(item.host_id));
+    }
+    settingsRestoredDuringLoad.clear();
+    settingsData = loaded;
     settingsDraft = settingsDraftFromData(settingsData);
     console.info("[MeterMesh timing] settings fetch completed", { elapsedMs: Date.now() - startedAt });
   } catch (error) {
+    if (!settingsOpen || settingsSessionId !== session) return;
     console.error("[MeterMesh timing] settings fetch failed", { elapsedMs: Date.now() - startedAt, error });
     settingsError = error.message;
   } finally {
+    if (!settingsOpen || settingsSessionId !== session) return;
+    settingsRestoredDuringLoad.clear();
     settingsLoading = false;
     const operation = settingsData?.unibase?.current_operation;
     renderCurrentData(!settingsError && operation ? { operation } : null);
+    if (!settingsError && settingsData && (settingsRemoteReloadQueued || openVersion !== settingsRemoteReloadVersion)) {
+      void reloadSettingsRemoteHosts(session);
+    }
     if (operation && ["queued", "running"].includes(operation.state) && !operationPollTimer) {
       pollOperation(operation.operation_id).catch((error) => {
+        if (!settingsOpen || settingsSessionId !== session) return;
         settingsError = error.message;
         renderCurrentData();
       });
@@ -2129,14 +2253,117 @@ async function openSettings() {
 
 function closeSettings() {
   if (settingsApplyPending) return;
+  settingsSessionId += 1;
   settingsOpen = false;
   resetConfirmOpen = false;
   resetConfirmation = "";
   settingsError = null;
   settingsApplied = false;
+  settingsRestoringHosts.clear();
+  settingsRestoredDuringLoad.clear();
+  settingsRemoteReloadError = null;
+  settingsRemoteReloadPending = false;
+  settingsRemoteReloadQueued = false;
+  settingsRemoteReloadVersion += 1;
   if (operationPollTimer) window.clearTimeout(operationPollTimer);
   operationPollTimer = null;
   renderCurrentData();
+}
+
+async function reloadSettingsRemoteHosts(session = settingsSessionId) {
+  if (!settingsOpen || settingsSessionId !== session || !settingsData) return;
+  if (settingsRemoteReloadPending) {
+    settingsRemoteReloadQueued = true;
+    return;
+  }
+  settingsRemoteReloadPending = true;
+  renderSettingsUpdate();
+  try {
+    do {
+      settingsRemoteReloadQueued = false;
+      const versionAtStart = settingsRemoteReloadVersion;
+      try {
+        const refreshed = await fetch("/api/settings", { cache: "no-store" });
+        if (!settingsOpen || settingsSessionId !== session || !settingsData) return;
+        if (!refreshed.ok) throw new Error(`Settings refresh returned HTTP ${refreshed.status}`);
+        const nextSettings = await refreshed.json();
+        if (!settingsOpen || settingsSessionId !== session || !settingsData) return;
+        if (versionAtStart !== settingsRemoteReloadVersion) {
+          settingsRemoteReloadQueued = true;
+          continue;
+        }
+        settingsData = {
+          ...settingsData,
+          remote_hosts: nextSettings.remote_hosts,
+          forgotten_hosts: nextSettings.forgotten_hosts,
+          peer_sync: nextSettings.peer_sync
+        };
+        settingsRemoteReloadError = null;
+      } catch (error) {
+        if (!settingsOpen || settingsSessionId !== session || !settingsData) return;
+        settingsRemoteReloadError = `Remote host restored, but could not refresh remote hosts (${error.message}).`;
+      }
+    } while (settingsRemoteReloadQueued && settingsOpen && settingsSessionId === session && settingsData);
+  } finally {
+    if (settingsOpen && settingsSessionId === session) {
+      settingsRemoteReloadPending = false;
+      renderSettingsUpdate();
+    }
+  }
+}
+
+async function restoreSettingsRemoteHost(hostId) {
+  const session = settingsSessionId;
+  if (!hostId || !settingsOpen || !settingsData || settingsRestoringHosts.has(hostId)) return;
+  settingsRestoringHosts.add(hostId);
+  settingsError = null;
+  renderSettingsUpdate();
+  try {
+    const response = await fetch("/api/hosts/unforget", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host_id: hostId })
+    });
+    if (!response.ok) throw new Error(`Restore returned HTTP ${response.status}`);
+  } catch (error) {
+    if (!settingsOpen || settingsSessionId !== session) return;
+    settingsRestoringHosts.delete(hostId);
+    settingsError = `Could not restore remote host: ${error.message}`;
+    renderSettingsUpdate();
+    return;
+  }
+
+  invalidateDashboardCaches();
+  settingsRemoteReloadVersion += 1;
+  if (!settingsOpen || settingsSessionId !== session || !settingsData) {
+    if (settingsOpen) {
+      if (settingsLoading) {
+        settingsRestoredDuringLoad.add(hostId);
+        settingsRemoteReloadQueued = true;
+      } else if (settingsData) {
+        if (Array.isArray(settingsData.forgotten_hosts)) {
+          settingsData = {
+            ...settingsData,
+            forgotten_hosts: settingsData.forgotten_hosts.filter((item) => item.host_id !== hostId)
+          };
+        }
+        renderSettingsUpdate();
+        void reloadSettingsRemoteHosts(settingsSessionId);
+      }
+    }
+    void refresh({ background: true });
+    return;
+  }
+  settingsRestoringHosts.delete(hostId);
+  if (Array.isArray(settingsData.forgotten_hosts)) {
+    settingsData = {
+      ...settingsData,
+      forgotten_hosts: settingsData.forgotten_hosts.filter((item) => item.host_id !== hostId)
+    };
+  }
+  renderSettingsUpdate();
+  await reloadSettingsRemoteHosts(session);
+  void refresh({ background: true });
 }
 
 function invalidateDashboardCaches({ preserveRequests = false } = {}) {
@@ -2328,13 +2555,7 @@ function scheduleSourceSyncPoll(data) {
 
 function renderSettingsUpdate() {
   if (!currentData) return;
-  const dialog = document.querySelector("#settings-dialog");
-  const scrollTop = dialog?.scrollTop || 0;
-  const focusedId = dialog?.contains(document.activeElement) ? document.activeElement.id : "";
   render(currentData);
-  const nextDialog = document.querySelector("#settings-dialog");
-  if (nextDialog) nextDialog.scrollTop = scrollTop;
-  if (focusedId) document.getElementById(focusedId)?.focus({ preventScroll: true });
 }
 
 async function pollOperation(operationId) {
@@ -2472,6 +2693,11 @@ function render(data) {
   abortDashboardExport();
   exportMenuOpen = false;
   const heatmapPosition = heatmapScrollPosition();
+  const prevSettingsDialog = document.querySelector("#settings-dialog");
+  const prevSettingsScrollTop = prevSettingsDialog?.scrollTop || 0;
+  const prevSettingsFocusedEl = prevSettingsDialog?.contains?.(document.activeElement) ? document.activeElement : null;
+  const prevSettingsFocusedId = prevSettingsFocusedEl?.id || "";
+  const prevFocusedInRemoteHosts = Boolean(prevSettingsFocusedEl?.closest?.(".settings-remote-hosts"));
   hideModelNameTooltip();
   currentData = data;
   const provider = data.provider || "all";
@@ -2911,6 +3137,16 @@ function render(data) {
         renderSettingsUpdate();
       }
     });
+    settingsDialog.querySelectorAll("[data-settings-unforget-host]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const hostId = button.dataset.settingsUnforgetHost;
+        if (!hostId || button.disabled) return;
+        void restoreSettingsRemoteHost(hostId);
+      });
+    });
+    settingsDialog.querySelector("#settings-remote-reload")?.addEventListener("click", () => {
+      void reloadSettingsRemoteHosts(settingsSessionId);
+    });
     settingsDialog.querySelector("#reset-unibase")?.addEventListener("click", () => {
       resetConfirmOpen = true;
       resetConfirmation = "";
@@ -2935,6 +3171,21 @@ function render(data) {
         renderCurrentData();
       }
     });
+    if (prevSettingsDialog) {
+      settingsDialog.scrollTop = prevSettingsScrollTop;
+      if (prevSettingsFocusedId) {
+        const exact = typeof document.getElementById === "function" ? document.getElementById(prevSettingsFocusedId) : null;
+        if (exact && !exact.disabled) {
+          exact.focus({ preventScroll: true });
+        } else if (prevFocusedInRemoteHosts) {
+          const fallback = settingsDialog.querySelector(".settings-remote-hosts button:not([disabled])")
+            || settingsDialog.querySelector("#settings-close");
+          fallback?.focus({ preventScroll: true });
+        } else {
+          exact?.focus({ preventScroll: true });
+        }
+      }
+    }
   }
 
   const resetDialog = document.querySelector("#reset-confirm-dialog");
