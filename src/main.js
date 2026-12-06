@@ -239,7 +239,23 @@ async function runDashboardExport(format, card) {
   const provider = sanitizeExportName(data.provider || "all");
   const providerLabel = data.provider_label || providerOptions.find((option) => option.value === provider)?.label || "All";
   const range = sanitizeExportName(data.range || "all");
-  const heading = `MeterMesh - ${providerLabel} - ${describeRange(data)}`;
+  const effectiveHost = data.host || activeHost || "all";
+  const hosts = Array.isArray(data.hosts) ? data.hosts : [];
+  const multiHost = hosts.length > 1;
+  const hostCoverage = effectiveHost === "all" && data.host_coverage?.partial ? data.host_coverage : null;
+  const hostLabel = hostCoverage
+    ? `All hosts (${hostCoverage.attached} of ${hostCoverage.total} remote hosts)`
+    : effectiveHost === "all"
+      ? (multiHost ? "All hosts" : "")
+      : effectiveHost === "local"
+        ? "Local"
+        : (hosts.find((item) => item.host_id === effectiveHost)?.display_name || effectiveHost);
+  const heading = hostLabel
+    ? `MeterMesh - ${hostLabel} - ${providerLabel} - ${describeRange(data)}`
+    : `MeterMesh - ${providerLabel} - ${describeRange(data)}`;
+  const hostSegment = (effectiveHost && effectiveHost !== "all") || multiHost
+    ? `-${sanitizeExportName(effectiveHost)}`
+    : "";
   const cards = Array.from(card ? [card] : app.querySelectorAll("[data-export-card]"), (element) => ({
     element, name: element.dataset.exportCard, title: element.dataset.exportTitle
   }));
@@ -256,7 +272,7 @@ async function runDashboardExport(format, card) {
       : format === "zip" ? await captureCardsAsZip(cards, options)
         : await captureCardsAsPdf(cards, heading, options);
     if (dashboardExportController !== controller || signal.aborted) return;
-    const filename = `metermesh-${provider}-${range}${card ? `-${sanitizeExportName(cards[0].name)}` : ""}.${format}`;
+    const filename = `metermesh${hostSegment}-${provider}-${range}${card ? `-${sanitizeExportName(cards[0].name)}` : ""}.${format}`;
     downloadBlob(blob, filename);
     message = `${type} saved.`;
   } catch {
@@ -1168,28 +1184,51 @@ function renderDataHealth(diagnostics, data) {
       ? `Showing cached snapshot for ${remoteHosts[0].display_name} (${full(remoteHosts[0].event_count)} events).`
       : "No cached snapshot loaded for this host.")
     : `All ${full(enabledSources.length)} enabled sources are ready.`;
+  const remoteErrorText = remoteErrors.length
+    ? `${full(remoteErrors.length)} remote snapshot ${remoteErrors.length === 1 ? "error" : "errors"}`
+    : "";
+  const remoteWarningText = remoteWarnings.length
+    ? `${full(remoteWarnings.length)} remote snapshot ${remoteWarnings.length === 1 ? "warning" : "warnings"}`
+    : "";
   if (remoteOnlyScope) {
     if (remoteErrors.length) {
       healthTone = "bad";
       healthLabel = "Needs attention";
-      healthMessage = `${full(remoteErrors.length)} remote snapshot errors`;
+      healthMessage = [remoteErrorText, remoteWarningText].filter(Boolean).join(" · ");
     } else if (remoteWarnings.length) {
       healthTone = "warn";
       healthLabel = "Review recommended";
-      healthMessage = `${full(remoteWarnings.length)} remote snapshot warnings`;
+      healthMessage = remoteWarningText;
     }
-  } else if (!enabledSources.length) {
-    healthTone = "warn";
-    healthLabel = "No active sources";
-    healthMessage = "Enable at least one source to keep the Unibase index current.";
   } else if (errorSources.length || conflicts || remoteErrors.length) {
     healthTone = "bad";
     healthLabel = "Needs attention";
-    healthMessage = `${full(errorSources.length)} source errors · ${full(conflicts || 0)} index conflicts`;
+    const parts = [];
+    if (enabledSources.length || errorSources.length || conflicts) {
+      parts.push(`${full(errorSources.length)} source errors`, `${full(conflicts || 0)} index conflicts`);
+    }
+    if (remoteErrorText) parts.push(remoteErrorText);
+    if (remoteWarningText) parts.push(remoteWarningText);
+    healthMessage = parts.join(" · ");
   } else if (staleSources.length || unverifiable || remoteWarnings.length) {
     healthTone = "warn";
     healthLabel = "Review recommended";
-    healthMessage = `${full(staleSources.length)} stale sources · ${full(unverifiable)} unverifiable updates`;
+    const parts = [];
+    if (enabledSources.length || staleSources.length || unverifiable) {
+      parts.push(`${full(staleSources.length)} stale sources`, `${full(unverifiable)} unverifiable updates`);
+    }
+    if (remoteWarningText) parts.push(remoteWarningText);
+    healthMessage = parts.join(" · ");
+  } else if (!enabledSources.length) {
+    if (remoteHosts.length) {
+      healthTone = "good";
+      healthLabel = "Remote snapshots ready";
+      healthMessage = `No local sources enabled · ${full(remoteHosts.length)} remote host ${remoteHosts.length === 1 ? "snapshot" : "snapshots"} loaded.`;
+    } else {
+      healthTone = "warn";
+      healthLabel = "No active sources";
+      healthMessage = "Enable at least one source to keep the Unibase index current.";
+    }
   }
   const successfulScans = enabledSources
     .map((source) => new Date(source.last_successful_scan || "").getTime())
@@ -2332,7 +2371,7 @@ function render(data) {
             <span class="brand-scope">${escapeHtml(providerLabel)}</span>
           </div>
           <div class="brand-meta">
-            <span class="freshness-line">${escapeHtml(freshnessLabel)}${indexingNote}${syncNote}<button class="source-refresh-trigger ${syncRunning ? "is-spinning" : ""}" id="source-refresh-trigger" type="button" aria-label="Check for source changes" title="Check for source changes" ${syncRunning ? "disabled" : ""}>${icon("refresh")}</button></span>
+            <span class="freshness-line">${escapeHtml(freshnessLabel)}${indexingNote}${syncNote}${data.host === "all" && data.host_coverage?.partial ? ` · <strong class="host-coverage-note">Partial coverage: ${full(data.host_coverage.attached)} of ${full(data.host_coverage.total)} remote hosts</strong>` : ""}<button class="source-refresh-trigger ${syncRunning ? "is-spinning" : ""}" id="source-refresh-trigger" type="button" aria-label="Check for source changes" title="Check for source changes" ${syncRunning ? "disabled" : ""}>${icon("refresh")}</button></span>
             <strong>Showing ${escapeHtml(rangeSummary)}</strong>
           </div>
         </div>
@@ -2344,7 +2383,7 @@ function render(data) {
           </nav>
           ${Array.isArray(data.hosts) && data.hosts.length > 1 ? `
             <nav class="segments host-switch" aria-label="Host scope">
-              <button class="seg host-option ${activeHost === "all" ? "active" : ""}" type="button" data-host="all" aria-pressed="${activeHost === "all"}">All hosts</button>
+              <button class="seg host-option ${activeHost === "all" ? "active" : ""}" type="button" data-host="all" aria-pressed="${activeHost === "all"}">${data.host_coverage?.partial ? `All hosts (${full(data.host_coverage.attached)}/${full(data.host_coverage.total)})` : "All hosts"}</button>
               ${data.hosts.map((hostItem) => `<button class="seg host-option ${activeHost === hostItem.host_id ? "active" : ""}" type="button" data-host="${escapeHtml(hostItem.host_id)}" aria-pressed="${activeHost === hostItem.host_id}">${escapeHtml(hostItem.host_id === "local" ? "Local" : hostItem.display_name)}</button>`).join("")}
             </nav>
           ` : ""}

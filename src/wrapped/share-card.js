@@ -120,7 +120,7 @@ export function drawShareCard(canvas, data) {
   return true;
 }
 
-export function downloadShareCard(canvas, year, signal) {
+export function downloadShareCard(canvas, year, signal, hostSlug = "") {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (signal.aborted) {
@@ -134,7 +134,7 @@ export function downloadShareCard(canvas, year, signal) {
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = `metermesh-wrapped-${year}.png`;
+      link.download = `metermesh-wrapped-${year}${hostSlug}.png`;
       document.body.append(link);
       link.click();
       link.remove();

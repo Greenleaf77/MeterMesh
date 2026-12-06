@@ -118,3 +118,56 @@ test("Wrapped overlay threads host scope and remote versions into URL and browse
   assert.match(overlaySource, /if \(hostScope !== "all"\) query\.set\("host", hostScope\)/);
   assert.match(overlaySource, /return `\$\{hostScope\}:\$\{remoteVersionsKey\}:\$\{providerScope\}`/);
 });
+
+test("Wrapped detects unexpected host fallback, blocks export, and requires explicit scope switch", () => {
+  const slidesSource = readFileSync(new URL("../src/wrapped/slides.js", import.meta.url), "utf8");
+  assert.match(overlaySource, /function hasUnexpectedHostFallback\(result\)/);
+  assert.match(overlaySource, /status = "host_unavailable"/);
+  assert.match(overlaySource, /hasUnexpectedHostFallback\(payload\)/);
+  assert.match(overlaySource, /dataset\.wrappedSwitchHost/);
+  assert.match(slidesSource, /data-wrapped-switch-host=/);
+  assert.match(slidesSource, /host_unavailable:/);
+  // Both load() and retryPricing() must guard against silent widening.
+  const fallbackChecks = [...overlaySource.matchAll(/if \(hasUnexpectedHostFallback\(result\)\)/g)];
+  assert.equal(fallbackChecks.length, 2);
+});
+
+test("Partial host coverage is surfaced on primary dashboard and exports include host identity", () => {
+  assert.match(mainSource, /Partial coverage: \$\{full\(data\.host_coverage\.attached\)\} of \$\{full\(data\.host_coverage\.total\)\} remote hosts/);
+  assert.match(mainSource, /All hosts \(\$\{full\(data\.host_coverage\.attached\)\}\/\$\{full\(data\.host_coverage\.total\)\}\)/);
+  assert.match(mainSource, /const filename = `metermesh\$\{hostSegment\}-\$\{provider\}-\$\{range\}/);
+  assert.match(overlaySource, /const base = `metermesh-wrapped-\$\{year\}\$\{hostSlug\}-\$\{sanitizeExportName\(snapshotScope\)\}`/);
+});
+
+test("Data Health banner surfaces remote errors/warnings even with zero local sources", () => {
+  // Multi-host all scope with local sources ready + 1 remote error must surface remote error count in banner.
+  const withLocal = renderHealth(
+    { provider: "all", host: "all", available_providers: ["codex"] },
+    {
+      host: "all",
+      summary: { deduplicated_usage_updates: 10, conflicts: 0 },
+      sources: [{ provider: "codex", label: "Codex local", enabled: true, status: "ready", event_count: 10 }],
+      provider_breakdown: { codex: { events: 10 } },
+      remote_hosts: [],
+      remote_issues: [{ kind: "rejected_snapshot", label: "bad.mm.sqlite", severity: "bad", message: "Invalid" }]
+    }
+  );
+  assert.match(withLocal, /Needs attention/);
+  assert.match(withLocal, /1 remote snapshot error/);
+
+  // Viewer with 0 local sources + 1 remote error must NOT mask error behind "No active sources".
+  const noLocalErr = renderHealth(
+    { provider: "all", host: "all", available_providers: ["zcode"] },
+    {
+      host: "all",
+      summary: { deduplicated_usage_updates: 0, conflicts: 0 },
+      sources: [],
+      provider_breakdown: {},
+      remote_hosts: [],
+      remote_issues: [{ kind: "attach_failed", label: "VPS", severity: "bad", message: "Unreadable" }]
+    }
+  );
+  assert.match(noLocalErr, /Needs attention/);
+  assert.match(noLocalErr, /1 remote snapshot error/);
+  assert.doesNotMatch(noLocalErr, /No active sources/);
+});

@@ -684,7 +684,8 @@ def load_wrapped_usage(
         settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
         key = (
             database.path, settings["generation"], settings["revision"], year, provider, ctx.host,
-            ctx.version_fingerprint, timezone.key,
+            ctx.version_fingerprint, ctx.all_remotes_fingerprint, ctx.local_display_name,
+            timezone.key,
             anchor_day.isoformat(), pricing["loaded_at"], pricing["source"], pricing["error"],
             pricing.get("catalog_version"),
         )
@@ -712,10 +713,12 @@ def load_wrapped_usage(
         scan = _scan(rows, timezone, start, end)
         resolved_host = ctx.host
         public_hosts = ctx.public_hosts()
+        host_coverage = ctx.remote_coverage
 
     payload = _aggregate(scan, year, anchor_day, provider, timezone, settings, pricing)
     payload["meta"]["host"] = resolved_host
     payload["meta"]["hosts"] = public_hosts
+    payload["meta"]["host_coverage"] = host_coverage
     if cacheable:
         with RESPONSE_CACHE_LOCK:
             RESPONSE_CACHE[key] = payload

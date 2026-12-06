@@ -57,6 +57,8 @@ from host_snapshots import (
     resolve_local_display_name,
     resolve_local_host_id,
     resolve_sync_dirs,
+    schedule_inbox_sync,
+    start_inbox_sync_scheduler,
 )
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
@@ -1653,6 +1655,7 @@ def _usage_group_rows(
 ) -> list[dict]:
     where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
     table = "unified_active_events" if cte_sql else "active_events"
+    group_by = "host, day, provider, model, native_provider_id" if cte_sql else "day, provider, model, native_provider_id"
     rows = conn.execute(
         cte_sql
         + """
@@ -1683,12 +1686,47 @@ def _usage_group_rows(
                min(canonical_event_id) first_event_id
         from """ + table + """
         """ + where + """
-        group by day, provider, model, native_provider_id
+        group by """ + group_by + """
         order by first_occurred_at, first_event_id
         """,
         [*cte_params, *params],
     ).fetchall()
-    return [dict(row) for row in rows]
+    if not cte_sql:
+        return [dict(row) for row in rows]
+    # Merge per-host aggregates in arbitrary-precision Python ints so combining
+    # across hosts can never overflow SQLite's signed 64-bit SUM().
+    merged: dict[tuple[str, str, str, str], dict] = {}
+    int_fields = (
+        "event_count",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "repriced_input_tokens",
+        "repriced_cache_read_tokens",
+        "repriced_cache_write_tokens",
+        "repriced_cache_write_1h_tokens",
+        "repriced_output_tokens",
+        "repriced_events",
+        "counter_resets",
+        "unverifiable_events",
+        "exact_usage_events",
+        "fallback_usage_events",
+    )
+    for raw in rows:
+        row = dict(raw)
+        key = (str(row["day"]), str(row["provider"]), str(row["model"]), str(row["native_provider_id"]))
+        bucket = merged.get(key)
+        if bucket is None:
+            merged[key] = row
+        else:
+            for field in int_fields:
+                bucket[field] = int(bucket[field] or 0) + int(row[field] or 0)
+            bucket["recorded_cost"] = float(bucket["recorded_cost"] or 0.0) + float(row["recorded_cost"] or 0.0)
+            bucket["first_occurred_at"] = min(int(bucket["first_occurred_at"]), int(row["first_occurred_at"]))
+            bucket["first_event_id"] = min(int(bucket["first_event_id"]), int(row["first_event_id"]))
+    return sorted(merged.values(), key=lambda item: (int(item["first_occurred_at"]), int(item["first_event_id"])))
 
 
 def _usage_session_rows(
@@ -1734,24 +1772,52 @@ def _chart_group_rows(
 ) -> list[dict]:
     where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
     table = "unified_active_events" if cte_sql else "active_events"
+    group_by = "host, day, provider, model" if cte_sql else "day, provider, model"
     rows = conn.execute(
         cte_sql
         + """
         select """ + local_day_sql + """ day,
                provider,
                model,
-               sum(input_tokens + output_tokens) total_tokens,
-               sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) total_with_cached_tokens,
+               sum(input_tokens) input_tokens,
+               sum(output_tokens) output_tokens,
+               sum(cache_read_tokens) cache_read_tokens,
+               sum(cache_write_tokens) cache_write_tokens,
                min(occurred_at) first_occurred_at,
                min(canonical_event_id) first_event_id
         from """ + table + """
         """ + where + """
-        group by day, provider, model
+        group by """ + group_by + """
         order by first_occurred_at, first_event_id
         """,
         [*cte_params, *params],
     ).fetchall()
-    return [dict(row) for row in rows]
+    merged: dict[tuple[str, str, str], dict] = {}
+    for raw in rows:
+        in_tok = int(raw["input_tokens"] or 0)
+        out_tok = int(raw["output_tokens"] or 0)
+        cache_r = int(raw["cache_read_tokens"] or 0)
+        cache_w = int(raw["cache_write_tokens"] or 0)
+        total_tok = in_tok + out_tok
+        total_with_cache = total_tok + cache_r + cache_w
+        key = (str(raw["day"]), str(raw["provider"]), str(raw["model"]))
+        bucket = merged.get(key)
+        if bucket is None:
+            merged[key] = {
+                "day": raw["day"],
+                "provider": raw["provider"],
+                "model": raw["model"],
+                "total_tokens": total_tok,
+                "total_with_cached_tokens": total_with_cache,
+                "first_occurred_at": int(raw["first_occurred_at"]),
+                "first_event_id": int(raw["first_event_id"]),
+            }
+        else:
+            bucket["total_tokens"] += total_tok
+            bucket["total_with_cached_tokens"] += total_with_cache
+            bucket["first_occurred_at"] = min(bucket["first_occurred_at"], int(raw["first_occurred_at"]))
+            bucket["first_event_id"] = min(bucket["first_event_id"], int(raw["first_event_id"]))
+    return sorted(merged.values(), key=lambda item: (item["first_occurred_at"], item["first_event_id"]))
 
 
 def _activity_timestamps(
@@ -2108,6 +2174,7 @@ def load_unibase_usage(
         resolved_host = ctx.host
         public_hosts = ctx.public_hosts()
         remote_versions = [list(item) for item in ctx.version_fingerprint]
+        host_coverage = ctx.remote_coverage
         diagnostics_ctx = ctx
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
     groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
@@ -2248,6 +2315,7 @@ def load_unibase_usage(
         "provider_label": PROVIDER_LABELS[provider],
         "host": resolved_host,
         "hosts": public_hosts,
+        "host_coverage": host_coverage,
         "remote_versions": remote_versions,
         "data_source": "Unibase",
         "supports_diagnostics": True,
@@ -2467,23 +2535,67 @@ def load_requests(
         ]
 
         if snapshot:
+            max_sqlite_int64 = (1 << 63) - 1
+
+            def _parse_nonneg_int64(val: object, *, from_json: bool) -> int:
+                if isinstance(val, bool):
+                    raise ValueError("Invalid snapshot integer")
+                if from_json:
+                    if not isinstance(val, int):
+                        raise ValueError("Invalid snapshot integer")
+                    parsed = val
+                else:
+                    if not isinstance(val, str) or not val.isdigit():
+                        raise ValueError("Invalid snapshot integer")
+                    parsed = int(val)
+                if parsed < 0 or parsed > max_sqlite_int64:
+                    raise ValueError("Snapshot integer out of bounds")
+                return parsed
+
             if snapshot.startswith("v2:"):
                 try:
-                    _, encoded_meta, expected_digest = snapshot.split(":", 2)
+                    parts = snapshot.split(":", 2)
+                    if len(parts) != 3:
+                        raise ValueError("Invalid snapshot format")
+                    _, encoded_meta, expected_digest = parts
+                    if not encoded_meta or not expected_digest or len(expected_digest) > 128:
+                        raise ValueError("Invalid snapshot digest")
                     padded = encoded_meta + "=" * (-len(encoded_meta) % 4)
                     meta = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
                     if not isinstance(meta, dict):
                         raise ValueError("Invalid snapshot metadata")
-                    snap_host = str(meta["h"])
-                    snapshot_generation = int(meta["g"])
+                    raw_host = meta["h"]
+                    if not isinstance(raw_host, str) or not raw_host:
+                        raise ValueError("Invalid snapshot host")
+                    snap_host = raw_host
+                    snapshot_generation = _parse_nonneg_int64(meta["g"], from_json=True)
                     raw_bounds = meta["b"]
                     raw_versions = meta["v"]
                     raw_filters = meta.get("f")
-                    if not isinstance(raw_bounds, dict) or not isinstance(raw_versions, list) or not isinstance(raw_filters, list):
+                    if (
+                        not isinstance(raw_bounds, dict)
+                        or not isinstance(raw_versions, list)
+                        or not isinstance(raw_filters, list)
+                        or len(raw_filters) != len(normalized_filter_sig)
+                    ):
                         raise ValueError("Invalid snapshot bounds")
-                    host_bounds = {str(k): int(v) for k, v in raw_bounds.items()}
-                    snap_versions = tuple((str(pair[0]), str(pair[1])) for pair in raw_versions)
-                except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                    host_bounds = {}
+                    for k, v in raw_bounds.items():
+                        if not isinstance(k, str) or not k:
+                            raise ValueError("Invalid snapshot bound key")
+                        host_bounds[k] = _parse_nonneg_int64(v, from_json=True)
+                    parsed_versions: list[tuple[str, str]] = []
+                    for pair in raw_versions:
+                        if (
+                            not isinstance(pair, list)
+                            or len(pair) != 2
+                            or not isinstance(pair[0], str)
+                            or not isinstance(pair[1], str)
+                        ):
+                            raise ValueError("Invalid snapshot version entry")
+                        parsed_versions.append((pair[0], pair[1]))
+                    snap_versions = tuple(parsed_versions)
+                except (ValueError, KeyError, TypeError, IndexError, json.JSONDecodeError) as exc:
                     raise ValueError("Invalid snapshot") from exc
                 if (
                     snap_host != resolved_host
@@ -2494,10 +2606,15 @@ def load_requests(
                     raise SnapshotConflict("Requests snapshot changed; reload the first page")
             else:
                 try:
-                    snapshot_generation_text, max_event_text, expected_digest = snapshot.split(":", 2)
-                    snapshot_generation = int(snapshot_generation_text)
-                    local_max_event_id = int(max_event_text)
-                except (ValueError, AttributeError) as exc:
+                    parts = snapshot.split(":", 2)
+                    if len(parts) != 3:
+                        raise ValueError("Invalid snapshot format")
+                    snapshot_generation_text, max_event_text, expected_digest = parts
+                    if not expected_digest:
+                        raise ValueError("Invalid snapshot digest")
+                    snapshot_generation = _parse_nonneg_int64(snapshot_generation_text, from_json=False)
+                    local_max_event_id = _parse_nonneg_int64(max_event_text, from_json=False)
+                except (ValueError, AttributeError, TypeError) as exc:
                     raise ValueError("Invalid snapshot") from exc
                 if ctx.attached_remotes or not ctx.includes_local:
                     raise SnapshotConflict("Requests snapshot changed; reload the first page")
@@ -3059,10 +3176,14 @@ def refresh_enabled_sources(
     cliproxy_live_db: Path | None = None,
     force_full_scan: bool = False,
     export_dir: Path | None = None,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     host_id: str | None = None,
     host_name: str | None = None,
     nonblocking_lock: bool = False,
 ) -> None:
+    if sync_dirs is not None:
+        with suppress(Exception):
+            schedule_inbox_sync(unibase_path, sync_dirs=sync_dirs, local_host_id=host_id)
     started_at = time.perf_counter()
     zcode_live_db = zcode_live_db or resolve_zcode_db()
     cliproxy_live_db = cliproxy_live_db or resolve_cliproxy_db()
@@ -3220,11 +3341,20 @@ def schedule_enabled_sources_refresh(
     force_full_scan: bool = False,
     respect_cooldown: bool = False,
     export_dir: Path | None = None,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     host_id: str | None = None,
     host_name: str | None = None,
 ) -> bool:
     global SOURCE_REFRESH_ERROR, SOURCE_REFRESH_REASON
     global SOURCE_REFRESH_RUNNING, SOURCE_REFRESH_STARTED_AT
+
+    if sync_dirs is not None or reason == "startup":
+        with suppress(Exception):
+            schedule_inbox_sync(
+                unibase_path,
+                sync_dirs=sync_dirs,
+                local_host_id=host_id,
+            )
 
     if Unibase(unibase_path, migrate=False).settings()["state"] == "reset_empty":
         print(f"[MeterMesh timing] source refresh not scheduled: Unibase is empty; reason={reason}", flush=True)
@@ -3295,9 +3425,16 @@ def start_source_refresh_scheduler(
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
     export_dir: Path | None = None,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
     host_id: str | None = None,
     host_name: str | None = None,
 ) -> None:
+    start_inbox_sync_scheduler(
+        unibase_path,
+        sync_dirs=sync_dirs,
+        local_host_id=host_id,
+    )
+
     def worker() -> None:
         time.sleep(SOURCE_REFRESH_SCHEDULER_POLL_SECONDS)
         while True:
@@ -4400,6 +4537,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             payload = self.read_json_body()
             if payload:
                 raise ValueError("Refresh body must be empty")
+            # Always trigger a coalesced background inbox scan on explicit Refresh
+            # without blocking local refresh or read endpoints.
+            with suppress(Exception):
+                schedule_inbox_sync(
+                    self.unibase_path,
+                    sync_dirs=self.sync_dirs,
+                    local_host_id=self.host_id,
+                )
             database = Unibase(self.unibase_path)
             active_operation = database.active_operation()
             if active_operation:
@@ -4536,6 +4681,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             ) as ctx:
                 status["host"] = ctx.host
                 status["hosts"] = ctx.public_hosts()
+                status["host_coverage"] = ctx.remote_coverage
                 status["remote_versions"] = [list(item) for item in ctx.version_fingerprint]
                 status["all_remote_versions"] = [[r.host_id, r.version] for r in ctx.all_remotes]
                 status["remote_hosts"] = [record.to_public_dict() for record in ctx.all_remotes]
@@ -4854,6 +5000,7 @@ def main() -> None:
         cliproxy_live_db=DashboardHandler.cliproxy_db_path,
         reason="startup",
         export_dir=DashboardHandler.export_dir,
+        sync_dirs=DashboardHandler.sync_dirs,
         host_id=DashboardHandler.host_id,
         host_name=DashboardHandler.host_name,
     )
@@ -4867,6 +5014,7 @@ def main() -> None:
         zcode_live_db=DashboardHandler.zcode_db_path,
         cliproxy_live_db=DashboardHandler.cliproxy_db_path,
         export_dir=DashboardHandler.export_dir,
+        sync_dirs=DashboardHandler.sync_dirs,
         host_id=DashboardHandler.host_id,
         host_name=DashboardHandler.host_name,
     )

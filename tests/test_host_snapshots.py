@@ -223,6 +223,8 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         sync_dir.chmod(0o555)
         self.addCleanup(lambda: sync_dir.chmod(0o755))
 
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, sync_dirs=(sync_dir,), local_host_id="laptop-1")
+
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
             all_usage = dashboard_api.load_unibase_usage(
                 self.local_db_path, host="all", sync_dirs=(sync_dir,),
@@ -279,6 +281,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
 
         inbox = self.local_db_path.parent / "inbox"
         host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "r.mm.sqlite", host_id="srv-a", display_name="Srv A")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
 
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
             grouped = dashboard_api.load_requests(self.local_db_path, group="1h", page_size=10, local_host_id="local-box")
@@ -304,6 +307,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             self.remote_db.rebuild_active_events()
             host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "r.mm.sqlite", host_id="srv-a", display_name="Srv A")
             host_snapshots.reset_inbox_cache()
+            host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
             with self.assertRaises(dashboard_api.SnapshotConflict):
                 dashboard_api.load_requests(
                     self.local_db_path, group="1h", page_size=10,
@@ -398,10 +402,12 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             host_snapshots.export_host_snapshot(
                 self.remote_db_path, inbox / f"h{i}.mm.sqlite", host_id=f"host-{i}", display_name=f"Host {i}"
             )
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
         with host_snapshots.open_federated_connection(
             self.local_db_path, host="all", local_host_id="local-box", max_attached=2
         ) as ctx:
             self.assertEqual(len(ctx.attached_remotes), 2)
+            self.assertEqual(ctx.remote_coverage, {"attached": 2, "total": 3, "omitted": 1, "partial": True})
             self.assertTrue(any(i["kind"] == "attach_limit_reached" for i in ctx.remote_issues))
 
     def test_http_endpoints_and_cache_invalidation_with_forget_route(self):
@@ -417,6 +423,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
 
         inbox = self.local_db_path.parent / "inbox"
         host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "vps.mm.sqlite", host_id="vps-http", display_name="VPS HTTP")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-http")
 
         class Handler(dashboard_api.DashboardHandler):
             unibase_path = self.local_db_path
@@ -478,6 +485,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             self.remote_db.rebuild_active_events()
             host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "vps.mm.sqlite", host_id="vps-http", display_name="VPS HTTP")
             host_snapshots.reset_inbox_cache()
+            host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-http")
             st, updated_data = get_json("/api/usage?host=all")
             self.assertEqual(st, 200)
             self.assertEqual(updated_data["totals"]["input_tokens"], 350)
@@ -630,6 +638,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         self._add_event(db_b, "zcode", "zb-1", "s-zb", "2026-07-16T12:01:00Z", model="glm-4.7", input_tokens=200)
         db_b.rebuild_active_events()
         host_snapshots.export_host_snapshot(db_b_path, inbox / "b.mm.sqlite", host_id="remote-b", display_name="Remote B")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
 
         # Requesting remote-b with max_attached=1 must select remote-b (NOT fall back to remote-a!).
         with host_snapshots.open_federated_connection(
@@ -670,6 +679,226 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             conn.commit()
         with self.assertRaises(host_snapshots.SnapshotValidationError):
             host_snapshots.validate_snapshot_file(bad_ts)
+
+    def test_validation_rejects_blob_nulls_token_overflow_and_schema_tampering_preserving_cache(self):
+        self._add_event(self.local_db, "codex", "loc-1", "s-loc", "2026-07-16T12:00:00Z", input_tokens=100)
+        self.local_db.rebuild_active_events()
+        self._add_event(self.remote_db, "claude", "rem-1", "s-rem", "2026-07-16T12:05:00Z", input_tokens=200)
+        self.remote_db.rebuild_active_events()
+
+        inbox = self.local_db_path.parent / "inbox"
+        snap_file = inbox / "peer.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, snap_file, host_id="peer-1", display_name="Peer 1")
+        remotes, issues = host_snapshots.list_remote_hosts(self.local_db_path, local_host_id="local-box")
+        self.assertEqual(issues, [])
+        self.assertEqual([r.host_id for r in remotes], ["peer-1"])
+        valid_version = remotes[0].version
+
+        # 1) BLOB in native_provider_id must be rejected (would crash json.dumps in Requests).
+        with sqlite3.connect(snap_file) as conn:
+            conn.execute("update active_events set native_provider_id = X'deadbeef'")
+            conn.commit()
+        host_snapshots.reset_inbox_cache()
+        remotes_after, issues = host_snapshots.list_remote_hosts(self.local_db_path, local_host_id="local-box")
+        self.assertTrue(any(i["kind"] == "rejected_snapshot" for i in issues))
+        self.assertEqual(remotes_after[0].version, valid_version)
+
+        # 2) Table DDL omitting NOT NULL and inserting NULL failed/cost_kind must be rejected.
+        bad_null = self.root / "bad_null.mm.sqlite"
+        with sqlite3.connect(bad_null) as conn:
+            conn.executescript(host_snapshots.SNAPSHOT_SCHEMA_SQL.replace(" not null", ""))
+            conn.execute(
+                "insert into host_meta values (1, 'peer-1', 'Peer 1', '2026-07-16T12:10:00Z', null, '2.5.2', 1)"
+            )
+            conn.execute(
+                "insert into active_events values "
+                "(1, 1, 1, 'codex', 'k1', 's1', '2026-07-16T12:05:00Z', 1784203500, 'gpt-5.5', 'codex', "
+                "'exact', 'usage_update', 10, 0, 0, 0, 5, 0, null, null, null)"
+            )
+            conn.commit()
+        with self.assertRaises(host_snapshots.SnapshotValidationError):
+            host_snapshots.validate_snapshot_file(bad_null)
+
+        # 3) Extreme int64 token counts must be rejected before publication.
+        host_snapshots.export_host_snapshot(self.remote_db_path, snap_file, host_id="peer-1", display_name="Peer 1")
+        with sqlite3.connect(snap_file) as conn:
+            conn.execute("update active_events set input_tokens = ?", ((1 << 62),))
+            conn.commit()
+        host_snapshots.reset_inbox_cache()
+        remotes_after, issues = host_snapshots.list_remote_hosts(self.local_db_path, local_host_id="local-box")
+        self.assertTrue(any(i["kind"] == "rejected_snapshot" for i in issues))
+        self.assertEqual(remotes_after[0].version, valid_version)
+
+        # 4) Multiple host_meta rows and extra views must be rejected before row scans.
+        multi_meta = self.root / "multi_meta.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, multi_meta, host_id="peer-1", display_name="Peer 1")
+        with sqlite3.connect(multi_meta) as conn:
+            conn.execute(
+                "insert into host_meta values (1, 'peer-1', 'Peer 1', '2026-07-16T12:10:00Z', null, '2.5.2', 1)"
+            )
+            conn.commit()
+        with self.assertRaises(host_snapshots.SnapshotValidationError):
+            host_snapshots.validate_snapshot_file(multi_meta)
+
+        # 5) Last valid version still serves Usage and Requests cleanly.
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            usage = dashboard_api.load_unibase_usage(self.local_db_path, host="all", local_host_id="local-box")
+            reqs = dashboard_api.load_requests(self.local_db_path, host="all", local_host_id="local-box")
+        self.assertEqual(usage["totals"]["input_tokens"], 300)
+        self.assertEqual(reqs["total_top_level_rows"], 2)
+
+        # 6) Cross-host combined sums stay overflow-safe even if local has near-int64-max tokens.
+        near_max = (1 << 63) - 100
+        with self.local_db.connect() as conn:
+            conn.execute("update active_events set input_tokens = ?", (near_max,))
+            conn.commit()
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            big_usage = dashboard_api.load_unibase_usage(
+                self.local_db_path, host="all", local_host_id="local-box", chart_range="30d"
+            )
+        self.assertEqual(big_usage["totals"]["input_tokens"], near_max + 200)
+
+    def test_read_path_never_hashes_inbox_and_background_scheduler_ingests_replacements(self):
+        import time
+
+        self._add_event(self.local_db, "codex", "l1", "s1", "2026-07-16T12:00:00Z", input_tokens=100)
+        self.local_db.rebuild_active_events()
+        self._add_event(self.remote_db, "claude", "r1", "s2", "2026-07-16T12:05:00Z", input_tokens=200)
+        self.remote_db.rebuild_active_events()
+
+        inbox = self.local_db_path.parent / "inbox"
+        snap_file = inbox / "peer.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, snap_file, host_id="peer-bg", display_name="Peer BG")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
+
+        # Synchronous read paths MUST NOT re-hash inbox files.
+        with patch.object(
+            host_snapshots, "_hash_inbox_file_nofollow", side_effect=AssertionError("Read path hashed inbox!")
+        ), patch.object(dashboard_api, "load_pricing", return_value=self.pricing), patch.object(
+            wrapped_usage, "load_pricing", return_value=self.pricing
+        ):
+            usage_all = dashboard_api.load_unibase_usage(self.local_db_path, host="all", local_host_id="local-box")
+            usage_local = dashboard_api.load_unibase_usage(self.local_db_path, host="local", local_host_id="local-box")
+            reqs = dashboard_api.load_requests(self.local_db_path, host="all", local_host_id="local-box")
+            wrapped = wrapped_usage.load_wrapped_usage(
+                self.local_db_path, year=2026, host="all", pricing=self.pricing, local_host_id="local-box"
+            )
+        self.assertEqual(usage_all["totals"]["input_tokens"], 300)
+        self.assertEqual(usage_local["totals"]["input_tokens"], 100)
+        self.assertEqual(reqs["total_top_level_rows"], 2)
+        self.assertEqual(wrapped["opener"]["total_requests"], 2)
+
+        # Background coalesced scheduler picks up a same-mtime/same-size replacement asynchronously.
+        st_before = snap_file.stat()
+        with sqlite3.connect(snap_file) as conn:
+            conn.execute("update active_events set input_tokens = 250")
+            conn.commit()
+        os.utime(snap_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        host_snapshots.schedule_inbox_sync(self.local_db_path, local_host_id="local-box")
+        deadline = time.monotonic() + 5.0
+        updated_tokens = 0
+        while time.monotonic() < deadline:
+            with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+                refreshed = dashboard_api.load_unibase_usage(self.local_db_path, host="all", local_host_id="local-box")
+            updated_tokens = refreshed["totals"]["input_tokens"]
+            if updated_tokens == 350:
+                break
+            time.sleep(0.05)
+        self.assertEqual(updated_tokens, 350)
+
+    def test_targeted_attach_failure_falls_back_to_local_wrapped_cache_and_malformed_v2_tokens(self):
+        import base64
+        from http.server import ThreadingHTTPServer
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+
+        self._add_event(self.local_db, "codex", "l1", "s1", "2026-07-16T12:00:00Z", input_tokens=100)
+        self.local_db.rebuild_active_events()
+
+        # Warm Wrapped cache on host=local before any remotes exist.
+        w_local_before = wrapped_usage.load_wrapped_usage(
+            self.local_db_path, year=2026, host="local", pricing=self.pricing, local_host_id="local-box"
+        )
+        self.assertEqual([h["host_id"] for h in w_local_before["meta"]["hosts"]], ["local"])
+
+        # Publish two remotes; verify Wrapped cache for host=local refreshes meta.hosts!
+        self._add_event(self.remote_db, "claude", "r1", "s2", "2026-07-16T12:05:00Z", input_tokens=200)
+        self.remote_db.rebuild_active_events()
+        inbox = self.local_db_path.parent / "inbox"
+        host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "a.mm.sqlite", host_id="host-a", display_name="Host A")
+        host_snapshots.export_host_snapshot(self.remote_db_path, inbox / "b.mm.sqlite", host_id="host-b", display_name="Host B")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
+
+        w_local_after = wrapped_usage.load_wrapped_usage(
+            self.local_db_path, year=2026, host="local", pricing=self.pricing, local_host_id="local-box"
+        )
+        self.assertEqual([h["host_id"] for h in w_local_after["meta"]["hosts"]], ["local", "host-a", "host-b"])
+
+        # Corrupt host-a's cached snapshot file on disk so _read_host_current still lists it
+        # while SQLite ATTACH fails when targeting host-a.
+        remotes, _ = host_snapshots.list_remote_hosts(self.local_db_path, local_host_id="local-box", run_inbox_sync=False)
+        rec_a = next(r for r in remotes if r.host_id == "host-a")
+        rec_a.snapshot_path.chmod(0o600)
+        rec_a.snapshot_path.write_bytes(b"corrupt non-sqlite bytes")
+        with host_snapshots.open_federated_connection(
+            self.local_db_path, host="host-a", local_host_id="local-box"
+        ) as ctx:
+            # Must fall back honestly to "local" (NOT "all" omitting healthy host-b!).
+            self.assertEqual(ctx.host, "local")
+            self.assertTrue(ctx.includes_local)
+            self.assertEqual(ctx.attached_remotes, ())
+            self.assertTrue(any(i["kind"] == "attach_failed" and i.get("host_id") == "host-a" for i in ctx.remote_issues))
+
+        # Verify malformed v2: tokens in HTTP /api/requests return 400 (never 503).
+        class Handler(dashboard_api.DashboardHandler):
+            unibase_path = self.local_db_path
+            db_path = self.root / "missing-state.sqlite"
+            claude_projects_path = self.root / "missing-claude"
+            opencode_db_path = self.root / "missing-opencode.db"
+            zcode_db_path = self.root / "missing-zcode.sqlite"
+            cliproxy_db_path = self.root / "missing-cliproxy.db"
+            antigravity_dir_path = self.root / "missing-antigravity"
+            sync_dirs = ()
+            export_dir = None
+            host_id = "local-box"
+            host_name = "Local Box"
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        def make_v2(meta_obj):
+            enc = base64.urlsafe_b64encode(json.dumps(meta_obj).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"v2:{enc}:{'0' * 64}"
+
+        malformed_tokens = [
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [["only-one"]], "f": ["local", "all", None, None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": 1}, "v": [123], "f": ["local", "all", None, None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": 10**40}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": True}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
+            make_v2({"h": "local", "g": 1, "b": {"local": -5}, "v": [], "f": ["local", "all", None, None, False, "UTC", "none"]}),
+            f"1:{10**40}:deadbeef",
+        ]
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            for tok in malformed_tokens:
+                with self.assertRaises(HTTPError) as ctx_err:
+                    urlopen(f"http://127.0.0.1:{port}/api/requests?host=local&snapshot={tok}")
+                self.assertEqual(ctx_err.exception.code, 400, f"Expected 400 for malformed token {tok}")
+                ctx_err.exception.close()
+
+            # Well-formed token with wrong host returns 409 (not 400).
+            stale_tok = make_v2({
+                "h": "host-b", "g": 1, "b": {"host-b": 1}, "v": [["host-b", "v1"]],
+                "f": ["host-b", "all", None, None, False, "UTC", "none"],
+            })
+            with self.assertRaises(HTTPError) as ctx_err:
+                urlopen(f"http://127.0.0.1:{port}/api/requests?host=local&snapshot={stale_tok}")
+            self.assertEqual(ctx_err.exception.code, 409)
+            ctx_err.exception.close()
 
 
 if __name__ == "__main__":

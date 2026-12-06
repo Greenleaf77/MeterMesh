@@ -915,3 +915,80 @@ test("PNG export draws at 1080×1920 and removes the link and object URL", async
   timers[0]();
   assert.deepEqual(revokeUrl.mock.calls.map((call) => call.arguments), [["blob:wrapped"]]);
 });
+
+test("Wrapped blocks silent host fallback on load() and retryPricing(), disables export, and requires explicit switch", async (t) => {
+  const { document, requests, encodes, downloads, flushClose } = mockBrowser(t);
+  openWrappedOverlay({ provider: "codex", host: "peer-1", remoteVersionsKey: '[["peer-1","v1"]]' });
+  assert.match(requests[0].url, /host=peer-1/);
+
+  // 1) Silent fallback on load(): server returns meta.host="all" when peer-1 disappeared.
+  requests[0].respond({ ...slidePayload, meta: { ...slidePayload.meta, host: "all" } });
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const buttons = slideExportButtons(dialog);
+  assert.ok(buttons.every((btn) => btn.disabled));
+  assert.match(dialog.querySelector(".ww-content").innerHTML, /peer-1.*no longer available/i);
+  const switchBtn = dialog.querySelector('[data-wrapped-switch-host="all"]');
+  assert.ok(switchBtn);
+
+  // Explicit user switch loads host=all and re-enables export.
+  switchBtn.click();
+  await settle();
+  assert.doesNotMatch(requests[1].url, /host=peer-1/);
+  requests[1].respond({
+    ...slidePayload,
+    meta: { ...slidePayload.meta, host: "all", hosts: [{ host_id: "local" }, { host_id: "peer-2" }] }
+  });
+  await settle();
+  assert.ok(slideExportButtons(dialog).every((btn) => !btn.disabled));
+  dialog.close();
+  flushClose();
+  await settle();
+
+  // 2) Silent fallback during retryPricing(): peer-1 existed initially with fallback pricing, then disappeared.
+  openWrappedOverlay({ provider: "codex", host: "peer-1", remoteVersionsKey: '[["peer-1","v1"]]' });
+  const initialReq = requests.at(-1);
+  initialReq.respond({
+    ...slidePayload,
+    meta: { ...slidePayload.meta, host: "peer-1", pricing_source: "bundled fallback" }
+  });
+  await settle();
+  const dialog2 = document.querySelector("dialog");
+  dialog2.querySelector('[data-action="retry-pricing"]').click();
+  await settle();
+  // First request is POST /api/pricing/refresh, next is GET /api/wrapped?host=peer-1
+  requests.at(-1).respond({ source: "LiteLLM live", live: true });
+  await settle();
+  requests.at(-1).respond({
+    ...slidePayload,
+    meta: { ...slidePayload.meta, host: "all", pricing_source: "LiteLLM live" }
+  });
+  await settle();
+  assert.ok(slideExportButtons(dialog2).every((btn) => btn.disabled));
+  assert.ok(dialog2.querySelector('[data-wrapped-switch-host="all"]'));
+  assert.equal(downloads.length, 0);
+  assert.equal(encodes.length, 0);
+});
+
+test("Wrapped includes effective host slug in export filenames for non-all host scope", async (t) => {
+  const { document, requests, encodes, downloads } = mockBrowser(t);
+  openWrappedOverlay({ provider: "codex", host: "vps-1" });
+  requests[0].respond({
+    ...slidePayload,
+    meta: {
+      ...slidePayload.meta,
+      host: "vps-1",
+      hosts: [{ host_id: "local", display_name: "Local" }, { host_id: "vps-1", display_name: "VPS 1" }]
+    }
+  });
+  await settle();
+  const dialog = document.querySelector("dialog");
+  const [png] = slideExportButtons(dialog);
+  assert.equal(png.disabled, false);
+  png.click();
+  await settle();
+  encodes[0].finish();
+  await settle();
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].filename, "metermesh-wrapped-2026-vps-1-all-cover.png");
+});

@@ -37,17 +37,21 @@ function counting(value, format = "count") {
   }</span>`;
 }
 
-function cover(payload, { provider, scope, status, pricingPending, pricingError, pricingRefreshed }) {
+function cover(payload, { provider, scope, status, hostScope, fallbackHost, pricingPending, pricingError, pricingRefreshed }) {
   const year = Number(payload?.meta?.year ?? WRAPPED_YEAR);
-  const hasData = payload?.meta?.has_data;
+  const hasData = !["loading", "error", "disabled", "host_unavailable"].includes(status) && payload?.meta?.has_data;
   const showPricingNotice = hasData && payload.meta.pricing_source === "bundled fallback";
   const options = ["all", provider].filter((value, index) => index === 0 || value !== "all");
+  const fallbackTarget = fallbackHost === "local" ? "local" : "all";
+  const fallbackLabel = fallbackTarget === "local" ? "Local" : "All hosts";
+  const hostUnavailableMessage = `Host “${escapeHtml(hostScope || "remote")}” is no longer available. Switch to ${fallbackLabel} explicitly to view or export Wrapped.`;
   const message = {
     loading: "Reading your local usage…",
     error: "Couldn’t load your Wrapped. Try again.",
-    disabled: "Wrapped is currently unavailable."
+    disabled: "Wrapped is currently unavailable.",
+    host_unavailable: hostUnavailableMessage
   }[status] || (hasData ? "A year of making things with AI." : `No usage in ${year} for this scope.`);
-  const scopeButtons = options.length > 1 && status !== "disabled" ? `
+  const scopeButtons = options.length > 1 && status !== "disabled" && status !== "host_unavailable" ? `
     <div class="ww-scope" aria-label="Wrapped provider scope" role="group" data-export-hide data-export-collapse>
       ${options.map((value) => `<button type="button" data-wrapped-provider="${value}" aria-pressed="${scope === value}">${providerLabels[value]}</button>`).join("")}
     </div>` : "";
@@ -61,6 +65,10 @@ function cover(payload, { provider, scope, status, pricingPending, pricingError,
       <button class="ww-primary" type="button" data-action="retry-pricing"${pricingPending ? ' disabled aria-busy="true"' : ""}>${pricingPending ? "Fetching live pricing…" : "Retry live pricing"}</button>
       <button type="button" data-action="start">Continue with fallback</button>
     </div>` : "";
+  const hostSwitch = status === "host_unavailable" ? `
+    <div class="ww-pricing-actions" data-export-hide data-export-collapse>
+      <button class="ww-primary" type="button" data-wrapped-switch-host="${escapeHtml(fallbackTarget)}">Switch to ${fallbackLabel}</button>
+    </div>` : "";
   const start = hasData && !showPricingNotice ? `
     ${pricingRefreshed ? '<p class="ww-pricing-confirmed" role="status">Live pricing loaded</p>' : ""}
     <button class="ww-primary" type="button" data-wrapped-next data-export-hide data-export-collapse>Start Wrapped <span aria-hidden="true">→</span></button>` : "";
@@ -72,7 +80,7 @@ function cover(payload, { provider, scope, status, pricingPending, pricingError,
     <h2 data-wrapped-heading tabindex="-1">Your ${year} MeterMesh Wrapped</h2>
     <p class="ww-caption" role="status">${message}</p>
     ${scopeButtons}
-    ${pricingNotice || start}
+    ${hostSwitch || pricingNotice || start}
     ${status === "error" ? '<button class="ww-primary" type="button" data-wrapped-retry>Try again</button>' : ""}
   </div>`;
 }

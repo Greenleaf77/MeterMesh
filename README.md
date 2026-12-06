@@ -337,9 +337,11 @@ ssh myserver "python3 /path/to/MeterMesh/dashboard_api.py export --refresh -" \
   && mv ~/.metermesh/inbox/.myserver.mm.sqlite.tmp ~/.metermesh/inbox/myserver.mm.sqlite
 ```
 
-Incoming snapshots from `~/.metermesh/inbox/` and any read-only `--sync-dir` (`METERMESH_SYNC_DIR`, safe for Docker `:ro` mounts) are copied into MeterMesh's private cache (`~/.metermesh/remotes/<host_id>/`), validated strictly, and federated read-only via SQLite `ATTACH DATABASE`.
+Incoming snapshots from `~/.metermesh/inbox/` and any read-only `--sync-dir` (`METERMESH_SYNC_DIR`, safe for Docker `:ro` mounts) are scanned in the background (at startup, periodically, and on Refresh), copied into MeterMesh's private cache (`~/.metermesh/remotes/<host_id>/`), validated strictly, and federated read-only via SQLite `ATTACH DATABASE`. Host IDs must be 2–64 lowercase alphanumeric/dash/underscore slugs (`^[a-z0-9][a-z0-9_-]{1,63}$`).
 
 To automatically export this host's own snapshot after local refreshes into a shared folder (Syncthing, iCloud Drive, Dropbox, Tailscale Drive, NFS), set `--export-dir` / `METERMESH_EXPORT_DIR` explicitly alongside `--sync-dir` / `METERMESH_SYNC_DIR`.
+
+To remove a cached remote host permanently from a viewer, call `POST /api/hosts/forget` with `{"host_id": "<id>", "confirmation": "FORGET <id>"}`, which deletes its cached files and records `<id>` in `~/.metermesh/remotes/ignored_hosts.json` so inbox scans do not resurrect it. To restore a previously forgotten host later, remove its entry from `~/.metermesh/remotes/ignored_hosts.json` and trigger Refresh (or wait for the next inbox scan).
 
 Each host should index its own independent provider history; if two installations index the same copied provider files (or both local CLI logs and a shared CLIProxy instance proxying those same requests), federated totals will count overlapping turns twice.
 

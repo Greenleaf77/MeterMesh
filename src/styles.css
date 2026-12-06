@@ -269,6 +269,11 @@ h2 {
   white-space: nowrap;
 }
 
+.host-coverage-note {
+  color: var(--amber, #f59e0b);
+  font-weight: 600;
+}
+
 .seg {
   min-height: 30px;
   padding: 6px 10px;

@@ -27,6 +27,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -42,15 +43,21 @@ APP_VERSION = "2.5.2"
 SNAPSHOT_FORMAT_VERSION = 1
 SNAPSHOT_SUFFIX = ".mm.sqlite"
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
+MAX_SNAPSHOT_EVENTS = 2_000_000
+MAX_EVENT_TOKENS = 1_000_000_000_000  # 1 trillion tokens per event
+MAX_SNAPSHOT_TOTAL_TOKENS = 100_000_000_000_000  # 100 trillion per snapshot (safe across 8+ hosts)
+MAX_EVENT_COST_USD = 1_000_000.0
+INBOX_SCAN_INTERVAL_SECONDS = 15.0
 DEFAULT_MAX_ATTACHED_REMOTES = 8
 RETAINED_VERSIONS_PER_HOST = 2
 EXPORT_BATCH_SIZE = 2000
 STREAM_CHUNK_BYTES = 64 * 1024
 MIN_OCCURRED_AT = 0
 MAX_OCCURRED_AT = 4102444800  # 2100-01-01T00:00:00Z
-HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+HOST_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")  # 2-64 chars
 RESERVED_HOST_IDS = frozenset({"all", "local"})
 VALID_COST_KINDS = frozenset({"recorded", "estimated", "unavailable"})
+VIRTUAL_TABLE_RE = re.compile(r"^\s*create\s+virtual\s+table\b", re.IGNORECASE)
 ISO_TS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$"
 )
@@ -136,6 +143,38 @@ EXPECTED_SNAPSHOT_INDEX_COLUMNS = {
     "active_events_provider_time": ("provider", "occurred_at", "canonical_event_id"),
     "active_events_time": ("occurred_at", "canonical_event_id"),
 }
+EXPECTED_HOST_META_SPEC = (
+    ("format_version", "integer", 1, 0),
+    ("host_id", "text", 1, 0),
+    ("display_name", "text", 1, 0),
+    ("exported_at", "text", 1, 0),
+    ("source_last_indexed_at", "text", 0, 0),
+    ("app_version", "text", 1, 0),
+    ("event_count", "integer", 1, 0),
+)
+EXPECTED_ACTIVE_EVENTS_SPEC = (
+    ("canonical_event_id", "integer", 0, 1),
+    ("event_variant_id", "integer", 1, 0),
+    ("generation", "integer", 1, 0),
+    ("provider", "text", 1, 0),
+    ("event_key", "text", 1, 0),
+    ("stream_key", "text", 1, 0),
+    ("timestamp_utc", "text", 1, 0),
+    ("occurred_at", "integer", 1, 0),
+    ("model", "text", 1, 0),
+    ("native_provider_id", "text", 0, 0),
+    ("semantics", "text", 1, 0),
+    ("classification", "text", 1, 0),
+    ("input_tokens", "integer", 1, 0),
+    ("cache_read_tokens", "integer", 1, 0),
+    ("cache_write_tokens", "integer", 1, 0),
+    ("cache_write_1h_tokens", "integer", 1, 0),
+    ("output_tokens", "integer", 1, 0),
+    ("reasoning_tokens", "integer", 1, 0),
+    ("cost_usd", "real", 0, 0),
+    ("cost_kind", "text", 1, 0),
+    ("failed", "integer", 1, 0),
+)
 
 
 class SnapshotValidationError(ValueError):
@@ -194,6 +233,25 @@ class FederatedReadContext:
     def has_remotes(self) -> bool:
         return bool(self.all_remotes)
 
+    @property
+    def all_remotes_fingerprint(self) -> tuple[tuple[str, str, str], ...]:
+        return tuple((record.host_id, record.version, record.display_name) for record in self.all_remotes)
+
+    @property
+    def remote_coverage(self) -> dict[str, object] | None:
+        if self.host != "all" or not self.all_remotes:
+            return None
+        attached = len(self.attached_remotes)
+        total = len(self.all_remotes)
+        if attached >= total:
+            return None
+        return {
+            "attached": attached,
+            "total": total,
+            "omitted": total - attached,
+            "partial": True,
+        }
+
     def public_hosts(self) -> list[dict[str, object]]:
         hosts: list[dict[str, object]] = [
             {
@@ -209,15 +267,33 @@ class FederatedReadContext:
 
 
 _INBOX_LOCK = threading.RLock()
+_INBOX_SCAN_LOCK = threading.Lock()
 # Pure content-addressed validation cache: sha256 -> ("ok", validated_dict) | ("err", safe_message).
 # Never caches transient I/O errors, duplicate-skip outcomes, or ignored-host decisions.
 _CONTENT_VALIDATION_CACHE: dict[str, tuple[str, object]] = {}
 _CONTENT_VALIDATION_CACHE_MAX = 128
+# Last inbox scan diagnostics keyed by (resolved_unibase_path, normalized_sync_dirs).
+_LAST_INBOX_ISSUES: dict[tuple[str, tuple[str, ...]], list[dict[str, object]]] = {}
+# Coalesced background inbox scan state keyed by (resolved_unibase_path, normalized_sync_dirs).
+_INBOX_SCAN_JOBS: dict[tuple[str, tuple[str, ...]], dict[str, object]] = {}
+_INBOX_SCAN_JOBS_LOCK = threading.Lock()
+
+
+def _inbox_state_key(
+    unibase_path: Path,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    base = str(Path(unibase_path).expanduser())
+    dirs = tuple(str(Path(d).expanduser()) for d in (sync_dirs or ()))
+    return (base, dirs)
 
 
 def reset_inbox_cache() -> None:
     with _INBOX_LOCK:
         _CONTENT_VALIDATION_CACHE.clear()
+        _LAST_INBOX_ISSUES.clear()
+    with _INBOX_SCAN_JOBS_LOCK:
+        _INBOX_SCAN_JOBS.clear()
 
 
 def _mkdir_private(path: Path) -> None:
@@ -515,19 +591,22 @@ def validate_snapshot_file(
             if journal_mode == "wal":
                 raise SnapshotValidationError("Snapshot must be a standalone non-WAL SQLite database")
 
-            quick_rows = [str(row[0]).lower() for row in conn.execute("pragma quick_check").fetchall()]
-            if quick_rows != ["ok"]:
-                raise SnapshotValidationError("Snapshot failed SQLite integrity check")
-
+            # Inspect sqlite_master and table/index definitions FIRST (bounded) before
+            # running integrity checks or touching any table rows.
             master_rows = conn.execute(
-                "select type, name, tbl_name from sqlite_master"
+                "select type, name, tbl_name, sql from sqlite_master limit 20"
             ).fetchall()
+            if len(master_rows) > 10:
+                raise SnapshotValidationError("Snapshot contains unexpected SQLite schema objects")
             tables: set[str] = set()
             indexes: set[str] = set()
             for row in master_rows:
                 obj_type = str(row["type"] or "")
                 obj_name = str(row["name"] or "")
+                obj_sql = str(row["sql"] or "")
                 if obj_type == "table":
+                    if VIRTUAL_TABLE_RE.match(obj_sql):
+                        raise SnapshotValidationError("Snapshot contains disallowed virtual table")
                     tables.add(obj_name)
                 elif obj_type == "index":
                     if not obj_name.startswith("sqlite_autoindex_"):
@@ -550,40 +629,119 @@ def validate_snapshot_file(
             meta_xinfo = conn.execute("pragma table_xinfo(host_meta)").fetchall()
             if any(int(row["hidden"]) != 0 for row in meta_xinfo):
                 raise SnapshotValidationError("Snapshot host_meta contains hidden or generated columns")
-            if tuple(str(row["name"]) for row in meta_xinfo) != HOST_META_COLUMNS:
-                raise SnapshotValidationError("Snapshot host_meta columns do not match format v1")
+            meta_spec = tuple(
+                (str(row["name"]), str(row["type"] or "").strip().lower(), int(row["notnull"]), int(row["pk"]))
+                for row in meta_xinfo
+            )
+            if meta_spec != EXPECTED_HOST_META_SPEC:
+                raise SnapshotValidationError("Snapshot host_meta schema does not match format v1")
 
             event_xinfo = conn.execute("pragma table_xinfo(active_events)").fetchall()
             if any(int(row["hidden"]) != 0 for row in event_xinfo):
                 raise SnapshotValidationError("Snapshot active_events contains hidden or generated columns")
-            if tuple(str(row["name"]) for row in event_xinfo) != ACTIVE_EVENT_COLUMNS:
-                raise SnapshotValidationError("Snapshot active_events columns do not match format v1")
-            pk_cols = [str(row["name"]) for row in event_xinfo if int(row["pk"]) > 0]
-            if pk_cols != ["canonical_event_id"]:
-                raise SnapshotValidationError("Snapshot active_events must have canonical_event_id as primary key")
+            event_spec = tuple(
+                (str(row["name"]), str(row["type"] or "").strip().lower(), int(row["notnull"]), int(row["pk"]))
+                for row in event_xinfo
+            )
+            if event_spec != EXPECTED_ACTIVE_EVENTS_SPEC:
+                raise SnapshotValidationError("Snapshot active_events schema does not match format v1")
 
-            meta_rows = conn.execute("select * from host_meta").fetchall()
+            quick_rows = [str(row[0]).lower() for row in conn.execute("pragma quick_check(1)").fetchall()]
+            if quick_rows != ["ok"]:
+                raise SnapshotValidationError("Snapshot failed SQLite integrity check")
+
+            meta_rows = conn.execute("select * from host_meta limit 2").fetchall()
             if len(meta_rows) != 1:
                 raise SnapshotValidationError("Snapshot must contain exactly one host_meta row")
             meta = dict(meta_rows[0])
             if type(meta["format_version"]) is not int or meta["format_version"] != SNAPSHOT_FORMAT_VERSION:
                 raise SnapshotValidationError("Unsupported snapshot format version; upgrade MeterMesh viewer")
+            if not isinstance(meta["host_id"], str):
+                raise SnapshotValidationError("Invalid host_meta host_id type")
             host_id = validate_host_id(meta["host_id"])
+            if not isinstance(meta["display_name"], str) or len(meta["display_name"]) > 200:
+                raise SnapshotValidationError("Invalid host_meta display_name")
             display_name = safe_display_label(meta["display_name"], host_id)
+            if not isinstance(meta["exported_at"], str) or len(meta["exported_at"]) > 64:
+                raise SnapshotValidationError("Invalid host_meta exported_at")
             exported_at, _ = _parse_iso_timestamp(meta["exported_at"], allow_none=False)
+            if meta["source_last_indexed_at"] is not None and (
+                not isinstance(meta["source_last_indexed_at"], str) or len(meta["source_last_indexed_at"]) > 64
+            ):
+                raise SnapshotValidationError("Invalid host_meta source_last_indexed_at")
             source_last_indexed_at, _ = _parse_iso_timestamp(meta["source_last_indexed_at"], allow_none=True)
+            if not isinstance(meta["app_version"], str) or len(meta["app_version"]) > 64:
+                raise SnapshotValidationError("Invalid host_meta app_version")
             app_version = safe_display_label(meta["app_version"], "")
             declared_count = meta["event_count"]
-            if type(declared_count) is not int or declared_count < 0:
+            if type(declared_count) is not int or declared_count < 0 or declared_count > MAX_SNAPSHOT_EVENTS:
                 raise SnapshotValidationError("Invalid host_meta event_count")
 
             actual_count = int(conn.execute("select count(*) from active_events").fetchone()[0])
-            if actual_count != declared_count:
+            if actual_count > MAX_SNAPSHOT_EVENTS or actual_count != declared_count:
                 raise SnapshotValidationError("Snapshot event_count does not match active_events rows")
 
             distinct_ids = int(conn.execute("select count(distinct canonical_event_id) from active_events").fetchone()[0])
             if distinct_ids != actual_count:
                 raise SnapshotValidationError("Snapshot active_events contains duplicate canonical_event_id values")
+
+            bad_row = conn.execute(
+                """
+                select 1 from active_events
+                where canonical_event_id is null or typeof(canonical_event_id) != 'integer' or canonical_event_id < 0
+                   or event_variant_id is null or typeof(event_variant_id) != 'integer' or event_variant_id < 0
+                   or generation is null or typeof(generation) != 'integer' or generation < 0
+                   or provider is null or typeof(provider) != 'text' or length(provider) = 0 or length(provider) > 64
+                   or event_key is null or typeof(event_key) != 'text' or length(event_key) = 0 or length(event_key) > 1000
+                   or stream_key is null or typeof(stream_key) != 'text' or length(stream_key) = 0 or length(stream_key) > 1000
+                   or timestamp_utc is null or typeof(timestamp_utc) != 'text' or length(timestamp_utc) = 0 or length(timestamp_utc) > 64
+                   or occurred_at is null or typeof(occurred_at) != 'integer' or occurred_at < ? or occurred_at > ?
+                   or model is null or typeof(model) != 'text' or length(model) = 0 or length(model) > 500
+                   or (native_provider_id is not null and (typeof(native_provider_id) != 'text' or length(native_provider_id) > 200))
+                   or semantics is null or typeof(semantics) != 'text' or length(semantics) = 0 or length(semantics) > 100
+                   or classification is null or typeof(classification) != 'text' or length(classification) = 0 or length(classification) > 100
+                   or input_tokens is null or typeof(input_tokens) != 'integer' or input_tokens < 0 or input_tokens > ?
+                   or cache_read_tokens is null or typeof(cache_read_tokens) != 'integer' or cache_read_tokens < 0 or cache_read_tokens > ?
+                   or cache_write_tokens is null or typeof(cache_write_tokens) != 'integer' or cache_write_tokens < 0 or cache_write_tokens > ?
+                   or cache_write_1h_tokens is null or typeof(cache_write_1h_tokens) != 'integer' or cache_write_1h_tokens < 0 or cache_write_1h_tokens > ?
+                   or output_tokens is null or typeof(output_tokens) != 'integer' or output_tokens < 0 or output_tokens > ?
+                   or reasoning_tokens is null or typeof(reasoning_tokens) != 'integer' or reasoning_tokens < 0 or reasoning_tokens > ?
+                   or cost_kind is null or typeof(cost_kind) != 'text' or cost_kind not in ('recorded', 'estimated', 'unavailable')
+                   or failed is null or typeof(failed) != 'integer' or failed not in (0, 1)
+                   or (cost_usd is not null and (typeof(cost_usd) not in ('integer', 'real') or cost_usd < 0 or cost_usd > ?))
+                limit 1
+                """,
+                (
+                    MIN_OCCURRED_AT,
+                    MAX_OCCURRED_AT,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_TOKENS,
+                    MAX_EVENT_COST_USD,
+                ),
+            ).fetchone()
+            if bad_row is not None:
+                raise SnapshotValidationError("Snapshot contains invalid active_events field values")
+
+            # Enforce safe per-snapshot token sum ceilings using TOTAL() (never overflows int64).
+            sum_row = conn.execute(
+                """
+                select total(input_tokens),
+                       total(cache_read_tokens),
+                       total(cache_write_tokens),
+                       total(cache_write_1h_tokens),
+                       total(output_tokens),
+                       total(reasoning_tokens)
+                from active_events
+                """
+            ).fetchone()
+            for total_val in sum_row:
+                numeric = float(total_val or 0.0)
+                if not math.isfinite(numeric) or numeric < 0 or numeric > MAX_SNAPSHOT_TOTAL_TOKENS:
+                    raise SnapshotValidationError("Snapshot aggregate token total exceeds safe bounds")
 
             providers_seen = [
                 str(row[0])
@@ -594,35 +752,6 @@ def validate_snapshot_file(
                 raise SnapshotValidationError(
                     "Snapshot contains unsupported provider; upgrade MeterMesh viewer"
                 )
-
-            bad_row = conn.execute(
-                """
-                select 1 from active_events
-                where canonical_event_id is null or typeof(canonical_event_id) != 'integer' or canonical_event_id < 0
-                   or event_variant_id is null or typeof(event_variant_id) != 'integer' or event_variant_id < 0
-                   or generation is null or typeof(generation) != 'integer' or generation < 0
-                   or typeof(event_key) != 'text' or length(event_key) = 0
-                   or typeof(stream_key) != 'text' or length(stream_key) = 0
-                   or typeof(timestamp_utc) != 'text' or length(timestamp_utc) = 0
-                   or typeof(occurred_at) != 'integer' or occurred_at < ? or occurred_at > ?
-                   or typeof(model) != 'text' or length(model) = 0 or length(model) > 500
-                   or typeof(semantics) != 'text' or length(semantics) = 0
-                   or typeof(classification) != 'text' or length(classification) = 0
-                   or typeof(input_tokens) != 'integer' or input_tokens < 0
-                   or typeof(cache_read_tokens) != 'integer' or cache_read_tokens < 0
-                   or typeof(cache_write_tokens) != 'integer' or cache_write_tokens < 0
-                   or typeof(cache_write_1h_tokens) != 'integer' or cache_write_1h_tokens < 0
-                   or typeof(output_tokens) != 'integer' or output_tokens < 0
-                   or typeof(reasoning_tokens) != 'integer' or reasoning_tokens < 0
-                   or cost_kind not in ('recorded', 'estimated', 'unavailable')
-                   or failed not in (0, 1)
-                   or (cost_usd is not null and (typeof(cost_usd) not in ('integer', 'real') or cost_usd < 0))
-                limit 1
-                """,
-                (MIN_OCCURRED_AT, MAX_OCCURRED_AT),
-            ).fetchone()
-            if bad_row is not None:
-                raise SnapshotValidationError("Snapshot contains invalid active_events field values")
 
             # Verify ISO timestamps, timestamp_utc <-> occurred_at agreement, and finite costs.
             for row in conn.execute("select timestamp_utc, occurred_at, cost_usd from active_events"):
@@ -1023,9 +1152,109 @@ def _publish_staged_snapshot(
 
 
 def _remember_content_validation(sha256_hex: str, status: str, payload: object) -> None:
-    if len(_CONTENT_VALIDATION_CACHE) >= _CONTENT_VALIDATION_CACHE_MAX:
-        _CONTENT_VALIDATION_CACHE.pop(next(iter(_CONTENT_VALIDATION_CACHE)))
-    _CONTENT_VALIDATION_CACHE[sha256_hex] = (status, payload)
+    with _INBOX_LOCK:
+        if len(_CONTENT_VALIDATION_CACHE) >= _CONTENT_VALIDATION_CACHE_MAX:
+            _CONTENT_VALIDATION_CACHE.pop(next(iter(_CONTENT_VALIDATION_CACHE)))
+        _CONTENT_VALIDATION_CACHE[sha256_hex] = (status, payload)
+
+
+def get_last_inbox_issues(
+    unibase_path: Path,
+    *,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+) -> list[dict[str, object]]:
+    """Return the last recorded inbox scan issues without touching inbox directories."""
+    state_key = _inbox_state_key(unibase_path, sync_dirs)
+    with _INBOX_LOCK:
+        cached = [dict(item) for item in _LAST_INBOX_ISSUES.get(state_key, ())]
+        ignored = _load_ignored_hosts(unibase_path)
+    if not ignored:
+        return cached
+    return [item for item in cached if str(item.get("host_id") or "") not in ignored]
+
+
+def schedule_inbox_sync(
+    unibase_path: Path,
+    *,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+    local_host_id: str | None = None,
+    max_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> bool:
+    """Schedule a coalesced background inbox scan off the synchronous read path.
+
+    Returns True if a new worker was launched, or False if a scan was already running
+    (in which case one follow-up pass is coalesced after the current scan finishes).
+    """
+    state_key = _inbox_state_key(unibase_path, sync_dirs)
+    with _INBOX_SCAN_JOBS_LOCK:
+        job = _INBOX_SCAN_JOBS.get(state_key)
+        if job is not None and job.get("running"):
+            job["pending"] = True
+            return False
+        job = {"running": True, "pending": False}
+        _INBOX_SCAN_JOBS[state_key] = job
+
+    resolved_sync_dirs = tuple(Path(d).expanduser() for d in (sync_dirs or ()))
+
+    def worker() -> None:
+        while True:
+            try:
+                sync_inbox_snapshots(
+                    unibase_path,
+                    sync_dirs=resolved_sync_dirs,
+                    local_host_id=local_host_id,
+                    max_bytes=max_bytes,
+                )
+            except Exception as exc:  # noqa: BLE001
+                with _INBOX_LOCK:
+                    _LAST_INBOX_ISSUES[state_key] = [{
+                        "kind": "inbox_unreadable",
+                        "label": "Remote snapshots",
+                        "severity": "warn",
+                        "message": sanitize_error(exc) or "Inbox scan failed",
+                    }]
+            with _INBOX_SCAN_JOBS_LOCK:
+                current = _INBOX_SCAN_JOBS.get(state_key)
+                if current is not job:
+                    return
+                if current.get("pending"):
+                    current["pending"] = False
+                    continue
+                current["running"] = False
+                return
+
+    try:
+        threading.Thread(target=worker, name="metermesh-inbox-sync", daemon=True).start()
+    except Exception:
+        with _INBOX_SCAN_JOBS_LOCK:
+            if _INBOX_SCAN_JOBS.get(state_key) is job:
+                job["running"] = False
+        raise
+    return True
+
+
+def start_inbox_sync_scheduler(
+    unibase_path: Path,
+    *,
+    sync_dirs: tuple[Path, ...] | list[Path] | None = None,
+    local_host_id: str | None = None,
+    interval_seconds: float = INBOX_SCAN_INTERVAL_SECONDS,
+) -> None:
+    """Start a periodic background scanner for inbox/sync directories."""
+    resolved_sync_dirs = tuple(Path(d).expanduser() for d in (sync_dirs or ()))
+    poll_interval = max(1.0, float(interval_seconds))
+
+    def worker() -> None:
+        while True:
+            time.sleep(poll_interval)
+            with contextlib.suppress(Exception):
+                schedule_inbox_sync(
+                    unibase_path,
+                    sync_dirs=resolved_sync_dirs,
+                    local_host_id=local_host_id,
+                )
+
+    threading.Thread(target=worker, name="metermesh-inbox-scheduler", daemon=True).start()
 
 
 def sync_inbox_snapshots(
@@ -1038,10 +1267,12 @@ def sync_inbox_snapshots(
     """Ingest incoming .mm.sqlite files from read-only inbox/sync dirs into private immutable cache.
 
     Never writes to any inbox/sync directory (safe for Docker :ro mounts).
+    Runs disk I/O outside _INBOX_LOCK so slow shared mounts never stall read endpoints.
     Returns sanitized diagnostic issues encountered during inbox discovery/validation.
     """
     cache_dir = remotes_cache_dir(unibase_path)
     resolved_local_id = local_host_id or resolve_local_host_id(unibase_path)
+    state_key = _inbox_state_key(unibase_path, sync_dirs)
 
     candidate_dirs: list[Path] = []
     seen_dir_keys: set[str] = set()
@@ -1053,8 +1284,9 @@ def sync_inbox_snapshots(
             candidate_dirs.append(expanded)
 
     issues: list[dict[str, object]] = []
-    with _INBOX_LOCK:
-        ignored = _load_ignored_hosts(unibase_path)
+    with _INBOX_SCAN_LOCK:
+        with _INBOX_LOCK:
+            ignored = _load_ignored_hosts(unibase_path)
         current_files: list[Path] = []
 
         for directory in candidate_dirs:
@@ -1095,7 +1327,8 @@ def sync_inbox_snapshots(
                 # Hash safely without following symlinks so same-mtime/size replacements
                 # are always detected and cached validation is strictly content-addressed.
                 sha256_hex = _hash_inbox_file_nofollow(entry, max_bytes=max_bytes)
-                cached = _CONTENT_VALIDATION_CACHE.get(sha256_hex)
+                with _INBOX_LOCK:
+                    cached = _CONTENT_VALIDATION_CACHE.get(sha256_hex)
                 if cached is not None:
                     c_status, c_payload = cached
                     if c_status == "err":
@@ -1117,6 +1350,8 @@ def sync_inbox_snapshots(
                             "message": "Skipped local host's own snapshot to avoid double-counting",
                         })
                         continue
+                    with _INBOX_LOCK:
+                        ignored = _load_ignored_hosts(unibase_path)
                     if h_id in ignored:
                         continue
                     prev = seen_hosts_in_scan.get(h_id)
@@ -1169,9 +1404,6 @@ def sync_inbox_snapshots(
                     })
                     continue
 
-                if h_id in ignored:
-                    continue
-
                 prev = seen_hosts_in_scan.get(h_id)
                 if prev is not None:
                     issues.append({
@@ -1187,9 +1419,14 @@ def sync_inbox_snapshots(
                     })
                     continue
 
-                seen_hosts_in_scan[h_id] = (staged_sha, label)
-                _publish_staged_snapshot(unibase_path, staged_path, validated, staged_sha)
-                staged_path = None
+                with _INBOX_LOCK:
+                    # Re-check ignored hosts under lock so a concurrent forget_remote_host()
+                    # can never be resurrected by an in-flight background scan.
+                    if h_id in _load_ignored_hosts(unibase_path):
+                        continue
+                    seen_hosts_in_scan[h_id] = (staged_sha, label)
+                    _publish_staged_snapshot(unibase_path, staged_path, validated, staged_sha)
+                    staged_path = None
             except SnapshotValidationError as exc:
                 safe_msg = sanitize_error(exc) or "Invalid snapshot file"
                 issues.append({
@@ -1212,6 +1449,9 @@ def sync_inbox_snapshots(
                     with contextlib.suppress(OSError):
                         staged_path.unlink()
 
+        with _INBOX_LOCK:
+            _LAST_INBOX_ISSUES[state_key] = [dict(item) for item in issues]
+
     return issues
 
 
@@ -1225,6 +1465,8 @@ def list_remote_hosts(
     issues: list[dict[str, object]] = []
     if run_inbox_sync:
         issues.extend(sync_inbox_snapshots(unibase_path, sync_dirs=sync_dirs, local_host_id=local_host_id))
+    else:
+        issues.extend(get_last_inbox_issues(unibase_path, sync_dirs=sync_dirs))
 
     cache_dir = remotes_cache_dir(unibase_path)
     ignored = _load_ignored_hosts(unibase_path)
@@ -1349,8 +1591,13 @@ def open_federated_connection(
     local_host_id: str | None = None,
     local_display_name: str | None = None,
     max_attached: int = DEFAULT_MAX_ATTACHED_REMOTES,
+    run_inbox_sync: bool = False,
 ) -> Iterator[FederatedReadContext]:
-    """Open main Unibase read-only and attach validated remote snapshots within SQLite limits."""
+    """Open main Unibase read-only and attach validated remote snapshots within SQLite limits.
+
+    By default reads the already-published private cache without synchronously hashing
+    inbox directories; background/explicit scans update the cache asynchronously.
+    """
     unibase_path = Path(unibase_path).expanduser()
     resolved_local_id = local_host_id or resolve_local_host_id(unibase_path)
     resolved_local_name = local_display_name or resolve_local_display_name()
@@ -1358,6 +1605,7 @@ def open_federated_connection(
         unibase_path,
         sync_dirs=sync_dirs,
         local_host_id=resolved_local_id,
+        run_inbox_sync=run_inbox_sync,
     )
 
     requested_host = normalize_host_scope(host)
@@ -1389,7 +1637,8 @@ def open_federated_connection(
                 effective_host = requested_host
                 selected_remotes = [remote_by_id[requested_host]]
             else:
-                effective_host = "all"
+                # Cannot attach any remote host; fall back honestly to local only.
+                effective_host = "local"
                 selected_remotes = []
                 issues.append({
                     "kind": "attach_limit_reached",
@@ -1431,7 +1680,9 @@ def open_federated_connection(
 
         include_local = effective_host in {"all", "local"}
         if effective_host not in {"all", "local"} and not actually_attached:
-            effective_host = "all"
+            # Targeted remote ATTACH failed; fall back honestly to "local" so we never
+            # report host="all" while silently omitting other healthy remote hosts.
+            effective_host = "local"
             include_local = True
 
         cte_sql, cte_params = _build_unified_cte(include_local=include_local, attached=attached_pairs)
