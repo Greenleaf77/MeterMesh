@@ -5004,7 +5004,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 raise ValueError("Invalid unforget host payload")
             result = unforget_remote_host(
                 self.unibase_path,
-                str(payload["host_id"]),
+                payload["host_id"],
             )
             _invalidate_federated_response_caches()
             peer_mgr = _peer_manager_for_handler(
@@ -5247,6 +5247,59 @@ def run_export_cli(argv: list[str] | None = None) -> None:
     unibase_path = args.unibase_db.expanduser()
     to_stdout = args.output == "-"
     log_stream = sys.stderr if to_stdout else sys.stdout
+
+    def _guard_protected_db_target(target_path: Path, *, target_label: str) -> None:
+        protected_dbs = (
+            ("Unibase database", unibase_path),
+            ("Codex database", args.db.expanduser()),
+            ("OpenCode database", args.opencode_db.expanduser()),
+            ("ZCode database", args.zcode_db.expanduser()),
+            ("CLIProxy database", args.cliproxy_db.expanduser()),
+        )
+        dst_resolved = target_path.expanduser().resolve(strict=False)
+        for db_label, db_path in protected_dbs:
+            src_resolved = db_path.expanduser().resolve(strict=False)
+            forbidden = {
+                src_resolved,
+                Path(str(src_resolved) + "-wal"),
+                Path(str(src_resolved) + "-shm"),
+                Path(str(src_resolved) + "-journal"),
+            }
+            if dst_resolved in forbidden:
+                raise ValueError(
+                    f"{target_label} must not overwrite the configured {db_label} or its SQLite sidecars"
+                )
+            for candidate in (
+                db_path,
+                Path(str(db_path) + "-wal"),
+                Path(str(db_path) + "-shm"),
+                Path(str(db_path) + "-journal"),
+            ):
+                try:
+                    if target_path.exists() and candidate.exists() and os.path.samefile(candidate, target_path):
+                        raise ValueError(
+                            f"{target_label} must not overwrite the configured {db_label} or its SQLite sidecars"
+                        )
+                except OSError:
+                    pass
+
+    output_path: Path | None = None
+    if not to_stdout:
+        try:
+            output_path = Path(args.output).expanduser()
+        except (RuntimeError, ValueError, OSError):
+            print("Export aborted: invalid output path", file=sys.stderr, flush=True)
+            sys.exit(1)
+        if output_path.is_symlink():
+            print("Export aborted: output path must not be a symlink", file=sys.stderr, flush=True)
+            sys.exit(1)
+        try:
+            _check_not_source_db_target(unibase_path, output_path)
+            _guard_protected_db_target(output_path, target_label="Export output path")
+        except ValueError as exc:
+            print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
+            sys.exit(1)
+
     meta_out_path: Path | None = None
     if args.meta_out is not None:
         try:
@@ -5259,11 +5312,12 @@ def run_export_cli(argv: list[str] | None = None) -> None:
             sys.exit(1)
         try:
             _check_not_source_db_target(unibase_path, meta_out_path)
+            _guard_protected_db_target(meta_out_path, target_label="--meta-out path")
         except ValueError as exc:
             print(f"Export aborted: {sanitize_error(exc)}", file=sys.stderr, flush=True)
             sys.exit(1)
-        if not to_stdout:
-            output_resolved = Path(args.output).expanduser().resolve(strict=False)
+        if output_path is not None:
+            output_resolved = output_path.resolve(strict=False)
             meta_resolved = meta_out_path.resolve(strict=False)
             if meta_resolved in {
                 output_resolved,
@@ -5278,7 +5332,7 @@ def run_export_cli(argv: list[str] | None = None) -> None:
                 )
                 sys.exit(1)
             try:
-                if meta_out_path.exists() and Path(args.output).expanduser().exists() and os.path.samefile(meta_out_path, Path(args.output).expanduser()):
+                if meta_out_path.exists() and output_path.exists() and os.path.samefile(meta_out_path, output_path):
                     print(
                         "Export aborted: --meta-out path must not overwrite the snapshot output path",
                         file=sys.stderr,

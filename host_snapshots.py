@@ -1572,7 +1572,7 @@ def sync_inbox_snapshots(
                         })
                         continue
                     existing = _read_host_current(cache_dir, cache_dir / h_id)
-                    if existing is not None and existing.sha256 == sha256_hex:
+                    if existing is not None and existing.sha256 == sha256_hex and existing.transport == "inbox":
                         seen_hosts_in_scan[h_id] = (sha256_hex, label)
                         continue
                     # Needs publishing (e.g. winning duplicate was removed or cache was reset).

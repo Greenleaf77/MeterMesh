@@ -69,10 +69,14 @@ MAX_REQUEST_LINE_BYTES = 512
 MAX_REQUEST_HEADERS = 64
 MAX_REQUEST_HEADERS_BYTES = 8192
 CLIENT_SOCKET_TIMEOUT = 30.0
+REQUEST_HEADER_DEADLINE_SECONDS = 10.0
+TLS_HANDSHAKE_TIMEOUT = 10.0
+RESPONSE_WRITE_DEADLINE_SECONDS = 120.0
 AUTH_FAILURE_WINDOW_SECONDS = 60.0
 AUTH_FAILURE_LIMIT = 20
 AUTH_FAILURE_MAX_TRACKED_IPS = 1024
 ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+HEADER_NAME_RE = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 RETAINED_EXPORT_FILES = 2
 
 
@@ -186,7 +190,7 @@ def validate_bind_and_tls(
 def read_private_secret_file(path: Path, *, label: str = "Token file") -> str:
     """Read a secret from an owner-only (0600 or 0400) non-symlink regular file."""
     expanded = Path(path).expanduser()
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(expanded, flags)
     except OSError as exc:
@@ -196,8 +200,11 @@ def read_private_secret_file(path: Path, *, label: str = "Token file") -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ExportConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
-            raise ExportConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
+        if os.name == "posix":
+            if stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
+                raise ExportConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
+            if st.st_uid != os.geteuid():
+                raise ExportConfigError(f"{label} must be owned by the current user")
         if st.st_size > 16 * 1024:
             raise ExportConfigError(f"{label} is unexpectedly large")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
@@ -423,10 +430,34 @@ class ExportCacheManager:
         generation: tuple[int, str] | None,
     ) -> CachedExportSnapshot:
         validated = validate_snapshot_file(staged_path, max_bytes=MAX_SNAPSHOT_BYTES)
-        sha256_hex, size_bytes = _hash_file_sha256(staged_path)
+        validated_host_id = str(validated["host_id"])
+        validated_display_name = str(validated["display_name"])
+        validated_event_count = int(validated["event_count"])
+        validated_last_indexed = (
+            str(validated["source_last_indexed_at"]) if validated["source_last_indexed_at"] else None
+        )
+        validated_app_version = str(validated.get("app_version") or APP_VERSION)
 
         with self._state_lock:
             prev = self._current
+        if (
+            prev is not None
+            and prev.snapshot_path.is_file()
+            and generation is not None
+            and prev.unibase_generation == generation
+            and prev.host_id == validated_host_id
+            and prev.display_name == validated_display_name
+            and prev.event_count == validated_event_count
+            and prev.app_version == validated_app_version
+        ):
+            with contextlib.suppress(OSError):
+                staged_path.unlink()
+            with self._state_lock:
+                self._last_error = None
+            return prev
+
+        sha256_hex, size_bytes = _hash_file_sha256(staged_path)
+
         if prev is not None and prev.sha256 == sha256_hex and prev.snapshot_path.is_file():
             with contextlib.suppress(OSError):
                 staged_path.unlink()
@@ -694,6 +725,10 @@ class _HeaderLimitExceeded(Exception):
     """Raised during streaming header parsing when header count or bytes exceed limits."""
 
 
+class _MalformedHeaders(Exception):
+    """Raised when request line or headers are incomplete or syntactically invalid."""
+
+
 class ExportHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -709,6 +744,9 @@ class ExportHTTPServer(ThreadingHTTPServer):
         max_connections: int | None = None,
         is_ipv6: bool = False,
         tls_context: ssl.SSLContext | None = None,
+        header_timeout: float = REQUEST_HEADER_DEADLINE_SECONDS,
+        tls_handshake_timeout: float = TLS_HANDSHAKE_TIMEOUT,
+        write_timeout: float = RESPONSE_WRITE_DEADLINE_SECONDS,
     ) -> None:
         self.address_family = socket.AF_INET6 if is_ipv6 else socket.AF_INET
         self.cache_manager = cache_manager
@@ -720,6 +758,9 @@ class ExportHTTPServer(ThreadingHTTPServer):
         self.auth_tracker = _AuthFailureTracker()
         # Keep TLS handshake off the accept thread; perform wrap_socket per worker with a timeout.
         self.tls_context = tls_context
+        self.header_timeout = max(0.05, float(header_timeout))
+        self.tls_handshake_timeout = max(0.05, float(tls_handshake_timeout))
+        self.write_timeout = max(0.1, float(write_timeout))
         super().__init__(server_address, handler_class)
 
     def process_request(self, request, client_address) -> None:
@@ -735,12 +776,13 @@ class ExportHTTPServer(ThreadingHTTPServer):
     def process_request_thread(self, request, client_address) -> None:
         wrapped = request
         try:
-            wrapped.settimeout(CLIENT_SOCKET_TIMEOUT)
+            wrapped.settimeout(self.tls_handshake_timeout if self.tls_context is not None else CLIENT_SOCKET_TIMEOUT)
             if self.tls_context is not None:
                 try:
                     wrapped = self.tls_context.wrap_socket(wrapped, server_side=True)
                 except (ssl.SSLError, TimeoutError, OSError):
                     return
+            wrapped.settimeout(CLIENT_SOCKET_TIMEOUT)
             self.finish_request(wrapped, client_address)
         except Exception:
             self.handle_error(wrapped, client_address)
@@ -757,38 +799,103 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
     def setup(self) -> None:
         super().setup()
         self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+        self._read_buf = bytearray()
 
-    def _read_bounded_headers(self) -> email.message.Message:
+    def _read_line_with_deadline(self, max_bytes: int, deadline: float) -> bytes:
+        """Read up to a newline or max_bytes while enforcing an absolute wall-clock deadline."""
+        while True:
+            nl = self._read_buf.find(b"\n")
+            if nl != -1:
+                end = nl + 1
+                if end > max_bytes:
+                    line = bytes(self._read_buf[:max_bytes])
+                    del self._read_buf[:max_bytes]
+                    return line
+                line = bytes(self._read_buf[:end])
+                del self._read_buf[:end]
+                return line
+            if len(self._read_buf) >= max_bytes:
+                line = bytes(self._read_buf[:max_bytes])
+                del self._read_buf[:max_bytes]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Request header deadline exceeded")
+            self.connection.settimeout(min(CLIENT_SOCKET_TIMEOUT, max(0.001, remaining)))
+            read_size = min(4096, max(1, max_bytes - len(self._read_buf) + 64))
+            chunk = self.connection.recv(read_size)
+            if not chunk:
+                line = bytes(self._read_buf)
+                self._read_buf.clear()
+                return line
+            self._read_buf.extend(chunk)
+
+    def _read_bounded_headers(self, deadline: float) -> email.message.Message:
         raw_lines: list[bytes] = []
         total_bytes = 0
         header_count = 0
+        found_terminator = False
         while True:
             remaining = (MAX_REQUEST_HEADERS_BYTES - total_bytes) + 2
             if remaining <= 0:
                 raise _HeaderLimitExceeded("Request headers too large")
-            line = self.rfile.readline(remaining)
+            line = self._read_line_with_deadline(remaining, deadline)
             if not line:
                 break
             total_bytes += len(line)
             if total_bytes > MAX_REQUEST_HEADERS_BYTES:
                 raise _HeaderLimitExceeded("Request headers too large")
+            if not line.endswith(b"\n"):
+                raise _MalformedHeaders("Incomplete request headers")
             if line in (b"\r\n", b"\n"):
+                found_terminator = True
                 break
+            stripped = line[:-2] if line.endswith(b"\r\n") else line[:-1]
+            if b"\r" in stripped or b"\x00" in stripped:
+                raise _MalformedHeaders("Malformed request header")
+            if not stripped or stripped[0:1] in (b" ", b"\t"):
+                raise _MalformedHeaders("Malformed request header")
+            colon_idx = stripped.find(b":")
+            if colon_idx <= 0:
+                raise _MalformedHeaders("Malformed request header")
+            header_name = stripped[:colon_idx]
+            header_val = stripped[colon_idx + 1:]
+            if not HEADER_NAME_RE.match(header_name):
+                raise _MalformedHeaders("Invalid request header name")
+            if any((b < 0x20 and b != 0x09) or b == 0x7F for b in header_val):
+                raise _MalformedHeaders("Invalid request header value")
             header_count += 1
             if header_count > MAX_REQUEST_HEADERS:
                 raise _HeaderLimitExceeded("Too many request headers")
             raw_lines.append(line)
+        if not found_terminator:
+            raise _MalformedHeaders("Incomplete request headers")
         header_blob = b"".join(raw_lines).decode("iso-8859-1")
-        return email.parser.Parser(_class=self.MessageClass).parsestr(header_blob)
+        parsed = email.parser.Parser(_class=self.MessageClass).parsestr(header_blob)
+        if getattr(parsed, "defects", None):
+            raise _MalformedHeaders("Malformed request headers")
+        return parsed
 
-    def parse_request(self) -> bool:
+    def parse_request(self, header_deadline: float | None = None) -> bool:
         self.command = None  # type: ignore[assignment]
         self.request_version = version = self.default_request_version
         self.close_connection = True
-        requestline = str(self.raw_requestline, "iso-8859-1").rstrip("\r\n")
+        if not self.raw_requestline.endswith(b"\n"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Incomplete request line"})
+            return False
+        raw_stripped = (
+            self.raw_requestline[:-2]
+            if self.raw_requestline.endswith(b"\r\n")
+            else self.raw_requestline[:-1]
+        )
+        if b"\r" in raw_stripped or b"\x00" in raw_stripped:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Malformed request line"})
+            return False
+        requestline = str(raw_stripped, "iso-8859-1")
         self.requestline = requestline
         words = requestline.split()
         if len(words) == 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty request line"})
             return False
         if len(words) >= 3:
             version = words[-1]
@@ -805,8 +912,6 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, IndexError):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad request version"})
                 return False
-            if version_tuple >= (1, 1):
-                self.close_connection = False
             if version_tuple >= (2, 0):
                 self._send_json(HTTPStatus.HTTP_VERSION_NOT_SUPPORTED, {"error": "Unsupported HTTP version"})
                 return False
@@ -821,22 +926,31 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.REQUEST_URI_TOO_LONG, {"error": "Request URI too long"})
             return False
 
+        server: ExportHTTPServer = self.server  # type: ignore[assignment]
+        deadline = (
+            header_deadline
+            if header_deadline is not None
+            else (time.monotonic() + server.header_timeout)
+        )
         try:
-            self.headers = self._read_bounded_headers()
+            self.headers = self._read_bounded_headers(deadline)
         except _HeaderLimitExceeded as exc:
             self._send_json(HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE, {"error": str(exc)})
             return False
+        except _MalformedHeaders as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return False
 
-        conntype = (self.headers.get("Connection") or "").lower()
-        if conntype == "close":
-            self.close_connection = True
-        elif conntype == "keep-alive" and self.protocol_version >= "HTTP/1.1":
-            self.close_connection = False
+        # Close every connection after a single export response so keep-alive clients
+        # cannot pin bounded connection worker slots indefinitely.
+        self.close_connection = True
         return True
 
     def handle_one_request(self) -> None:
+        server: ExportHTTPServer = self.server  # type: ignore[assignment]
+        header_deadline = time.monotonic() + server.header_timeout
         try:
-            self.raw_requestline = self.rfile.readline(MAX_REQUEST_LINE_BYTES + 2)
+            self.raw_requestline = self._read_line_with_deadline(MAX_REQUEST_LINE_BYTES + 2, header_deadline)
             if len(self.raw_requestline) > MAX_REQUEST_LINE_BYTES:
                 self.requestline = ""
                 self.request_version = ""
@@ -847,9 +961,10 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             if not self.raw_requestline:
                 self.close_connection = True
                 return
-            if not self.parse_request():
+            if not self.parse_request(header_deadline=header_deadline):
                 self.close_connection = True
                 return
+            self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
             if self.command == "GET":
                 self.do_GET()
             elif self.command == "HEAD":
@@ -869,19 +984,22 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
         payload: dict[str, object],
         *,
         extra_headers: dict[str, str] | None = None,
-        head_only: bool = False,
+        head_only: bool | None = None,
     ) -> None:
+        suppress_body = bool(head_only) or (getattr(self, "command", None) == "HEAD")
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for key, value in extra_headers.items():
                 self.send_header(key, value)
         self.end_headers()
-        if not head_only:
+        if not suppress_body:
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                 self.wfile.write(body)
 
@@ -975,7 +1093,7 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        etag = f'"{snapshot.sha256}"'
+        etag = f'W/"{snapshot.sha256}"'
         if path == "/api/export/meta":
             self._send_json(
                 HTTPStatus.OK,
@@ -991,11 +1109,13 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
             return
 
         if _etag_matches(self.headers.get("If-None-Match"), snapshot.sha256):
+            self.close_connection = True
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", etag)
             self.send_header("X-MeterMesh-SHA256", snapshot.sha256)
             self.send_header("X-MeterMesh-Host-Id", snapshot.host_id)
             self.send_header("X-MeterMesh-Format", str(SNAPSHOT_FORMAT_VERSION))
+            self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Vary", "Accept-Encoding")
             self.end_headers()
@@ -1031,9 +1151,11 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
 
             with os.fdopen(fd, "rb") as reader:
                 file_size = os.fstat(reader.fileno()).st_size
+                self.close_connection = True
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/vnd.metermesh.snapshot+sqlite3")
                 self.send_header("Content-Length", str(file_size))
+                self.send_header("Connection", "close")
                 self.send_header("ETag", etag)
                 self.send_header("X-MeterMesh-SHA256", snapshot.sha256)
                 self.send_header("X-MeterMesh-Host-Id", snapshot.host_id)
@@ -1045,13 +1167,18 @@ class ExportRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Encoding", "gzip")
                 self.end_headers()
                 if not head_only:
+                    write_deadline = time.monotonic() + server.write_timeout
                     while True:
+                        remaining = write_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.connection.settimeout(min(CLIENT_SOCKET_TIMEOUT, max(0.001, remaining)))
                         chunk = reader.read(STREAM_CHUNK_BYTES)
                         if not chunk:
                             break
                         try:
                             self.wfile.write(chunk)
-                        except (BrokenPipeError, ConnectionResetError, OSError):
+                        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
                             break
         finally:
             server.download_semaphore.release()

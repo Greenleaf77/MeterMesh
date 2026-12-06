@@ -396,7 +396,7 @@ For headless Docker hosts using `METERMESH_EXPORT_REFRESH_INTERVAL`, also uncomm
 }
 ```
 
-- Non-loopback `http://` URLs are strictly rejected; only `https://` (with TLS verification) or literal loopback `http://127.0.0.1` / `http://[::1]` (for `ssh -L` tunnels) are permitted.
+- Non-loopback `http://` URLs are strictly rejected; only `https://` (with TLS verification) or literal loopback `http://127.0.0.1` / `http://[::1]` (for `ssh -L` tunnels, requiring explicit `"allow_insecure_loopback": true` on the peer entry) are permitted.
 - Downloads never follow 3xx redirects, stream through a strict uncompressed byte cap, verify `host_meta.host_id == peer.host_id`, and publish through the same immutable validation cache as offline snapshots (preserving the last valid cached version on any error).
 - Clicking **Refresh** triggers asynchronous peer pulls in parallel with local sync; `/api/unibase/status` exposes in-flight `peer_sync` state so the UI updates automatically as peers finish (`304 Not Modified` updates `last_success_at`).
 

@@ -60,6 +60,7 @@ from unibase import safe_display_label, sanitize_error, utc_now
 
 PEERS_CONFIG_VERSION = 1
 MAX_PEERS_CONFIG_BYTES = 256 * 1024
+MAX_CA_CERT_BYTES = 1024 * 1024
 MAX_CONFIGURED_PEERS = 32
 MIN_POLL_INTERVAL_SECONDS = 30.0
 DEFAULT_POLL_INTERVAL_SECONDS = 300.0
@@ -83,7 +84,7 @@ class PeerConfigError(ValueError):
 class PeerEndpointConfig:
     host_id: str
     display_name: str
-    scheme: str  # "https" or "http" (loopback IP only)
+    scheme: str  # "https" or "http" (loopback IP only with allow_insecure_loopback=True)
     connect_host: str
     port: int
     token_file: Path | None
@@ -91,6 +92,19 @@ class PeerEndpointConfig:
     ca_cert: Path | None
     poll_interval_seconds: float
     enabled: bool = True
+    allow_insecure_loopback: bool = False
+
+    def endpoint_identity(self) -> tuple[object, ...]:
+        """Identity tuple for detecting endpoint/credential changes across hot reloads."""
+        return (
+            self.scheme,
+            self.connect_host,
+            self.port,
+            self.token_file,
+            self.token_env,
+            self.ca_cert,
+            self.allow_insecure_loopback,
+        )
 
 
 @dataclasses.dataclass
@@ -142,7 +156,11 @@ ALLOWED_PLAINTEXT_LOOPBACKS = frozenset({
 })
 
 
-def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
+def _validate_peer_url(
+    raw_url: object,
+    *,
+    allow_insecure_loopback: bool = False,
+) -> tuple[str, str, int]:
     """Validate a peer base URL against MeterMesh's strict TLS/loopback policy.
 
     Returns (scheme, hostname, port).
@@ -177,8 +195,8 @@ def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
         raise PeerConfigError("Peer url port is out of range")
 
     if scheme == "http":
-        # Strictly allow only canonical loopback IPs (127.0.0.1 / ::1) to avoid
-        # plaintext over non-loopback networks and DNS-rebinding edge cases.
+        # Strictly allow only canonical loopback IPs (127.0.0.1 / ::1) AND require explicit
+        # opt-in via allow_insecure_loopback: true to avoid accidental plaintext traffic.
         try:
             addr = ipaddress.ip_address(hostname)
         except ValueError as exc:
@@ -189,6 +207,10 @@ def _validate_peer_url(raw_url: object) -> tuple[str, str, int]:
             raise PeerConfigError(
                 "Plaintext http:// peers are forbidden except on 127.0.0.1 or [::1]; use https:// or ssh -L"
             )
+        if not allow_insecure_loopback:
+            raise PeerConfigError(
+                "Plaintext http:// loopback peers require explicit allow_insecure_loopback: true"
+            )
         hostname = str(addr)
     return scheme, hostname, resolved_port
 
@@ -198,7 +220,7 @@ def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
     expanded, ok = _safe_expand_path(path)
     if not ok:
         raise PeerConfigError(f"{label} path could not be expanded")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(expanded, flags)
     except OSError as exc:
@@ -208,8 +230,11 @@ def _read_owner_only_file(path: Path, *, max_bytes: int, label: str) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise PeerConfigError(f"{label} must be a regular non-symlink file")
-        if os.name == "posix" and stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
-            raise PeerConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
+        if os.name == "posix":
+            if stat.S_IMODE(st.st_mode) not in {0o400, 0o600}:
+                raise PeerConfigError(f"{label} must have exact owner-only permissions (0600 or 0400)")
+            if st.st_uid != os.geteuid():
+                raise PeerConfigError(f"{label} must be owned by the current user")
         if st.st_size > max_bytes:
             raise PeerConfigError(f"{label} exceeds maximum allowed size")
         with os.fdopen(fd, "rb") as handle:
@@ -409,8 +434,33 @@ def load_peers_config(
                 continue
             token_env = raw_token_env.strip()
 
+        raw_allow_loopback = entry.get("allow_insecure_loopback", False)
+        if not isinstance(raw_allow_loopback, bool):
+            issues.append({
+                "kind": "peers_config_error",
+                "host_id": host_id,
+                "label": display_name,
+                "severity": "bad",
+                "message": "Peer allow_insecure_loopback must be a boolean",
+            })
+            continue
+
+        raw_enabled = entry.get("enabled", True)
+        if not isinstance(raw_enabled, bool):
+            issues.append({
+                "kind": "peers_config_error",
+                "host_id": host_id,
+                "label": display_name,
+                "severity": "bad",
+                "message": "Peer enabled must be a boolean",
+            })
+            continue
+
         try:
-            scheme, connect_host, port = _validate_peer_url(entry.get("url"))
+            scheme, connect_host, port = _validate_peer_url(
+                entry.get("url"),
+                allow_insecure_loopback=raw_allow_loopback,
+            )
         except PeerConfigError as exc:
             issues.append({
                 "kind": "peers_config_error",
@@ -460,7 +510,6 @@ def load_peers_config(
         else:
             poll_interval = min(MAX_POLL_INTERVAL_SECONDS, max(MIN_POLL_INTERVAL_SECONDS, float(raw_interval)))
 
-        enabled = bool(entry.get("enabled", True))
         seen_ids.add(host_id)
         peers.append(
             PeerEndpointConfig(
@@ -473,7 +522,8 @@ def load_peers_config(
                 token_env=token_env,
                 ca_cert=ca_cert,
                 poll_interval_seconds=poll_interval,
-                enabled=enabled,
+                enabled=raw_enabled,
+                allow_insecure_loopback=raw_allow_loopback,
             )
         )
 
@@ -481,22 +531,34 @@ def load_peers_config(
 
 
 def _build_client_ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
-    cafile: str | None = None
+    cadata: str | None = None
     if ca_cert is not None:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = -1
         try:
             fd = os.open(ca_cert, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PeerConfigError("Peer ca_cert must be a regular non-symlink file")
+            if st.st_size > MAX_CA_CERT_BYTES:
+                raise PeerConfigError("Peer ca_cert exceeds maximum allowed size")
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw = handle.read(MAX_CA_CERT_BYTES + 1)
+            if len(raw) > MAX_CA_CERT_BYTES:
+                raise PeerConfigError("Peer ca_cert exceeds maximum allowed size")
             try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise PeerConfigError("Peer ca_cert must be a regular non-symlink file")
-            finally:
-                os.close(fd)
+                cadata = raw.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise PeerConfigError("Peer ca_cert must be ASCII PEM text") from exc
         except OSError as exc:
             raise PeerConfigError(f"Peer ca_cert could not be opened: {sanitize_error(exc)}") from exc
-        cafile = str(ca_cert)
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
-    context = ssl.create_default_context(cafile=cafile)
+    context = ssl.create_default_context(cadata=cadata)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = True
     context.verify_mode = ssl.CERT_REQUIRED
@@ -607,7 +669,7 @@ def pull_peer_snapshot(
     sent_etag: str | None = None
     if existing is not None and existing.sha256 and existing.transport == "http":
         sent_etag = existing.sha256
-        headers["If-None-Match"] = f'"{sent_etag}"'
+        headers["If-None-Match"] = f'W/"{sent_etag}"'
 
     effective_deadline = max(0.25, float(total_deadline))
     deadline_mono = time.monotonic() + effective_deadline
@@ -733,6 +795,27 @@ def pull_peer_snapshot(
                     status="error",
                     error_code="unexpected_not_modified",
                     error_message="Remote peer returned 304 Not Modified without a matching cached snapshot",
+                )
+            resp_etag_raw = (resp.getheader("ETag") or "").strip()
+            resp_etag_norm: str | None = None
+            if resp_etag_raw:
+                tag = resp_etag_raw
+                if tag.startswith("W/") or tag.startswith("w/"):
+                    tag = tag[2:].strip()
+                if len(tag) >= 2 and tag[0] == '"' and tag[-1] == '"':
+                    resp_etag_norm = tag[1:-1].strip().lower() or None
+            if resp_etag_norm != sent_etag.lower():
+                return PeerPullOutcome(
+                    status="error",
+                    error_code="etag_mismatch",
+                    error_message="Remote peer returned 304 Not Modified with a mismatched or missing ETag",
+                )
+            resp_sha = (resp.getheader("X-MeterMesh-SHA256") or "").strip().lower()
+            if resp_sha and resp_sha != sent_etag.lower():
+                return PeerPullOutcome(
+                    status="error",
+                    error_code="etag_mismatch",
+                    error_message="Remote peer returned 304 Not Modified with a mismatched snapshot digest",
                 )
             current_cached = read_cached_remote_host(unibase_path, peer.host_id)
             if (
@@ -1058,6 +1141,8 @@ class PeerSyncManager:
         self._reload_lock = threading.Lock()
         self._lock = threading.Lock()
         self._peers: dict[str, PeerEndpointConfig] = {}
+        self._peer_revisions: dict[str, int] = {}
+        self._next_peer_revision = 0
         self._states: dict[str, PeerRuntimeState] = {}
         self._config_issues: list[dict[str, object]] = []
         self._config_sig: tuple[bool, int, int, int, int, int, int, int] | None = None
@@ -1077,6 +1162,7 @@ class PeerSyncManager:
             if not self._peers_path_valid:
                 with _INBOX_LOCK, self._lock:
                     self._peers.clear()
+                    self._peer_revisions.clear()
                     self._states.clear()
                     self._initial_pull_done.clear()
                     self._configured = True
@@ -1112,6 +1198,7 @@ class PeerSyncManager:
                 with _INBOX_LOCK, self._lock:
                     self._config_sig = sig
                     self._peers.clear()
+                    self._peer_revisions.clear()
                     self._states.clear()
                     self._initial_pull_done.clear()
                     if self.explicit_peers_file:
@@ -1145,25 +1232,50 @@ class PeerSyncManager:
                 self._config_sig = sig
                 self._configured = True
                 self._config_issues = issues
+                old_peers = self._peers
                 new_peers = {peer.host_id: peer for peer in loaded_peers}
                 self._peers = new_peers
-                # Preserve runtime health for surviving peers and drop removed peers.
+                now_mono = time.monotonic()
+                # Drop removed peers.
                 for host_id in list(self._states):
                     if host_id not in new_peers:
                         self._states.pop(host_id, None)
+                        self._peer_revisions.pop(host_id, None)
                         self._initial_pull_done.discard(host_id)
+                        self._pending_rerun.discard(host_id)
                 for host_id, peer in new_peers.items():
+                    old_peer = old_peers.get(host_id)
                     existing_state = self._states.get(host_id)
-                    if existing_state is None:
+                    endpoint_changed = (
+                        old_peer is None
+                        or old_peer.endpoint_identity() != peer.endpoint_identity()
+                        or (not old_peer.enabled and peer.enabled)
+                    )
+                    if existing_state is None or endpoint_changed:
+                        self._next_peer_revision += 1
+                        self._peer_revisions[host_id] = self._next_peer_revision
+                        self._initial_pull_done.discard(host_id)
+                        in_flight_now = host_id in self._in_flight
                         self._states[host_id] = PeerRuntimeState(
                             host_id=host_id,
                             display_name=peer.display_name,
                             enabled=peer.enabled,
+                            syncing=in_flight_now and peer.enabled,
                             next_due_monotonic=0.0,
                         )
+                        if in_flight_now and peer.enabled:
+                            self._pending_rerun.add(host_id)
                     else:
+                        if old_peer != peer:
+                            self._next_peer_revision += 1
+                            self._peer_revisions[host_id] = self._next_peer_revision
                         existing_state.display_name = peer.display_name
                         existing_state.enabled = peer.enabled
+                        if peer.poll_interval_seconds < old_peer.poll_interval_seconds:
+                            existing_state.next_due_monotonic = min(
+                                existing_state.next_due_monotonic,
+                                now_mono + peer.poll_interval_seconds,
+                            )
                 return self._configured
 
     def is_peer_sync_pending(self, host_scope: str) -> bool:
@@ -1293,15 +1405,17 @@ class PeerSyncManager:
             while True:
                 with self._lock:
                     peer = self._peers.get(host_id)
+                    expected_rev = self._peer_revisions.get(host_id)
                     state = self._states.get(host_id)
                 if peer is None or not peer.enabled or is_host_ignored(self.unibase_path, host_id):
                     with self._lock:
-                        self._initial_pull_done.add(host_id)
+                        if self._peer_revisions.get(host_id) == expected_rev:
+                            self._initial_pull_done.add(host_id)
                     return
 
                 attempt_ts = utc_now()
                 with self._lock:
-                    if state is not None:
+                    if state is not None and self._peer_revisions.get(host_id) == expected_rev:
                         state.syncing = True
                         state.last_attempt_at = attempt_ts
 
@@ -1310,7 +1424,12 @@ class PeerSyncManager:
                 def _still_authoritative() -> bool:
                     with self._lock:
                         current_peer = self._peers.get(host_id)
-                        return current_peer is not None and current_peer.enabled and current_peer == expected_peer
+                        return (
+                            current_peer is not None
+                            and current_peer.enabled
+                            and current_peer == expected_peer
+                            and self._peer_revisions.get(host_id) == expected_rev
+                        )
 
                 try:
                     outcome = pull_peer_snapshot(
@@ -1331,30 +1450,42 @@ class PeerSyncManager:
                 now_mono = time.monotonic()
                 updated = False
                 with self._lock:
-                    self._initial_pull_done.add(host_id)
+                    current_peer = self._peers.get(host_id)
+                    current_rev = self._peer_revisions.get(host_id)
+                    same_config = (
+                        current_peer is not None
+                        and current_peer.enabled
+                        and current_peer == expected_peer
+                        and current_rev == expected_rev
+                    )
                     state = self._states.get(host_id)
-                    if state is not None:
-                        if outcome.status in {"updated", "not_modified"}:
-                            state.last_success_at = utc_now()
-                            state.last_error_code = None
-                            state.last_error_message = None
-                            state.consecutive_failures = 0
-                            state.next_due_monotonic = now_mono + peer.poll_interval_seconds
-                            updated = outcome.status == "updated"
-                        elif outcome.status == "skipped_ignored":
-                            state.last_error_code = None
-                            state.last_error_message = None
-                            state.consecutive_failures = 0
-                            state.next_due_monotonic = now_mono + peer.poll_interval_seconds
-                        else:
-                            state.consecutive_failures += 1
-                            state.last_error_code = outcome.error_code or "pull_failed"
-                            state.last_error_message = outcome.error_message or "Remote peer sync failed"
-                            backoff = min(
-                                BACKOFF_MAX_SECONDS,
-                                BACKOFF_BASE_SECONDS * (2 ** (state.consecutive_failures - 1)),
-                            )
-                            state.next_due_monotonic = now_mono + max(backoff, min(peer.poll_interval_seconds, BACKOFF_MAX_SECONDS))
+                    if same_config:
+                        self._initial_pull_done.add(host_id)
+                        if state is not None:
+                            if outcome.status in {"updated", "not_modified"}:
+                                state.last_success_at = utc_now()
+                                state.last_error_code = None
+                                state.last_error_message = None
+                                state.consecutive_failures = 0
+                                state.next_due_monotonic = now_mono + peer.poll_interval_seconds
+                                updated = outcome.status == "updated"
+                            elif outcome.status == "skipped_ignored":
+                                state.last_error_code = None
+                                state.last_error_message = None
+                                state.consecutive_failures = 0
+                                state.next_due_monotonic = now_mono + peer.poll_interval_seconds
+                            else:
+                                state.consecutive_failures += 1
+                                state.last_error_code = outcome.error_code or "pull_failed"
+                                state.last_error_message = outcome.error_message or "Remote peer sync failed"
+                                backoff = min(
+                                    BACKOFF_MAX_SECONDS,
+                                    BACKOFF_BASE_SECONDS * (2 ** (state.consecutive_failures - 1)),
+                                )
+                                state.next_due_monotonic = now_mono + max(backoff, min(peer.poll_interval_seconds, BACKOFF_MAX_SECONDS))
+                    elif current_peer is not None and current_peer.enabled:
+                        # Config changed while this pull was in flight; discard stale outcome and pull new endpoint.
+                        self._pending_rerun.add(host_id)
 
                     should_rerun = host_id in self._pending_rerun
                     if should_rerun:
