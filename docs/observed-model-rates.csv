@@ -1,17 +1,17 @@
-model,source,input_usd_per_million,cache_read_usd_per_million,cache_write_usd_per_million,output_usd_per_million
-gpt-5.5,bundled fallback,5,0.5,5,30
-gpt-5.5,LiteLLM,5,0.5,5,30
-gpt-5.6-luna,LiteLLM,0.2,0.02,0.25,1.2
-gpt-5.6-sol,bundled fallback,5,0.5,6.25,30
-gpt-5.6-sol,LiteLLM,5,0.5,6.25,30
-gpt-5.6-sol,LiteLLM,4,0.4,5,20
-gpt-5.6-terra,legacy derived estimate,3.125,0.3125,3.90625,18.75
-gpt-5.6-terra,bundled fallback,2.5,0.25,3.125,15
-gpt-5.6-terra,LiteLLM,2,0.2,2.5,12
-gpt-6-astra,LiteLLM,10,1,12.5,50
-gpt-6-luna,LiteLLM,0.1,0.01,0.125,0.5
-gpt-6-sol,LiteLLM,2,0.2,2.5,10
-gpt-6.1-sol,LiteLLM,2,0.1,2.5,10
-gpt-6.1-terra,LiteLLM,1,0.05,1.25,5
-gpt-6.2-astra,LiteLLM,8,0.4,10,40
-gpt-6.2-sol,LiteLLM,2,0.1,2.5,10
+model,source,basis,first_seen_at,last_confirmed_at,obsolete_at,input_usd_per_million,cache_read_usd_per_million,cache_write_usd_per_million,output_usd_per_million,cache_write_1h_usd_per_million
+gpt-5.5,bundled fallback,legacy_priced_at,2026-08-13T18:22:05.987526+00:00,,,5,0.5,5,30,
+gpt-5.5,LiteLLM live,observed,2026-09-09T07:26:23.296067+00:00,2026-11-26T21:26:27.428267+00:00,,5,0.5,5,30,
+gpt-5.6-luna,LiteLLM live,legacy_priced_at,2026-08-13T11:50:02.441372+00:00,2026-11-26T21:26:27.428267+00:00,,0.2,0.02,0.25,1.2,
+gpt-5.6-sol,LiteLLM live,legacy_priced_at,2026-08-13T11:50:02.441372+00:00,2026-08-22T22:23:07.194462+00:00,2026-08-22T22:38:36.872760+00:00,5,0.5,6.25,30,
+gpt-5.6-sol,bundled fallback,legacy_priced_at,2026-08-13T18:22:05.987526+00:00,,,5,0.5,6.25,30,
+gpt-5.6-sol,LiteLLM live,legacy_priced_at,2026-08-22T22:38:36.872760+00:00,2026-11-26T21:26:27.428267+00:00,,4,0.4,5,20,
+gpt-5.6-terra,OpenAI API changelog 2026-07-30,legacy_priced_at,2026-08-13T18:22:05.987526+00:00,,,3.125,0.3125,3.90625,18.75,
+gpt-5.6-terra,bundled fallback,legacy_priced_at,2026-08-13T18:22:05.987526+00:00,,,2.5,0.25,3.125,15,
+gpt-5.6-terra,LiteLLM live,observed,2026-09-09T07:26:23.296067+00:00,2026-11-26T21:26:27.428267+00:00,,2,0.2,2.5,12,
+gpt-6-astra,LiteLLM live,legacy_priced_at,2026-09-07T07:55:57.388145+00:00,2026-11-26T21:26:27.428267+00:00,,10,1,12.5,50,
+gpt-6-luna,LiteLLM live,observed,2026-09-22T19:11:30.455423+00:00,2026-11-26T21:26:27.428267+00:00,,0.1,0.01,0.125,0.5,
+gpt-6-sol,LiteLLM live,observed,2026-09-22T19:11:30.455423+00:00,2026-11-26T21:26:27.428267+00:00,,2,0.2,2.5,10,
+gpt-6.1-sol,LiteLLM live,observed,2026-09-29T18:23:26.228386+00:00,2026-11-26T21:26:27.428267+00:00,,2,0.1,2.5,10,
+gpt-6.1-terra,LiteLLM live,observed,2026-10-27T05:54:05.073302+00:00,2026-11-26T21:26:27.428267+00:00,,1,0.05,1.25,5,
+gpt-6.2-astra,LiteLLM live,observed,2026-11-18T14:14:16.649891+00:00,2026-12-08T07:08:42.919657+00:00,,8,0.4,10,40,
+gpt-6.2-sol,LiteLLM live,observed,2026-11-17T19:09:19.256286+00:00,2026-12-08T06:53:40.029446+00:00,,2,0.1,2.5,10,

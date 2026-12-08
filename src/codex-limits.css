@@ -1,0 +1,32 @@
+codex-limits-card { display: block; min-width: 0; }
+.cq-card { color: var(--chalk); font-variant-numeric: tabular-nums; }
+.cq-header { flex-wrap: wrap; gap: .45rem 1rem; }
+.cq-status { display: flex; flex-wrap: wrap; gap: .45rem 1rem; font-size: .75rem; color: var(--ash-light); }
+.cq-status b { font-weight: 600; color: var(--cyan); }
+.cq-windows, .cq-plots { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 15rem),1fr)); gap: .75rem 1.5rem; padding: 1rem; }
+.cq-window, .cq-trace { min-width: 0; }
+.cq-window-head, .cq-detail, .cq-changes li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; }
+.cq-window-head { align-items: baseline; }
+.cq-window h3 { font-size: .95rem; margin: 0; font-weight: 600; }
+.cq-window-head strong { color: var(--cyan); font-size: 1.08rem; }
+.cq-window progress { width: 100%; height: .42rem; margin: .55rem 0; accent-color: var(--cyan); display: block; }
+.cq-detail { color: var(--ash-light); font-size: .77rem; line-height: 1.65; }
+.cq-detail strong { color: var(--chalk); font-weight: 500; }
+.cq-history { border-top: 1px solid var(--line-soft); padding: .65rem 1rem; }
+.cq-history summary { cursor: pointer; font-size: .82rem; width: fit-content; }
+.cq-history summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+.cq-plots { padding: .8rem 0 .25rem; }
+.cq-trace { color: var(--ash-light); font-size: .75rem; }
+.cq-trace svg { width: 100%; height: 3rem; display: block; margin-top: .35rem; background: var(--surface-inset); }
+.cq-trace polyline { fill: none; stroke: var(--cyan); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.cq-trace circle { fill: var(--cyan); }
+.cq-card p, .cq-error, .cq-changes { color: var(--ash-light); font-size: .78rem; }
+.cq-card > p { margin: .75rem 1rem; }
+.cq-card .cq-warning { color: var(--amber); }
+.cq-changes { max-height: 10rem; overflow: auto; padding: 0; margin: .5rem 0 0; }
+.cq-changes li { padding: .35rem 0; border-top: 1px solid var(--line-soft); }
+.cq-history select { margin: .75rem 0 0; background: var(--surface-2); color: var(--chalk); border: 1px solid var(--line); padding: .3rem .6rem; border-radius: .45rem; }
+.cq-intervals { overflow: auto; margin: .65rem 0; }
+.cq-intervals table { width: 100%; font-size: .75rem; border-collapse: collapse; }
+.cq-intervals caption { text-align: left; color: var(--ash-light); padding: .25rem 0; }
+.cq-intervals th, .cq-intervals td { text-align: left; padding: .35rem .7rem .35rem 0; border-top: 1px solid var(--line-soft); white-space: nowrap; }

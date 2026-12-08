@@ -6,7 +6,8 @@ dist
 .opencode
 .claude
 tests
-docs
+docs/**
+!docs/observed-model-rates.csv
 *.log
 .DS_Store
 .env

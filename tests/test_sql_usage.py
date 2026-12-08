@@ -81,6 +81,21 @@ class SqlUsageTests(unittest.TestCase):
             "cost_kind": cost_kind,
         }, 1)
 
+    def test_dated_catalog_prices_use_only_observations_available_at_request_time(self):
+        from catalog_history import observe_catalog
+        from usage_history import freeze_estimates
+        for day in (10, 12, 14):
+            self.add_event("codex", str(day), "s", f"2026-07-{day}T08:00:00Z", "example", input_tokens=100)
+        self.add_event("codex", "unquoted", "s", "2026-07-14T09:00:00Z", "example", cache_read=5)
+        self.db.rebuild_active_events()
+        with self.db.source_transaction(), self.db.connect() as conn:
+            for day, rate in ((11, .01), (13, .02)):
+                observe_catalog(conn, {"source": "LiteLLM live", "observed_at": f"2026-07-{day}T09:00:00Z",
+                                       "models": {"example": {"input_cost_per_token": rate}}})
+            freeze_estimates(conn, lambda model: (.99,) * 5, lambda model: "current", use_price_history=True)
+            amounts = dict(conn.execute("select event_key,cost_usd from active_events"))
+            self.assertEqual(amounts, {"10": None, "12": 1.0, "14": 2.0, "unquoted": None})
+
     def test_frozen_estimates_survive_catalog_changes_and_rebuild(self):
         from usage_history import freeze_estimates
         self.add_event("codex", "a", "s", "2026-07-14T12:15:00Z", "example", input_tokens=100)

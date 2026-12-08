@@ -17,7 +17,7 @@ from typing import Iterable, Iterator
 
 from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode", "cliproxy")
 CLIPROXY_SESSION_IDLE_GAP_SECONDS = 600
@@ -236,6 +236,20 @@ create table {table_name} (
 """
 
 
+# The archive owns only references to immutable, normalized variants, outside
+# the source_files cascade. A live occurrence always wins when it is available.
+CODEX_ARCHIVE_SCHEMA = """
+create table if not exists codex_archive (
+    event_key text primary key,
+    source_id text not null references sources(source_id) on delete cascade,
+    event_variant_id integer not null references event_variants(event_variant_id)
+) without rowid;
+create index if not exists archived_codex_variants on codex_archive(event_variant_id);
+create table if not exists codex_archive_progress (
+    source_id text primary key references sources(source_id) on delete cascade,
+    generation integer not null
+) without rowid;
+"""
 MIGRATION_1 = f"""
 create table app_settings (
     id integer primary key check (id = 1),
@@ -499,7 +513,7 @@ class Unibase:
                     raise RuntimeError(f"Unibase schema {version} is newer than supported schema {SCHEMA_VERSION}")
                 if version == 0:
                     try:
-                        conn.executescript("begin immediate;\n" + MIGRATION_1 + USAGE_HISTORY_SCHEMA)
+                        conn.executescript("begin immediate;\n" + MIGRATION_1 + USAGE_HISTORY_SCHEMA + CODEX_ARCHIVE_SCHEMA)
                         now = utc_now()
                         conn.execute(
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
@@ -739,6 +753,13 @@ class Unibase:
                     version = 15
                 if version == 15:
                     conn.executescript("begin immediate;\n" + USAGE_HISTORY_SCHEMA + "pragma user_version=16; commit;")
+                    version = 16
+                if version == 16:
+                    conn.executescript("begin immediate;\n" + CODEX_ARCHIVE_SCHEMA + "pragma user_version=17; commit;")
+                    version = 17
+                if version == 17:
+                    conn.executescript("begin immediate;\n" + USAGE_HISTORY_SCHEMA + "pragma user_version=18; commit;")
+
 
     @staticmethod
     def _rebuild_sources_schema(conn: sqlite3.Connection, version: int, schema: str) -> None:
@@ -1331,6 +1352,45 @@ class Unibase:
                 (sanitize_error(error), utc_now(), source_id),
             )
 
+    def save_codex_snapshot(self, source_id: str) -> None:
+        """Pin newly committed live events without retaining rollout contents."""
+        with self.connect() as conn:
+            generation = conn.execute("select generation from app_settings where id=1").fetchone()[0]
+            previous = conn.execute("select generation from codex_archive_progress where source_id=?", (source_id,)).fetchone()
+            if previous and previous[0] == generation:
+                return
+            conn.execute(
+                """insert into codex_archive(event_key, source_id, event_variant_id)
+                   select a.event_key, ?, a.event_variant_id from active_events a
+                   where a.provider='codex' and a.generation>? and exists (
+                       select 1 from event_occurrences e where e.source_id=? and e.event_variant_id=a.event_variant_id
+                   ) on conflict(event_key) do update set event_variant_id=excluded.event_variant_id
+                     where codex_archive.event_variant_id!=excluded.event_variant_id""",
+                (source_id, previous[0] if previous else -1, source_id))
+            conn.execute("""insert into codex_archive_progress values (?,?) on conflict(source_id)
+                            do update set generation=excluded.generation""", (source_id, generation))
+
+    @staticmethod
+    def _restore_archive_winners(conn, dirty) -> None:
+        # Some callers explicitly open an older, unmigrated database.
+        if not conn.execute("select 1 from sqlite_master where type='table' and name='codex_archive'").fetchone():
+            return
+        if not conn.execute("select 1 from codex_archive limit 1").fetchone():
+            return
+        fields = [r[1] for r in conn.execute("pragma table_info(event_variants)")]
+        conn.execute("create unique index temp.snapshot_winner_keys on active_event_winners(provider,event_key)")
+        selected = ("join dirty_event_keys d on d.provider='codex' and d.event_key=saved.event_key"
+                    if dirty is not None else "")
+        conn.execute(f"""
+            insert into active_event_winners({', '.join(fields)},variant_count,identity_conflict)
+            select {', '.join('v.'+field for field in fields)},1,0 from codex_archive saved
+            {selected}
+            join sources s on s.source_id=saved.source_id and s.enabled=1
+            join event_variants v on v.event_variant_id=saved.event_variant_id
+            where not exists (select 1 from active_event_winners live
+                              where live.provider='codex' and live.event_key=saved.event_key)
+        """)
+
     def rebuild_active_events(self, event_keys: Iterable[tuple[str, str]] | None = None) -> int:
         dirty = None if event_keys is None else set(event_keys)
         if dirty == set():
@@ -1394,6 +1454,7 @@ class Unibase:
                     select * from ranked_variants where variant_rank = 1
                     """
                 )
+                self._restore_archive_winners(conn, dirty)
                 if dirty is None:
                     conn.execute("delete from active_events")
                     conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
@@ -1543,10 +1604,18 @@ class Unibase:
                 conn.execute("begin immediate")
                 for table in (
                     "active_events", "diagnostic_events", "record_occurrences", "record_variants",
-                    "event_occurrences", "canonical_events", "event_variants", "logical_streams",
-                    "content_blobs", "source_files", "frozen_estimates", "estimate_tariffs", "quota_observations",
+                    "event_occurrences", "logical_streams", "content_blobs", "source_files",
+                    "codex_archive_progress",
                 ):
                     conn.execute(f"delete from {table}")
+                conn.execute("update canonical_events set selected_variant_id=null")
+                conn.execute("""delete from canonical_events where provider!='codex'
+                                or event_key not in (select event_key from codex_archive)""")
+                conn.execute("delete from event_variants where event_variant_id not in (select event_variant_id from codex_archive)")
+                conn.execute("""delete from frozen_estimates where not exists (
+                                select 1 from event_variants v where v.provider=frozen_estimates.provider
+                                and v.event_key=frozen_estimates.event_key and v.payload_hash=frozen_estimates.payload_hash)""")
+                conn.execute("delete from estimate_tariffs where id not in (select tariff_id from frozen_estimates)")
                 conn.execute("update sources set discovery_status = case when discovery_status = 'not_installed' then 'not_installed' else 'not_indexed' end, stale = 0, last_successful_generation = null, file_count = 0, event_count = 0, last_successful_scan = null, error = null")
                 conn.execute("update app_settings set generation = generation + 1, state = 'reset_empty', updated_at = ? where id = 1", (utc_now(),))
 

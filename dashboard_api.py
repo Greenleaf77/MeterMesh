@@ -73,6 +73,10 @@ from http_peer_sync import (
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
 from usage_history import freeze_estimates
+from database_snapshots import save_database_snapshot
+from account_limits import sample_account
+from quota_card import account_card
+from catalog_history import import_prices, observe_catalog
 from unibase import (
     OPERATION_LOCKS,
     PROVIDERS as SOURCE_PROVIDERS,
@@ -85,6 +89,7 @@ from unibase import (
     register_default_sources,
     resolve_unibase_path,
     sanitize_error,
+    stable_id,
 )
 from zcode_usage import PARSER_VERSION as ZCODE_PARSER_VERSION
 from zcode_usage import import_zcode_source, resolve_zcode_db
@@ -592,6 +597,7 @@ def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force
         }
 
         if source == "LiteLLM live" and error is None:
+            pricing["observed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
             if effective_cache_path is not None:
                 _write_pricing_disk_cache(effective_cache_path, pricing)
             ttl = PRICING_CACHE_SECONDS
@@ -3194,6 +3200,10 @@ def import_registered_source(
             return
         try:
             with database.source_transaction():
+                archive = (source["provider"] == "codex" and source["kind"] == "live"
+                           and parse_bool_flag(os.environ.get("METERMESH_LOCAL_CODEX_ARCHIVE")))
+                if archive:
+                    database.save_codex_snapshot(source["source_id"])
                 if source["provider"] == "codex":
                     state_path = codex_state_db if source["kind"] == "live" else None
                     import_codex_source(
@@ -3250,7 +3260,11 @@ def import_registered_source(
                             return "bundled fallback"
                         return pricing["source"]
                     with database.connect() as conn:
-                        freeze_estimates(conn, lambda model: model_token_rates_with_1h_cache(model, pricing), catalog_source)
+                        freeze_estimates(conn, lambda model: model_token_rates_with_1h_cache(model, pricing), catalog_source,
+                                         use_price_history=parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")),
+                                         resolve_key=lambda model: model_price_key(model, pricing["models"], folded_keys=pricing.get("model_price_keys")))
+                if archive:
+                    database.save_codex_snapshot(source["source_id"])
         except Exception as exc:
             database.mark_source_error(str(source["source_id"]), exc)
             raise
@@ -3434,6 +3448,16 @@ def refresh_enabled_sources(
                     raise OperationConflict("Unibase is empty; use Reset to rebuild it")
                 if database.active_operation():
                     raise OperationConflict("A Unibase operation is already running")
+                account = os.environ.get("METERMESH_CODEX_QUOTA_ACCOUNT", "").strip()
+                if account:
+                    sample_account(database, account)
+                if parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")):
+                    pricing = load_pricing(database.path.with_name("pricing-cache.json"))
+                    reference = Path(os.environ.get("METERMESH_PRICE_HISTORY_CSV") or
+                                     Path(__file__).with_name("docs") / "observed-model-rates.csv")
+                    with database.connect() as conn:
+                        import_prices(conn, reference)
+                        observe_catalog(conn, pricing)
                 discovery_started_at = time.perf_counter()
                 register_default_sources(
                     database,
@@ -3506,16 +3530,28 @@ def refresh_enabled_sources(
     )
     if errors:
         raise RuntimeError("; ".join(errors))
+    if parse_bool_flag(os.environ.get("METERMESH_DATABASE_SNAPSHOTS")):
+        with _advisory_unibase_write_lock(unibase_path, blocking=True):
+            if database.settings()["state"] != "reset_empty":
+                save_database_snapshot(database)
+    archive_enabled = parse_bool_flag(os.environ.get("METERMESH_LOCAL_CODEX_ARCHIVE"))
+    if archive_enabled and export_dir is None:
+        export_dir = unibase_path.parent / "snapshots"
     if export_dir is not None:
         try:
-            if Unibase(unibase_path, migrate=False).settings()["state"] != "reset_empty":
-                auto_export_local_snapshot(
-                    unibase_path,
-                    export_dir,
-                    host_id=host_id,
-                    display_name=host_name,
-                )
+            # Capture only after any older exporter has finished publishing.
+            lock = _advisory_unibase_write_lock(unibase_path, blocking=True) if archive_enabled else nullcontext()
+            with lock:
+                if Unibase(unibase_path, migrate=False).settings()["state"] != "reset_empty":
+                    auto_export_local_snapshot(
+                        unibase_path,
+                        export_dir,
+                        host_id=host_id,
+                        display_name=host_name,
+                    )
         except Exception as exc:  # noqa: BLE001
+            if archive_enabled:
+                raise
             print(
                 f"[MeterMesh timing] auto-export failed: {exc.__class__.__name__}: {sanitize_error(exc)}",
                 flush=True,
@@ -3811,6 +3847,10 @@ def reset_worker(
                     cliproxy_live_db=cliproxy_live_db,
                 )
                 main.update_operation(operation_id, state="running", current=index, total=total)
+            with staging.connect(readonly=True) as conn:
+                has_archive = conn.execute("select 1 from codex_archive limit 1").fetchone() is not None
+            if has_archive:
+                staging.rebuild_active_events()
             if not staging.integrity_check():
                 raise RuntimeError("Staging Unibase integrity check failed")
             generation = staging.settings()["generation"]
@@ -4308,6 +4348,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/limits":
                 self.serve_limits(parsed.query)
+                return
+            if parsed.path == "/api/limits/card":
+                if self.unibase_path is None:
+                    self.send_json(503, {"error": "Unibase is not configured."})
+                    return
+                account = os.environ.get("METERMESH_CODEX_QUOTA_ACCOUNT", "").strip()
+                scope = stable_id("quota-account", account) if account else None
+                try:
+                    days = int(parse_qs(parsed.query).get("days", ["7"])[0])
+                    with Unibase(self.unibase_path, migrate=False).connect(readonly=True) as conn:
+                        conn.execute("begin")
+                        payload = account_card(conn, scope, stable_id("quota-pool", "codex"), days=days)
+                except ValueError:
+                    self.send_json(400, {"error": "Select 7, 30 or 90 days."})
+                    return
+                self.send_json(200, payload)
+                return
+            if parsed.path == "/api/pricing/history":
+                self.serve_price_history(parsed.query)
                 return
             if parsed.path == "/api/unibase/status":
                 self.serve_unibase_status(parsed.query)
@@ -4859,7 +4918,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 """select scope,pool,observed_at,window_minutes,resets_at,used_percent
                    from quota_observations where observed_at < ? order by observed_at desc,
                    scope,pool,window_minutes,resets_at,used_percent limit ?""", (before, limit))]
-        self.send_json(200, {"observations": observations})
+            polls = [dict(row) for row in conn.execute(
+                "select * from quota_polls where observed_ms < ? order by observed_ms desc,scope limit ?", (before*1000,limit))]
+            windows = [dict(row) for row in conn.execute(
+                "select * from quota_poll_windows where observed_ms < ? order by observed_ms desc,scope,pool,slot limit ?", (before*1000,limit))]
+            drops = [dict(row) for row in conn.execute(
+                "select * from quota_usage_drops where observed_ms < ? order by observed_ms desc,scope,pool,slot limit ?", (before*1000,limit))]
+        self.send_json(200, {"observations": observations, "polls": polls, "windows": windows, "usage_drops": drops})
+
+    def serve_price_history(self, query_string):
+        if self.unibase_path is None:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        model = parse_qs(query_string).get("model", [""])[0]
+        if not model or len(model) > 256:
+            self.send_json(400, {"error": "A model is required."})
+            return
+        with Unibase(self.unibase_path, migrate=False).connect(readonly=True) as conn:
+            rows = [dict(row) for row in conn.execute("""select * from price_history where model=?
+                    order by first_seen_at,source,basis""", (model,))]
+        self.send_json(200, {"unit": "USD per token", "prices": rows})
 
     def refresh_pricing_request(self) -> None:
         try:
@@ -4870,6 +4948,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         pricing = load_pricing(force=True)
+        if self.unibase_path and parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")):
+            with Unibase(self.unibase_path).connect() as conn:
+                observe_catalog(conn, pricing)
         self.send_json(200, {
             "source": pricing["source"],
             "loaded_at": pricing["loaded_at"],

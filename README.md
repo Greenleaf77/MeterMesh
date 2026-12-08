@@ -402,6 +402,90 @@ For headless Docker hosts using `METERMESH_EXPORT_REFRESH_INTERVAL`, also uncomm
 
 Each host should index its own independent provider history; if two installations index the same copied provider files (or both local CLI logs and a shared CLIProxy instance proxying those same requests), federated totals will count overlapping turns twice.
 
+## Optional history and recovery
+
+### Model price history
+
+Set `METERMESH_PRICE_HISTORY=1` to collect dated USD-per-token rates during
+normal source refreshes. A successful LiteLLM response supplies the observation
+time. Repeated prices extend their last confirmation. A change starts a new
+interval, including when a model returns to an earlier price. Read the timeline
+with `GET /api/pricing/history?model=gpt-5.5`.
+
+MeterMesh also imports the [dated reference CSV](docs/observed-model-rates.csv).
+An operator can supply a file with the same columns through
+`METERMESH_PRICE_HISTORY_CSV`. CSV prices are in USD per million tokens.
+The dates record first observation, last confirmation and supersession where
+known. The basis distinguishes a catalog observation from a historical import
+timestamp. Source labels preserve fallback and published-changelog evidence.
+
+Set `METERMESH_FREEZE_ESTIMATES=1` to retain each calculated estimate and its
+unit rates. With price history enabled, MeterMesh looks up the last applicable
+live observation at the request time. For specified GPT-5.6 transitions it
+also has dated standard rates from the [OpenAI changelog](https://developers.openai.com/api/docs/changelog).
+Requests lacking applicable evidence stay eligible for a later historical
+import. The dashboard can still display a current-catalog estimate for a
+request with no saved amount. Source-provided amounts are preserved.
+
+### Codex limits, usage and resets
+
+When running alongside a signed-in Codex CLI, set
+`METERMESH_CODEX_QUOTA_ACCOUNT` to a stable local alias for that subscription.
+MeterMesh uses the existing refresh cycle to call the Codex app-server
+`account/rateLimits/read` RPC at most once per 15 minutes. It records
+successful and failed polls, utilization for each returned pool and window,
+the reported next reset time and the available reset-credit count when
+provided. Use a fresh alias when moving to another account. The standard
+container requires a separately configured signed-in Codex CLI for direct
+polling. The collector leaves credential handling to the CLI.
+
+`GET /api/limits?limit=200` exposes polls, sampled windows and observed
+decreases in utilization. Each decrease retains the two measurement times,
+both percentages and the reported reset deadlines. The actual change may
+have occurred anywhere between those observations. `before` is an exclusive
+Unix timestamp in seconds. The result limit ranges from 1 to 2000 per collection.
+Set `METERMESH_COLLECT_LIMITS=1` to include additional observations from local
+Codex rollout logs. Log measurements use their own source scope.
+
+The dashboard shows an inline Codex account limits card for the local host.
+It includes the observed used and remaining percentages, reported reset deadlines,
+reset credits and 7-, 30- and 90-day history. Spend pace is the change in percentage
+points per hour over the most recent contiguous measurements (up to an hour).
+A failed poll, a gap longer than 30 minutes or a window reset breaks the series.
+For the main Codex pool, local tokens per percentage point uses the last positive
+measured interval and counts cache-inclusive local Codex usage. The subscription
+may also be used on other devices. The card reads `GET /api/limits/card`.
+An expired window or failed latest sample shows the last reading without a current pace.
+
+### Full database snapshots
+
+Set `METERMESH_DATABASE_SNAPSHOTS=1` to save a consistent SQLite copy after
+the first successful refresh each UTC day. The two most recent dates are kept
+in the private `database-snapshots/` directory next to Unibase. A full snapshot
+includes settings, normalized requests, prices and limit history. The SQLite
+backup API includes committed WAL data. A new copy passes `quick_check` before
+atomic publication. For recovery, stop the instance and open a verified copy
+as its Unibase in a fresh private directory. Full database copies contain
+local source settings and should stay on trusted private storage.
+
+### Keep Codex statistics after deleting old rollouts
+
+Set `METERMESH_LOCAL_CODEX_ARCHIVE=1` before removing indexed Codex logs.
+During the existing refresh, MeterMesh pins the latest committed live variant for
+each live Codex event key and atomically exports a validated host snapshot to
+`snapshots/<host-id>.mm.sqlite` next to Unibase. Setting `--export-dir` selects
+a different snapshot directory. Wait for a successful refresh and a verified
+snapshot before removing the original files.
+
+When a file disappears, local reports, Wrapped and exports can read the pinned
+event. A returning live source with the same key takes precedence. The archive
+survives resync, a database rebuild and switching off further capture. The
+portable snapshot also opens as a remote host in a separate MeterMesh install.
+It contains normalized usage and cost amounts. Raw transcripts are unnecessary
+for viewing those statistics. Applying a later parser fix to a deleted rollout
+still requires its original input. Use `METERMESH_FREEZE_ESTIMATES` when you
+also need to keep the unit rates used on the originating host.
+
 ## API
 
 ```text
@@ -443,30 +527,3 @@ npm run check
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-### Historical estimates and Codex quota observations
-
-Set `METERMESH_FREEZE_ESTIMATES=1` to save a request's first estimated USD
-amount and the catalog source and per-token rates used to calculate it.
-The next source import also prices existing entries that lack an amount.
-The dashboard, request list, host snapshots and Wrapped respect stored
-estimated amounts. On the originating host, `frozen_estimates` links the event
-variant to its unit rates in `estimate_tariffs`. Host snapshot format v1
-carries the amount and its kind. Unknown models remain eligible for pricing
-when a rate becomes available. A database reset clears local price evidence.
-
-The [reference CSV](docs/observed-model-rates.csv) lists historical catalog
-observations in USD per million tokens, including an older derived estimate.
-It contains no account or request records. Observation alone does not establish
-a provider effective date. Dated standard Codex rates for the July and August
-2026 GPT-5.6 changes use the [OpenAI changelog](https://developers.openai.com/api/docs/changelog).
-
-Set `METERMESH_COLLECT_LIMITS=1` to collect primary and secondary Codex quota
-windows during the normal local rollout scan. The first enabled scan backfills
-available files. Check `GET /api/limits?limit=200` for timestamped observations,
-in descending time order. `before` is an exclusive Unix timestamp, and the
-maximum result size is 2000. Each observation contains an opaque source scope
-and pool, window duration in minutes, measured utilization and reset timestamp.
-One source may contain sessions from different accounts. Quota applies to an
-account and is sampled when Codex writes a measurement. Gaps have no inferred
-values. Collection uses local logs without credentials or an additional poller.

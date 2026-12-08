@@ -1,3 +1,4 @@
+import "./codex-limits.js";
 import "./styles.css";
 import { isWrappedAvailable, isWrappedSyncing, WRAPPED_YEAR } from "./wrapped/config.js";
 import { compactNumber, formatDuration } from "./format.js";
@@ -2853,6 +2854,7 @@ function render(data) {
       })}
     </div>
 
+    ${["all", "codex"].includes(provider) && ["all", "local"].includes(data.host || "local") ? "<codex-limits-card></codex-limits-card>" : ""}
     <section class="metric-group metric-token-group" aria-labelledby="token-usage-title" ${exportCardAttributes("token-usage", "Token usage")}>
       <div class="metric-group-heading">
         <div class="metric-group-title">
