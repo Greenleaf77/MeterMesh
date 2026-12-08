@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -18,6 +19,12 @@ class LocalCodexArchiveTests(unittest.TestCase):
         }):
             root = Path(tmp)
             db_path = root / "index" / "unibase.sqlite3"
+            db_path.parent.mkdir()
+            rates = {"input_cost_per_token": 2e-6, "cache_read_input_token_cost": 2e-7, "output_cost_per_token": 1e-5}
+            (db_path.parent / "pricing-cache.json").write_text(json.dumps({
+                "url": dashboard_api.PRICING_URL, "loaded_at": "2026-07-16T00:00:00Z",
+                "models": {model: rates for model in ("gpt-5.5", "gpt-6.2-sol")},
+            }))
             codex_root = root / ".codex"
             state = codex_root / "state_5.sqlite"
             write_state(state, [])

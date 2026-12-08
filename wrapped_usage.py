@@ -13,14 +13,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dashboard_api import (
     ACTIVITY_IDLE_TIMEOUT_SECONDS,
     PROVIDER_LABELS,
+    _event_tariff_lookup,
+    _historical_pricing_setting,
+    _stored_event_cost_sql,
+    _usage_pricing_day_sql,
     _usage_where,
+    load_monthly_pricing,
     load_pricing,
+    load_pricing_history_seed,
     model_token_rates_with_1h_cache,
     normalize_provider,
     resolve_timezone,
 )
 from host_snapshots import open_federated_connection
 from unibase import PROVIDERS, Unibase, load_non_working_weekdays
+from usage_history import token_cost_from_rates
 
 
 MONTHS = (
@@ -184,11 +191,6 @@ class DailyModel:
     output: int = 0
     reasoning: int = 0
     cost: float = 0
-    price_input: int = 0
-    price_read: int = 0
-    price_write: int = 0
-    price_write_1h: int = 0
-    price_output: int = 0
     sessions: set[Session] = field(default_factory=set)
 
 
@@ -344,7 +346,7 @@ def _twin(timezone: ZoneInfo, timestamp: int) -> tuple[dict | None, float]:
     }, offset
 
 
-def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
+def _scan(rows, timezone: ZoneInfo, start: int, end: int, resolve_tariff) -> tuple:
     sessions: dict[tuple[str, str, str], Session] = {}
     groups: dict[tuple[dt.date, str, str], DailyModel] = {}
     hour_counts = [0] * 24
@@ -357,7 +359,7 @@ def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
 
     # The cursor is ordered by (timestamp, host, id); all activity is the union of
     # 600-second trailing windows, including a request immediately before Jan 1.
-    for host, timestamp, provider, stream, model, fresh, read, write, write_1h, output, reasoning, cost in rows:
+    for host, timestamp, provider, stream, model, fresh, read, write, write_1h, output, reasoning, cost, pricing_day in rows:
         stop = min(timestamp + ACTIVITY_IDLE_TIMEOUT_SECONDS, end)
         if stop <= start:
             continue
@@ -404,11 +406,9 @@ def _scan(rows, timezone: ZoneInfo, start: int, end: int) -> tuple:
         if cost is not None:
             group.cost += cost
         else:
-            group.price_input += fresh
-            group.price_read += read
-            group.price_write += write
-            group.price_write_1h += clamped_write_1h
-            group.price_output += output
+            tariff = resolve_tariff(model, pricing_day)
+            if tariff is not None:
+                group.cost += token_cost_from_rates(tariff[0], fresh, read, write, output, clamped_write_1h)
 
         if tokens > heaviest_tokens:
             heaviest_tokens = tokens
@@ -477,12 +477,7 @@ def _aggregate(
     for (day, source, model), group in groups.items():
         rates = priced_models[model]
         if rates is not None:
-            fresh, read, write_5m, output, write_1h = rates
-            price_write_5m = group.price_write - group.price_write_1h
-            group.cost += (
-                group.price_input * fresh + group.price_read * read
-                + price_write_5m * write_5m + group.price_write_1h * write_1h + group.price_output * output
-            )
+            fresh, read, write_5m, _, write_1h = rates
             cache_write_5m = group.cache_write - group.cache_write_1h
             net_cache_savings += (
                 group.cache_read * (fresh - read)
@@ -682,12 +677,17 @@ def load_wrapped_usage(
         conn = ctx.conn
         conn.execute("begin")
         settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
+        historical_enabled, _ = _historical_pricing_setting(settings)
+        seed = load_pricing_history_seed() if historical_enabled else None
+        monthly_cache = load_monthly_pricing(database.path, seed)
         key = (
             database.path, settings["generation"], settings["revision"], year, provider, ctx.host,
             ctx.version_fingerprint, ctx.all_remotes_fingerprint, ctx.local_display_name,
             timezone.key,
             anchor_day.isoformat(), pricing["loaded_at"], pricing["source"], pricing["error"],
             pricing.get("catalog_version"),
+            historical_enabled,
+            tuple(sorted((month, catalog["catalog_version"]) for month, catalog in monthly_cache.items())),
         )
         cacheable = pricing.get("catalog_version") is not None
         if cacheable:
@@ -702,15 +702,18 @@ def load_wrapped_usage(
         if settings["ignore_failed_requests"]:
             where += " and failed = 0"
         conn.row_factory = None
+        stored_cost = _stored_event_cost_sql(historical_enabled)
+        pricing_day = _usage_pricing_day_sql(historical_enabled, True)
         rows = conn.execute(
             ctx.cte_sql
             + "select host, occurred_at, provider, stream_key, model, input_tokens, cache_read_tokens, "
             "cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, "
-            "case when cost_kind in ('recorded', 'estimated') then cost_usd end "
-            "from unified_active_events" + where + " order by occurred_at, host, canonical_event_id",
+            f"effective_cost, {pricing_day} from "
+            f"(select *, {stored_cost} effective_cost from unified_active_events)"
+            + where + " order by occurred_at, host, canonical_event_id",
             [*ctx.cte_params, *params],
         )
-        scan = _scan(rows, timezone, start, end)
+        scan = _scan(rows, timezone, start, end, _event_tariff_lookup(pricing, seed, monthly_cache))
         resolved_host = ctx.host
         public_hosts = ctx.public_hosts()
         host_coverage = ctx.remote_coverage

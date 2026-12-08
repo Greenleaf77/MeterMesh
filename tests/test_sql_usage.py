@@ -92,7 +92,7 @@ class SqlUsageTests(unittest.TestCase):
             for day, rate in ((11, .01), (13, .02)):
                 observe_catalog(conn, {"source": "LiteLLM live", "observed_at": f"2026-07-{day}T09:00:00Z",
                                        "models": {"example": {"input_cost_per_token": rate}}})
-            freeze_estimates(conn, lambda model: (.99,) * 5, lambda model: "current", use_price_history=True)
+            freeze_estimates(self.db, lambda model, stamp: None, prefer_observations=True)
             amounts = dict(conn.execute("select event_key,cost_usd from active_events"))
             self.assertEqual(amounts, {"10": None, "12": 1.0, "14": 2.0, "unquoted": None})
 
@@ -104,7 +104,7 @@ class SqlUsageTests(unittest.TestCase):
         self.db.rebuild_active_events()
         def freeze(rate):
             with self.db.source_transaction(), self.db.connect() as conn:
-                freeze_estimates(conn, lambda model: (rate,) * 5, lambda model: "synthetic")
+                freeze_estimates(self.db, lambda model, stamp: ((rate,) * 5, "synthetic"))
         freeze(.05)
         self.db.rebuild_active_events()
         freeze(.7)

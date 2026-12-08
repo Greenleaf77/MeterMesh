@@ -335,7 +335,7 @@ class AllProviderTests(unittest.TestCase):
         self.assertEqual(load_usage.call_count, 1)
 
     def test_usage_settings_and_events_share_a_snapshot_after_pricing_refresh(self):
-        def refresh_during_pricing():
+        def refresh_during_pricing(*args, **kwargs):
             with self.db.connect() as conn:
                 conn.execute("update active_events set input_tokens = input_tokens + 100 where provider = 'codex'")
                 conn.execute(
@@ -392,7 +392,7 @@ class AllProviderTests(unittest.TestCase):
         updated_pricing = {
             **self.pricing,
             "loaded_at": "later",
-            "models": {"gpt-5.5": {"input_cost_per_token": 0.1}},
+            "models": {"gpt-5.5": {"input_cost_per_token": 0.1, "output_cost_per_token": 0}},
         }
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing) as price:
             before = handler.usage_payload(filters)
@@ -411,7 +411,7 @@ class AllProviderTests(unittest.TestCase):
         live_pricing = {
             **initial_pricing,
             "source": "LiteLLM live",
-            "models": {"gpt-5.5": {"input_cost_per_token": 0.1}},
+            "models": {"gpt-5.5": {"input_cost_per_token": 0.1, "output_cost_per_token": 0}},
         }
         with patch.object(dashboard_api, "load_pricing", side_effect=[initial_pricing, live_pricing]):
             before = handler.usage_payload(filters)

@@ -188,6 +188,7 @@ let settingsData = null;
 let settingsDraft = null;
 let settingsError = null;
 let settingsApplyPending = false;
+let historicalRatesSyncPending = false;
 let settingsApplied = false;
 let settingsActiveTab = "general";
 let settingsSessionId = 0;
@@ -1459,7 +1460,7 @@ function renderRequestEvent(item, timezone) {
         <span class="request-provider provider-${escapeHtml(item.provider)}">${escapeHtml(item.provider)}</span>
       </div>
       <div class="request-values">${renderRequestValues(item)}</div>
-      <div class="request-labels"><span>${escapeHtml(item.event_label)}</span><span>${escapeHtml(item.cost_label)}${item.cost == null ? "" : ` · ${money(item.cost)}`}</span></div>
+      <div class="request-labels"><span>${escapeHtml(item.event_label)}</span><span title="${escapeHtml(item.cost_title || item.cost_label)}">${escapeHtml(item.cost_label)}${item.cost == null ? "" : ` · ${money(item.cost)}`}</span></div>
     </article>
   `;
 }
@@ -1955,18 +1956,15 @@ async function loadRequestChildren(data, bucket, childPage) {
 
 function settingsIsDirty() {
   if (!settingsData || !settingsDraft) return false;
-  const original = {
-    merge_models_across_providers: settingsData.merge_models_across_providers,
-    non_working_weekdays: settingsData.non_working_weekdays,
-    sources: Object.values(settingsData.sources).flat().map(({ source_id, enabled }) => ({ source_id, enabled })),
-    models: Object.values(settingsData.models).flat().map(({ model, enabled }) => ({ model, enabled }))
-  };
-  return JSON.stringify(original) !== JSON.stringify(settingsDraft);
+  return JSON.stringify(settingsDraftFromData(settingsData)) !== JSON.stringify(settingsDraft);
 }
 
 function settingsDraftFromData(payload) {
   return {
     merge_models_across_providers: payload.merge_models_across_providers,
+    ...(payload.historical_pricing?.env_override == null
+      ? { historical_pricing: payload.historical_pricing?.enabled ?? true }
+      : {}),
     non_working_weekdays: [...payload.non_working_weekdays],
     sources: Object.values(payload.sources).flat().map(({ source_id, enabled }) => ({ source_id, enabled })),
     models: Object.values(payload.models).flat().map(({ model, enabled }) => ({ model, enabled }))
@@ -2130,6 +2128,13 @@ function renderSettingsDialog() {
   const operationRunning = operation && ["queued", "running"].includes(operation.state);
   const settingsLocked = operationRunning || settingsApplyPending;
   const dirty = settingsIsDirty();
+  const history = settingsData.historical_pricing;
+  const historyOverride = history?.env_override != null;
+  const historySeed = history?.seed_covered_through?.slice(0, 7);
+  const historyNote = [
+    historyOverride && "Overridden by METERMESH_FREEZE_ESTIMATES",
+    history?.last_sync_error
+  ].filter(Boolean).join(" · ");
   return `
     <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-title">
       <form class="settings-shell" id="settings-form">
@@ -2147,6 +2152,11 @@ function renderSettingsDialog() {
             <section class="settings-section">
               <h3>Preferences</h3>
               <label class="settings-preference"><input id="settings-merge-models" type="checkbox" ${settingsDraft.merge_models_across_providers ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span><strong>Merge matching models in "All" mode</strong><small>Combines the same model name across Codex, Claude, OpenCode, Antigravity, ZCode, and CLIProxy in charts and model usage tables.</small></span></label>
+              <div class="settings-preference">
+                <input id="settings-historical-pricing" type="checkbox" aria-describedby="settings-historical-summary" ${(settingsDraft.historical_pricing ?? history?.enabled) ? "checked" : ""} ${settingsLocked || historyOverride ? "disabled" : ""}>
+                <span><label for="settings-historical-pricing"><strong>Historical API rates</strong></label><small id="settings-historical-summary">Uses LiteLLM rates from the time of usage${historySeed ? ` (seeded through ${escapeHtml(historySeed)})` : ""} and saves estimates locally · ${full(history?.frozen_events ?? 0)} frozen${historyNote ? ` · ${escapeHtml(historyNote)}` : ""}</small></span>
+                <button class="health-restore-btn settings-history-sync" id="sync-historical-rates" type="button" ${settingsLocked || historicalRatesSyncPending ? "disabled" : ""}>${historicalRatesSyncPending ? "Syncing…" : "Sync rates"}</button>
+              </div>
               <div class="settings-preference weekday-preference"><span><strong>Non-working days</strong><small>Used by the optional Workdays only filter in Active time.</small></span><div class="weekday-chips">${weekdayOptions.map((option, day) => `<label><input type="checkbox" data-non-working-weekday="${day}" aria-label="${option.full} is a non-working day" ${settingsDraft.non_working_weekdays.includes(day) ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span>${option.short}</span></label>`).join("")}</div></div>
             </section>
             <section class="settings-section">
@@ -2269,6 +2279,34 @@ function closeSettings() {
   if (operationPollTimer) window.clearTimeout(operationPollTimer);
   operationPollTimer = null;
   renderCurrentData();
+}
+
+async function syncHistoricalRates() {
+  if (historicalRatesSyncPending) return;
+  const session = settingsSessionId;
+  historicalRatesSyncPending = true;
+  settingsError = null;
+  renderSettingsUpdate();
+  try {
+    const response = await fetch("/api/pricing/historical/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    if (!response.ok) throw new Error(`Rate sync returned HTTP ${response.status}`);
+    const status = await response.json();
+    if (settingsSessionId === session && settingsData) settingsData.historical_pricing = status;
+    invalidateDashboardCaches();
+    await refresh({ background: true });
+    if (settingsSessionId === session && settingsData && currentData?.generation != null) {
+      settingsData.unibase.generation = currentData.generation;
+    }
+  } catch (error) {
+    if (settingsSessionId === session) settingsError = error.message;
+  } finally {
+    historicalRatesSyncPending = false;
+    if (settingsOpen) renderSettingsUpdate();
+  }
 }
 
 async function reloadSettingsRemoteHosts(session = settingsSessionId) {
@@ -2849,7 +2887,7 @@ function render(data) {
         value: money(totals.cost_usd),
         iconName: "coin",
         tone: "amber",
-        note: escapeHtml(data.pricing?.source || "pricing unavailable"),
+        note: escapeHtml(`${data.pricing?.historical_pricing?.enabled ? "Historical rates · " : ""}${data.pricing?.source || "pricing unavailable"}`),
         hero: true
       })}
     </div>
@@ -3072,6 +3110,14 @@ function render(data) {
       settingsApplied = false;
       settingsDraft.merge_models_across_providers = event.target.checked;
       syncDirtyControls();
+    });
+    settingsDialog.querySelector("#settings-historical-pricing")?.addEventListener("change", (event) => {
+      settingsApplied = false;
+      settingsDraft.historical_pricing = event.target.checked;
+      syncDirtyControls();
+    });
+    settingsDialog.querySelector("#sync-historical-rates")?.addEventListener("click", () => {
+      void syncHistoricalRates();
     });
     settingsDialog.querySelectorAll("[data-non-working-weekday]").forEach((input) => {
       input.addEventListener("change", () => {

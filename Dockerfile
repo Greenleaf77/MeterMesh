@@ -32,7 +32,7 @@ RUN groupadd --system --gid 10001 metermesh \
 WORKDIR /app
 
 COPY --from=frontend-builder /app/dist ./dist
-COPY dashboard_api.py unibase.py usage_history.py quota_card.py account_limits.py catalog_history.py database_snapshots.py host_snapshots.py export_server.py http_peer_sync.py codex_usage.py claude_usage.py opencode_usage.py antigravity_usage.py zcode_usage.py cliproxy_usage.py wrapped_usage.py ./
+COPY dashboard_api.py unibase.py usage_history.py quota_card.py account_limits.py catalog_history.py database_snapshots.py host_snapshots.py export_server.py http_peer_sync.py codex_usage.py claude_usage.py opencode_usage.py antigravity_usage.py zcode_usage.py cliproxy_usage.py wrapped_usage.py pricing_history_seed.json ./
 COPY docs/observed-model-rates.csv ./docs/
 COPY docker/ ./docker/
 

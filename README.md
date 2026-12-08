@@ -30,6 +30,18 @@ Override it with `METERMESH_UNIBASE_DB` or `--unibase-db`. Unibase is a rebuilda
 
 MeterMesh never resets or migrates `~/.codex/state_5.sqlite` or OpenCode's `opencode.db`. The old Claude `~/.claude/usage-dashboard.sqlite` is left untouched and is not used by MeterMesh 2.x.
 
+### Historical API rates
+
+**Settings → General → Historical API rates** is on by default. MeterMesh bundles LiteLLM rate history through December 8, 2026. It automatically downloads a month-end catalog for each completed month after the seed month with local usage. Use **Sync rates** to refresh the current catalog and retry missing months on demand. Unibase saves each estimate and its tariff when usable rates are available.
+
+Turn the preference off to recalculate local estimates from the current catalog. Turn it back on to reuse the saved estimates. The backend environment variable `METERMESH_FREEZE_ESTIMATES` overrides the preference when set to `1` (on) or `0` (off), including in Docker.
+
+Reset Unibase clears saved estimates and tariffs except those pinned by the opt-in local Codex archive. Full reindex also clears them in the staging database and can estimate again using the available rates. When Historical API rates is enabled on the exporting host, host snapshots v1 carry the saved amount as an estimated cost, which viewers honor even if their local preference is off. The tariff evidence stays in the originating Unibase.
+
+Raw provider logs remain the source of truth for live sources. When an import reconciles a deleted live log, its requests disappear from the dashboard even if they have saved estimates.
+
+To refresh the bundled seed before a release, run `python3 scripts/build_pricing_history_seed.py`.
+
 ## Data Sources
 
 Defaults:
@@ -127,7 +139,7 @@ are skipped; a missing previously indexed source remains an error.
 
 ## CLIProxy Accounting
 
-MeterMesh infers proxy activity sessions from request timing: a gap of more than 10 minutes starts a new session. Models ending in `:free` and the `openrouter/free` model default to zero estimated cost unless pricing explicitly overrides them.
+MeterMesh infers proxy activity sessions from request timing: a gap of more than 10 minutes starts a new session. Historical API rates treat models ending in `:free` and `openrouter/free` as free. In current catalog mode, an explicit rate can override the free-model default.
 
 If a locally indexed Codex or Claude Code client routes requests through CLIProxy and both sources are enabled, **All** counts the local and proxy records separately. Use the individual provider scopes to view either side.
 
@@ -419,13 +431,10 @@ The dates record first observation, last confirmation and supersession where
 known. The basis distinguishes a catalog observation from a historical import
 timestamp. Source labels preserve fallback and published-changelog evidence.
 
-Set `METERMESH_FREEZE_ESTIMATES=1` to retain each calculated estimate and its
-unit rates. With price history enabled, MeterMesh looks up the last applicable
-live observation at the request time. For specified GPT-5.6 transitions it
-also has dated standard rates from the [OpenAI changelog](https://developers.openai.com/api/docs/changelog).
-Requests lacking applicable evidence stay eligible for a later historical
-import. The dashboard can still display a current-catalog estimate for a
-request with no saved amount. Source-provided amounts are preserved.
+When Historical API rates is enabled, a matching live observation takes
+precedence over the bundled and monthly catalogs when freezing a new estimate.
+It must cover the token categories used by that request. Older frozen estimates
+retain their original rates. Settings → General controls historical pricing.
 
 ### Codex limits, usage and resets
 

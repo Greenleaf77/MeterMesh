@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar
 import datetime as dt
 import gzip
 import hashlib
@@ -23,8 +24,10 @@ import time
 import warnings
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext, suppress
+from functools import cache, lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -72,7 +75,6 @@ from http_peer_sync import (
 )
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
-from usage_history import freeze_estimates
 from database_snapshots import save_database_snapshot
 from account_limits import sample_account
 from quota_card import account_card
@@ -90,6 +92,12 @@ from unibase import (
     resolve_unibase_path,
     sanitize_error,
     stable_id,
+)
+from usage_history import (
+    TokenRates,
+    freeze_estimates,
+    parse_historical_pricing_override,
+    token_cost_from_rates,
 )
 from zcode_usage import PARSER_VERSION as ZCODE_PARSER_VERSION
 from zcode_usage import import_zcode_source, resolve_zcode_db
@@ -113,6 +121,13 @@ PRICING_CACHE_LOCK = threading.Lock()
 PRICING_CACHE: dict[str, object] = {"expires_at": 0.0, "pricing": None}
 PRICING_DISK_CACHE_PATH: Path | None = None
 OFFLINE_PRICING_DISK_SNAPSHOT: tuple[tuple, dict] | None = None
+HISTORICAL_PRICING_SEED_PATH = Path(__file__).with_name("pricing_history_seed.json")
+LITELLM_PRICING_FILE = "model_prices_and_context_window.json"
+HISTORY_SYNC_LOCK = threading.Lock()
+HISTORY_WORKER_LOCK = threading.Lock()
+HISTORY_WORKERS: set[Path] = set()
+HISTORY_SYNC_ERRORS: dict[Path, str] = {}
+HISTORY_SYNC_RETRY_AT: dict[Path, float] = {}
 USAGE_RESPONSE_CACHE_SECONDS = 30.0
 USAGE_RESPONSE_CACHE_MAX_ENTRIES = 32
 USAGE_RESPONSE_CACHE_LOCK = threading.Lock()
@@ -390,30 +405,35 @@ def is_wrapped_enabled() -> bool:
     return parse_bool_flag(os.environ.get("METERMESH_WRAPPED_ENABLED"), WRAPPED_ENABLED)
 
 
-def _valid_pricing_models(models: object) -> bool:
-    if not isinstance(models, dict) or not models:
+TOKEN_RATE_FIELDS = (
+    "input_cost_per_token",
+    "cache_creation_input_token_cost",
+    "cache_creation_input_token_cost_above_1hr",
+    "cache_read_input_token_cost",
+    "output_cost_per_token",
+)
+
+
+def _valid_model_price(model: object) -> bool:
+    if not isinstance(model, dict):
         return False
-    rate_fields = (
-        "input_cost_per_token",
-        "cache_creation_input_token_cost",
-        "cache_creation_input_token_cost_above_1hr",
-        "cache_read_input_token_cost",
-        "output_cost_per_token",
-    )
-    for model in models.values():
-        if not isinstance(model, dict):
+    for field in TOKEN_RATE_FIELDS:
+        rate = model.get(field)
+        if rate is None:
+            continue
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError, OverflowError):
             return False
-        for field in rate_fields:
-            rate = model.get(field)
-            if rate is None:
-                continue
-            try:
-                rate = float(rate)
-            except (TypeError, ValueError, OverflowError):
-                return False
-            if not math.isfinite(rate) or rate < 0:
-                return False
+        if not math.isfinite(rate) or rate < 0:
+            return False
     return True
+
+
+def _valid_pricing_models(models: object) -> bool:
+    return isinstance(models, dict) and bool(models) and all(
+        _valid_model_price(model) for model in models.values()
+    )
 
 
 def _folded_price_keys(models: dict) -> dict[str, str]:
@@ -496,6 +516,7 @@ def _offline_pricing(path: Path | None) -> dict:
             ):
                 pricing = {
                     "source": "LiteLLM cached",
+                    "url": PRICING_URL,
                     "loaded_at": catalog.get("loaded_at") if isinstance(catalog.get("loaded_at"), str) else None,
                     "models": catalog["models"],
                     "model_price_keys": _folded_price_keys(catalog["models"]),
@@ -512,14 +533,18 @@ def _offline_pricing(path: Path | None) -> dict:
                     pricing["catalog_version"] = time.monotonic_ns()
                 return pricing
 
+    if isinstance(published, dict) and published["source"] == "bundled fallback":
+        return published
     return {
-        "source": "bundled fallback", "loaded_at": None, "models": FALLBACK_PRICING,
+        "source": "bundled fallback", "url": PRICING_URL, "loaded_at": None, "models": FALLBACK_PRICING,
         "model_price_keys": FALLBACK_PRICE_KEYS, "fallback": FALLBACK_PRICING,
         "fallback_price_keys": FALLBACK_PRICE_KEYS, "error": None, "catalog_version": "bundled",
     }
 
 
-def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force: bool = False) -> dict:
+def load_pricing(
+    cache_path: Path | None = None, *, offline: bool = False, force: bool = False, unibase_path: Path | None = None,
+) -> dict:
     effective_cache_path = cache_path if cache_path is not None else PRICING_DISK_CACHE_PATH
     if offline:
         return _offline_pricing(effective_cache_path)
@@ -609,7 +634,12 @@ def load_pricing(cache_path: Path | None = None, *, offline: bool = False, force
             f"source={source}",
             flush=True,
         )
-        return pricing
+    if (
+        unibase_path is not None and source == "LiteLLM live"
+        and (not isinstance(cached, dict) or cached["source"] == "bundled fallback")
+    ):
+        schedule_historical_pricing_sync(unibase_path)
+    return pricing
 
 
 def _model_price_names(model: str) -> tuple[str, str, str]:
@@ -674,21 +704,17 @@ def is_free_model(model: str) -> bool:
     return folded == "openrouter/free" or folded.endswith(":free")
 
 
-def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, float, float, float, float] | None:
-    """Return the standard four rates followed by the 1-hour cache write rate."""
+def _model_price_entry(model: str, pricing: dict) -> tuple[dict, bool] | None:
     models = pricing["models"]
     fallback = pricing["fallback"]
     price_key = model_price_key(model, models, folded_keys=pricing.get("model_price_keys"))
-    price_source = models
-    if price_key is None:
-        price_key = model_price_key(model, fallback, folded_keys=pricing.get("fallback_price_keys"))
-        price_source = fallback
-    if price_key is None:
-        if is_free_model(model):
-            return (0.0, 0.0, 0.0, 0.0, 0.0)
-        return None
+    if price_key is not None:
+        return models[price_key], False
+    price_key = model_price_key(model, fallback, folded_keys=pricing.get("fallback_price_keys"))
+    return (fallback[price_key], True) if price_key is not None else None
 
-    model_price = price_source[price_key]
+
+def _token_rates_from_price(model_price: dict) -> TokenRates:
     input_price = float(model_price.get("input_cost_per_token") or 0)
     cache_creation_price = model_price.get("cache_creation_input_token_cost")
     if cache_creation_price is None:
@@ -703,23 +729,544 @@ def model_token_rates_with_1h_cache(model: str, pricing: dict) -> tuple[float, f
     return input_price, float(cache_read_price), float(cache_creation_price), output_price, float(cache_creation_1h_price)
 
 
+def model_token_rates_with_1h_cache(model: str, pricing: dict) -> TokenRates | None:
+    """Return the standard four rates followed by the 1-hour cache write rate."""
+    entry = _model_price_entry(model, pricing)
+    if entry is not None:
+        return _token_rates_from_price(entry[0])
+    if is_free_model(model):
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+    return None
+
+
+def _valid_freeze_model_price(model_price: object) -> bool:
+    if not _valid_model_price(model_price):
+        return False
+    rates = [model_price.get(field) for field in TOKEN_RATE_FIELDS]
+    if any(isinstance(rate, bool) for rate in rates):
+        return False
+    return model_price.get("input_cost_per_token") is not None and model_price.get("output_cost_per_token") is not None
+
+
+def _load_freeze_pricing(cache_path: Path | None) -> dict:
+    """Load offline pricing for estimate freezing, isolating corrupt per-model entries."""
+    pricing = load_pricing(cache_path, offline=True)
+    if cache_path is None:
+        return pricing
+    with suppress(OSError, ValueError, RecursionError):
+        catalog = _read_pricing_disk_cache(cache_path)
+        if (
+            catalog is not None
+            and catalog.get("url", PRICING_URL) == PRICING_URL
+            and isinstance(catalog.get("models"), dict)
+            and catalog["models"]
+        ):
+            disk_models = catalog["models"]
+            mem_expired = time.monotonic() >= float(PRICING_CACHE.get("expires_at") or 0)
+            if pricing["source"] not in {"LiteLLM live", "LiteLLM cached"} or mem_expired:
+                return {
+                    "source": "LiteLLM cached",
+                    "loaded_at": catalog.get("loaded_at") if isinstance(catalog.get("loaded_at"), str) else None,
+                    "models": disk_models,
+                    "model_price_keys": _folded_price_keys(disk_models),
+                    "fallback": FALLBACK_PRICING,
+                    "fallback_price_keys": FALLBACK_PRICE_KEYS,
+                    "error": None,
+                    "catalog_version": "disk-partial",
+                }
+            mem_models = pricing["models"]
+            mem_folded = pricing.get("model_price_keys") or _folded_price_keys(mem_models)
+            blocked_disk = {
+                key: value
+                for key, value in disk_models.items()
+                if isinstance(key, str)
+                and key.casefold() not in mem_folded
+                and not _valid_freeze_model_price(value)
+            }
+            if blocked_disk:
+                merged = {**mem_models, **blocked_disk}
+                return {
+                    **pricing,
+                    "models": merged,
+                    "model_price_keys": _folded_price_keys(merged),
+                }
+    return pricing
+
+
+def _estimate_tariff(model: str, pricing: dict) -> tuple[TokenRates, str] | None:
+    if is_free_model(model):
+        return (0.0, 0.0, 0.0, 0.0, 0.0), "free model rule"
+    entry = _model_price_entry(model, pricing)
+    if entry is None:
+        return None
+    model_price, bundled = entry
+    if not _valid_freeze_model_price(model_price):
+        return None
+    return _token_rates_from_price(model_price), "bundled fallback" if bundled else pricing["source"]
+
+
+def _historical_pricing_setting(settings: dict) -> tuple[bool, bool | None]:
+    override = parse_historical_pricing_override()
+    if override is not None:
+        return override, override
+    return bool(settings.get("historical_pricing", 1)), None
+
+
+def historical_pricing_enabled(database: Unibase) -> tuple[bool, bool | None]:
+    return _historical_pricing_setting(database.settings())
+
+
+@cache
+def load_pricing_history_seed() -> dict | None:
+    try:
+        seed = json.loads(HISTORICAL_PRICING_SEED_PATH.read_text(encoding="utf-8"))
+        if seed["format_version"] != 1 or not isinstance(seed["models"], dict):
+            return None
+        if dt.date.fromisoformat(seed["covered_through"]).isoformat() != seed["covered_through"]:
+            return None
+        return {**seed, "model_price_keys": _folded_price_keys(seed["models"])}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return None
+
+
+EQUIVALENT_SEED_VENDORS = frozenset({
+    "openai", "anthropic", "google", "gemini", "xai", "deepseek", "zhipu", "zai", "z-ai",
+})
+
+
+def _seed_price_key(model: str, seed: dict, pricing: dict) -> str | None:
+    """Resolve a model in the historical seed without letting bare keys shadow router-prefixed catalog entries."""
+    base_model = str(model or "").strip()
+    if not base_model:
+        return None
+    seed_models = seed["models"]
+    seed_folded = seed.get("model_price_keys") or _folded_price_keys(seed_models)
+    # 1. Exact or dated-suffix match preserving any vendor prefix.
+    for candidate in _model_price_candidates(base_model):
+        key = seed_folded.get(candidate.casefold())
+        if key is not None:
+            return key
+    # 2. Only strip vendor prefix for direct equivalent provider prefixes, and never if current
+    #    catalog has an exact vendor-prefixed entry for this model.
+    vendor, separator, bare = base_model.partition("/")
+    if not separator:
+        vendor, separator, bare = base_model.partition(":")
+    if not separator or not bare:
+        return None
+    if vendor.casefold() not in EQUIVALENT_SEED_VENDORS:
+        return None
+    pricing_folded = pricing.get("model_price_keys") or _folded_price_keys(pricing.get("models") or {})
+    if base_model.casefold() in pricing_folded:
+        return None
+    for candidate in _model_price_candidates(bare):
+        key = seed_folded.get(candidate.casefold())
+        if key is not None:
+            return key
+    return None
+
+
+def historical_tariff_for_event(
+    model: str, timestamp_utc: str, pricing: dict, *, seed: dict | None,
+    monthly_cache: dict[str, dict] | None, allow_bundled_fallback: bool = True,
+) -> tuple[TokenRates, str] | None:
+    if is_free_model(model):
+        return (0.0, 0.0, 0.0, 0.0, 0.0), "free model rule"
+
+    event_day, event_month = timestamp_utc[:10], timestamp_utc[:7]
+    if seed and event_day <= seed["covered_through"]:
+        models = seed["models"]
+        key = _seed_price_key(model, seed, pricing)
+        if key is not None:
+            for interval in models[key]:
+                until = interval["until"]
+                if until is None or event_day < until:
+                    commit = interval["commit"][:7]
+                    source = f"LiteLLM historical ({commit} < {until})" if until else f"LiteLLM historical ({commit})"
+                    return tuple(interval["rates"]), source
+    elif monthly_cache and event_month in monthly_cache:
+        catalog = monthly_cache[event_month]
+        models = catalog["models"] if "models" in catalog else catalog
+        key = model_price_key(model, models, folded_keys=catalog.get("model_price_keys"))
+        if key is None or not _valid_freeze_model_price(models[key]):
+            return None
+        return _token_rates_from_price(models[key]), f"LiteLLM historical ({event_month})"
+
+    if not allow_bundled_fallback and pricing["source"] == "bundled fallback":
+        return None
+    return _estimate_tariff(model, pricing)
+
+
+def _utc_today() -> dt.date:
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
+def _open_pricing_history_dir_fd(unibase_path: Path, *, create: bool = False) -> int | None:
+    """Open pricing-history as a real non-symlink directory fd (TOCTOU-safe)."""
+    directory = unibase_path.with_name("pricing-history")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(directory, flags)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        fd = os.open(directory, flags)
+    except OSError:
+        if create:
+            raise
+        return None
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        if create:
+            raise OSError("pricing-history path must be a real directory")
+        return None
+    return fd
+
+
+def _parse_monthly_pricing_bytes(raw: bytes, version: tuple) -> dict | None:
+    if raw[:16] == b"SQLite format 3\0":
+        return None
+    try:
+        catalog = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    models = catalog.get("models") if isinstance(catalog, dict) else None
+    if not isinstance(models, dict) or not models:
+        return None
+    if not any(_valid_freeze_model_price(price) for price in models.values()):
+        return None
+    return {"models": models, "model_price_keys": _folded_price_keys(models), "catalog_version": version}
+
+
+_MONTHLY_PRICING_CACHE: dict[tuple, dict | None] = {}
+_MONTHLY_PRICING_CACHE_LOCK = threading.Lock()
+
+
+def _read_monthly_file_from_dir_fd(dir_fd: int, filename: str) -> tuple[bytes, tuple]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    file_fd = os.open(filename, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Monthly snapshot entry is not a regular file")
+        with os.fdopen(file_fd, "rb", closefd=False) as handle:
+            raw = handle.read()
+        version = (filename, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return raw, version
+    finally:
+        os.close(file_fd)
+
+
+def _load_monthly_file_from_dir_fd(dir_fd: int, filename: str) -> dict | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    file_fd = os.open(filename, flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(file_fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        version = (filename, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        with _MONTHLY_PRICING_CACHE_LOCK:
+            if version in _MONTHLY_PRICING_CACHE:
+                return _MONTHLY_PRICING_CACHE[version]
+        with os.fdopen(file_fd, "rb", closefd=False) as handle:
+            raw = handle.read()
+        parsed = _parse_monthly_pricing_bytes(raw, version)
+        with _MONTHLY_PRICING_CACHE_LOCK:
+            if len(_MONTHLY_PRICING_CACHE) >= 48:
+                _MONTHLY_PRICING_CACHE.pop(next(iter(_MONTHLY_PRICING_CACHE)))
+            _MONTHLY_PRICING_CACHE[version] = parsed
+        return parsed
+    finally:
+        os.close(file_fd)
+
+
+def load_monthly_pricing(unibase_path: Path, seed: dict | None, today: dt.date | None = None) -> dict[str, dict]:
+    if seed is None:
+        return {}
+    dir_fd = _open_pricing_history_dir_fd(unibase_path, create=False)
+    if dir_fd is None:
+        return {}
+    current_month = (today or _utc_today()).isoformat()[:7]
+    seed_month = seed["covered_through"][:7]
+    snapshots = {}
+    try:
+        for filename in sorted(os.listdir(dir_fd)):
+            if not filename.endswith(".json"):
+                continue
+            match = re.fullmatch(r"(\d{4}-(?:0[1-9]|1[0-2]))(?:\.[a-f0-9]{7,12})?", filename[:-5])
+            if not match:
+                continue
+            month = match.group(1)
+            if not (seed_month < month < current_month):
+                continue
+            if month in snapshots:
+                continue
+            with suppress(OSError):
+                parsed = _load_monthly_file_from_dir_fd(dir_fd, filename)
+                if parsed is not None:
+                    snapshots[month] = parsed
+    finally:
+        os.close(dir_fd)
+    return snapshots
+
+
+def _pending_history_months(
+    conn: sqlite3.Connection, seed: dict | None, monthly_cache: dict[str, dict], today: dt.date,
+) -> list[str]:
+    if seed is None:
+        return []
+    seed_month = seed["covered_through"][:7]
+    current_month = today.isoformat()[:7]
+    seed_day = dt.date.fromisoformat(seed["covered_through"])
+    next_month = (seed_day.replace(day=28) + dt.timedelta(days=4)).isoformat()[:7]
+    if next_month >= current_month:
+        return []
+    return [
+        month for (month,) in conn.execute(
+            """
+            select distinct substr(timestamp_utc, 1, 7) as month
+            from main.active_events
+            where substr(timestamp_utc, 1, 7) > ? and substr(timestamp_utc, 1, 7) < ?
+            order by month
+            """,
+            (seed_month, current_month),
+        )
+        if month not in monthly_cache and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month)
+    ]
+
+
+def _history_status(
+    conn: sqlite3.Connection, path: Path, mode: tuple[bool, bool | None], seed: dict | None,
+    monthly_cache: dict[str, dict], today: dt.date,
+) -> dict:
+    return {
+        "enabled": mode[0],
+        "env_override": mode[1],
+        "seed_covered_through": seed["covered_through"] if seed else None,
+        "cached_months": sorted(monthly_cache),
+        "pending_months": _pending_history_months(conn, seed, monthly_cache, today),
+        "frozen_events": conn.execute(
+            "select count(*) from main.active_events where cost_kind = 'estimated'"
+        ).fetchone()[0],
+        "last_sync_error": HISTORY_SYNC_ERRORS.get(path.resolve()),
+    }
+
+
+def historical_pricing_status(database: Unibase, *, today: dt.date | None = None) -> dict:
+    today = today or _utc_today()
+    seed = load_pricing_history_seed()
+    monthly_cache = load_monthly_pricing(database.path, seed, today)
+    with database.connect(readonly=True) as conn:
+        conn.execute("begin")
+        settings = dict(conn.execute("select * from app_settings where id = 1").fetchone())
+        return _history_status(conn, database.path, _historical_pricing_setting(settings), seed, monthly_cache, today)
+
+
+def fetch_litellm_pricing_snapshot(day: dt.date) -> tuple[str, dict]:
+    commits_url = (
+        f"https://api.github.com/repos/BerriAI/litellm/commits?path={LITELLM_PRICING_FILE}"
+        f"&until={day.isoformat()}T23:59:59Z&per_page=1"
+    )
+    headers = {"User-Agent": "MeterMesh"}
+    with urlopen(Request(commits_url, headers=headers), timeout=PRICING_TIMEOUT_SECONDS) as response:
+        commits = json.load(response)
+    if not isinstance(commits, list) or not commits or not isinstance(commits[0], dict):
+        raise ValueError("Invalid LiteLLM commit history")
+    sha = commits[0].get("sha")
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{7,40}", sha):
+        raise ValueError("Invalid LiteLLM commit")
+    url = f"https://raw.githubusercontent.com/BerriAI/litellm/{sha}/{LITELLM_PRICING_FILE}"
+    with urlopen(Request(url, headers=headers), timeout=PRICING_TIMEOUT_SECONDS) as response:
+        raw = json.load(response)
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid LiteLLM historical catalog")
+    models = {
+        model: {field: float(price[field]) for field in TOKEN_RATE_FIELDS if price.get(field) is not None}
+        for model, price in raw.items() if _valid_freeze_model_price(price)
+    }
+    if not models:
+        raise ValueError("Empty LiteLLM historical catalog")
+    return sha, models
+
+
+def _save_monthly_pricing(unibase_path: Path, month: str, sha: str, models: dict) -> None:
+    filename = f"{month}.json"
+    payload = json.dumps({"commit": sha, "models": models}, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    with _advisory_unibase_write_lock(unibase_path):
+        dir_fd = _open_pricing_history_dir_fd(unibase_path, create=True)
+        assert dir_fd is not None
+        temp_name: str | None = None
+        try:
+            # Check existing canonical file under the open dir_fd: never overwrite symlinks, FIFOs,
+            # SQLite files, unreadable files (raises PermissionError/OSError), or already-valid snapshots.
+            target_name = filename
+            try:
+                raw, version = _read_monthly_file_from_dir_fd(dir_fd, filename)
+            except FileNotFoundError:
+                pass
+            else:
+                if raw[:16] == b"SQLite format 3\0":
+                    raise OSError("Refusing to overwrite SQLite database in pricing-history")
+                if _parse_monthly_pricing_bytes(raw, version) is not None:
+                    return
+                # Canonical file is corrupt JSON; publish an immutable sha-suffixed snapshot via os.link
+                # without ever overwriting the existing filename (eliminates replace race completely).
+                target_name = f"{month}.{sha[:7]}.json"
+
+            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            for _ in range(16):
+                candidate = f".{month}.{os.urandom(6).hex()}.tmp"
+                try:
+                    tmp_fd = os.open(candidate, create_flags, 0o600, dir_fd=dir_fd)
+                    temp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise OSError("Could not allocate temporary file in pricing-history")
+
+            with os.fdopen(tmp_fd, "wb") as handle:
+                handle.write(payload)
+
+            # Always use kernel-atomic os.link so no racing external file can ever be overwritten.
+            try:
+                os.link(temp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except FileExistsError:
+                return
+        finally:
+            if temp_name is not None:
+                with suppress(OSError):
+                    os.unlink(temp_name, dir_fd=dir_fd)
+            os.close(dir_fd)
+
+
+def _freeze_unpriced_history(database: Unibase, *, today: dt.date | None = None) -> int:
+    if not historical_pricing_enabled(database)[0]:
+        return 0
+    with database.connect(readonly=True) as conn:
+        if conn.execute("select 1 from active_events where cost_usd is null limit 1").fetchone() is None:
+            return 0
+    today = today or _utc_today()
+    seed = load_pricing_history_seed()
+    monthly_cache = load_monthly_pricing(database.path, seed, today)
+    current_month = today.isoformat()[:7]
+    seed_month = seed["covered_through"][:7] if seed else None
+    pricing = None
+
+    def resolve_tariff(model: str, timestamp: str) -> tuple[TokenRates, str] | None:
+        nonlocal pricing
+        month = timestamp[:7]
+        # Keep estimates dynamic while a completed month's catalog is still pending.
+        if seed_month and seed_month < month < current_month and month not in monthly_cache and not is_free_model(model):
+            return None
+        if pricing is None:
+            pricing = _load_freeze_pricing(database.path.with_name("pricing-cache.json"))
+        return historical_tariff_for_event(
+            model, timestamp, pricing, seed=seed, monthly_cache=monthly_cache, allow_bundled_fallback=False,
+        )
+
+    if parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")):
+        return freeze_estimates(database, resolve_tariff, prefer_observations=True)
+    return freeze_estimates(database, resolve_tariff)
+
+
+def sync_historical_pricing_snapshots(
+    unibase_path: Path, *, force: bool = False, refresh_live: bool = False, today: dt.date | None = None,
+) -> dict:
+    """Refresh only completed post-seed months needed by local requests."""
+    path = Path(unibase_path).resolve()
+    database = Unibase(path, migrate=False)
+    today = today or _utc_today()
+    with HISTORY_SYNC_LOCK:
+        if refresh_live:
+            load_pricing(path.with_name("pricing-cache.json"), force=force)
+        enabled, _ = historical_pricing_enabled(database)
+        if (enabled or force) and (force or time.monotonic() >= HISTORY_SYNC_RETRY_AT.get(path, 0)):
+            seed = load_pricing_history_seed()
+            monthly_cache = load_monthly_pricing(path, seed, today)
+            with database.connect(readonly=True) as conn:
+                pending = _pending_history_months(conn, seed, monthly_cache, today)
+            error = None
+            try:
+                for month in pending:
+                    year, number = map(int, month.split("-"))
+                    day = dt.date(year, number, calendar.monthrange(year, number)[1])
+                    sha, models = fetch_litellm_pricing_snapshot(day)
+                    _save_monthly_pricing(path, month, sha, models)
+            except HTTPError as exc:
+                error = "GitHub rate limit" if exc.code in {403, 429} else f"GitHub HTTP {exc.code}"
+            except (ValueError, RecursionError):
+                error = "Invalid LiteLLM historical catalog"
+            except OSError:
+                error = "Could not load or save historical rates"
+            if error:
+                HISTORY_SYNC_ERRORS[path] = error
+                HISTORY_SYNC_RETRY_AT[path] = time.monotonic() + 300
+            else:
+                HISTORY_SYNC_ERRORS.pop(path, None)
+                HISTORY_SYNC_RETRY_AT.pop(path, None)
+        if enabled:
+            with _advisory_unibase_write_lock(path), OPERATION_LOCKS.acquire("maintenance"):
+                _freeze_unpriced_history(database, today=today)
+        return historical_pricing_status(database, today=today)
+
+
+def schedule_historical_pricing_sync(unibase_path: Path) -> None:
+    path = Path(unibase_path).resolve()
+    with HISTORY_WORKER_LOCK:
+        if path in HISTORY_WORKERS:
+            return
+        HISTORY_WORKERS.add(path)
+
+    def worker() -> None:
+        try:
+            sync_historical_pricing_snapshots(path, refresh_live=True)
+        except (OSError, sqlite3.Error, OperationConflict):
+            print("[MeterMesh] Historical pricing sync could not access Unibase", flush=True)
+        finally:
+            with HISTORY_WORKER_LOCK:
+                HISTORY_WORKERS.discard(path)
+
+    try:
+        threading.Thread(target=worker, name="metermesh-historical-pricing", daemon=True).start()
+    except RuntimeError:
+        with HISTORY_WORKER_LOCK:
+            HISTORY_WORKERS.discard(path)
+        raise
+
+
+def _event_tariff_lookup(pricing: dict, seed: dict | None, monthly_cache: dict[str, dict]):
+    @cache
+    def resolve(model: str, utc_day: str | None) -> tuple[TokenRates, str] | None:
+        if utc_day is not None:
+            return historical_tariff_for_event(model, utc_day, pricing, seed=seed, monthly_cache=monthly_cache)
+        rates = model_token_rates_with_1h_cache(model, pricing)
+        return (rates, "current catalog") if rates is not None else None
+
+    return resolve
+
+
+def _stored_event_cost_sql(historical_enabled: bool, *, federated: bool = True) -> str:
+    estimated = "cost_kind = 'estimated'"
+    if not historical_enabled:
+        estimated = f"host != 'local' and {estimated}" if federated else "0"
+    return f"case when cost_kind = 'recorded' or ({estimated}) then cost_usd end"
+
+
 def token_cost_usd(event: dict, pricing: dict) -> tuple[float, str | None]:
     rates = model_token_rates_with_1h_cache(event["model"], pricing)
     if rates is None:
         return 0.0, event["model"]
-    input_price, cache_read_price, cache_creation_price, output_price, cache_creation_1h_price = rates
     cache_creation_tokens = max(int(event.get("cache_creation_input_tokens") or 0), 0)
-    cache_write_1h = min(max(int(event.get("cache_write_1h_tokens") or 0), 0), cache_creation_tokens)
-    cache_write_5m = cache_creation_tokens - cache_write_1h
     cache_read_tokens = event.get("cache_read_input_tokens")
     if cache_read_tokens is None:
         cache_read_tokens = max(int(event["cached_input_tokens"]) - cache_creation_tokens, 0)
-    cost = (
-        event["input_tokens"] * input_price
-        + cache_write_5m * cache_creation_price
-        + cache_write_1h * cache_creation_1h_price
-        + int(cache_read_tokens) * cache_read_price
-        + event["output_tokens"] * output_price
+    cost = token_cost_from_rates(
+        rates, event["input_tokens"], int(cache_read_tokens), cache_creation_tokens,
+        event["output_tokens"], int(event.get("cache_write_1h_tokens") or 0),
     )
     return cost, None
 
@@ -1493,7 +2040,10 @@ def resolve_timezone(value: str | None) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
-def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricing: dict) -> tuple[dict, str | None]:
+def event_from_active_row(
+    row: dict, timezone: ZoneInfo, all_scope: bool, pricing: dict, *,
+    historical_enabled: bool = True, resolve_tariff=None,
+) -> tuple[dict, str | None]:
     timestamp = dt.datetime.fromisoformat(str(row["timestamp_utc"]).replace("Z", "+00:00"))
     local = timestamp.astimezone(timezone)
     provider = str(row["provider"])
@@ -1536,11 +2086,28 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
         }.get(row["semantics"], str(row["semantics"])),
     }
     missing_model = None
-    if row["cost_kind"] in {"recorded", "estimated"} and row["cost_usd"] is not None:
+    local = row.get("host", "local") == "local"
+    stored = row["cost_kind"] == "recorded" or (
+        row["cost_kind"] == "estimated" and (historical_enabled or not local)
+    )
+    if stored and row["cost_usd"] is not None:
         event["cost_usd"] = float(row["cost_usd"])
+        event["cost_title"] = "Recorded by provider" if row["cost_kind"] == "recorded" else "Historical estimate"
     else:
-        event["cost_usd"], missing_model = token_cost_usd({**event, "model": model}, pricing)
-        event["cost_kind"] = "unavailable" if missing_model else "estimated"
+        if resolve_tariff is None:
+            resolve_tariff = _event_tariff_lookup(pricing, load_pricing_history_seed(), {})
+        tariff = resolve_tariff(model, row["timestamp_utc"][:10] if historical_enabled and local else None)
+        if tariff is None:
+            event.update(cost_usd=0.0, cost_kind="unavailable", cost_title="Unavailable")
+            missing_model = model
+        else:
+            rates, source = tariff
+            event.update(
+                cost_usd=token_cost_from_rates(rates, input_tokens, cache_read, cache_write, output_tokens,
+                                               int(event["cache_write_1h_tokens"] or 0)),
+                cost_kind="estimated",
+                cost_title="Historical estimate" if source.startswith("LiteLLM historical") else "Live catalog estimate",
+            )
     return event, missing_model
 
 
@@ -1669,14 +2236,20 @@ def _usage_group_rows(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
+    historical_enabled: bool = True,
 ) -> list[dict]:
     where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
     table = "unified_active_events" if cte_sql else "active_events"
-    group_by = "host, day, provider, model, native_provider_id" if cte_sql else "day, provider, model, native_provider_id"
+    group_by = "day, pricing_day, provider, model, native_provider_id"
+    if cte_sql:
+        group_by = "host, " + group_by
+    stored_cost = _stored_event_cost_sql(historical_enabled, federated=bool(cte_sql))
+    pricing_day = _usage_pricing_day_sql(historical_enabled, bool(cte_sql))
     rows = conn.execute(
         cte_sql
         + """
         select """ + local_day_sql + """ day,
+               """ + pricing_day + """ pricing_day,
                provider,
                model,
                coalesce(nullif(native_provider_id, ''), provider) native_provider_id,
@@ -1686,23 +2259,23 @@ def _usage_group_rows(
                sum(cache_write_tokens) cache_write_tokens,
                sum(output_tokens) output_tokens,
                sum(reasoning_tokens) reasoning_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then cost_usd else 0.0 end) recorded_cost,
-               sum(case when cost_kind = 'estimated' then coalesce(cost_usd, 0.0) else 0.0 end) stored_estimated_cost,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else input_tokens end) repriced_input_tokens,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0
+               sum(case when cost_kind = 'recorded' then effective_cost else 0.0 end) recorded_cost,
+               sum(case when cost_kind = 'estimated' then effective_cost end) stored_estimated_cost,
+               sum(case when effective_cost is not null then 0 else input_tokens end) repriced_input_tokens,
+               sum(case when effective_cost is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
+               sum(case when effective_cost is not null then 0
                         else max(cache_write_tokens, 0) end) repriced_cache_write_tokens,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0
+               sum(case when effective_cost is not null then 0
                         else min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0)) end) repriced_cache_write_1h_tokens,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else output_tokens end) repriced_output_tokens,
-               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else 1 end) repriced_events,
+               sum(case when effective_cost is not null then 0 else output_tokens end) repriced_output_tokens,
+               sum(effective_cost is null) repriced_events,
                sum(classification = 'counter_reset') counter_resets,
                sum(classification = 'unverifiable_event') unverifiable_events,
                sum(semantics = 'exact') exact_usage_events,
                sum(semantics = 'cumulative_fallback') fallback_usage_events,
                min(occurred_at) first_occurred_at,
                min(canonical_event_id) first_event_id
-        from """ + table + """
+        from (select *, """ + stored_cost + " effective_cost from " + table + """)
         """ + where + """
         group by """ + group_by + """
         order by first_occurred_at, first_event_id
@@ -1713,7 +2286,7 @@ def _usage_group_rows(
         return [dict(row) for row in rows]
     # Merge per-host aggregates in arbitrary-precision Python ints so combining
     # across hosts can never overflow SQLite's signed 64-bit SUM().
-    merged: dict[tuple[str, str, str, str], dict] = {}
+    merged: dict[tuple, dict] = {}
     int_fields = (
         "event_count",
         "input_tokens",
@@ -1734,14 +2307,16 @@ def _usage_group_rows(
     )
     for raw in rows:
         row = dict(raw)
-        key = (str(row["day"]), str(row["provider"]), str(row["model"]), str(row["native_provider_id"]))
+        key = (row["day"], row["pricing_day"], row["provider"], row["model"], row["native_provider_id"])
         bucket = merged.get(key)
         if bucket is None:
             merged[key] = row
         else:
             for field in int_fields:
                 bucket[field] = int(bucket[field] or 0) + int(row[field] or 0)
-            bucket["stored_estimated_cost"] += row["stored_estimated_cost"]
+            bucket["stored_estimated_cost"] = float(bucket["stored_estimated_cost"] or 0.0) + float(
+                row["stored_estimated_cost"] or 0.0
+            )
             bucket["recorded_cost"] = float(bucket["recorded_cost"] or 0.0) + float(row["recorded_cost"] or 0.0)
             bucket["first_occurred_at"] = min(int(bucket["first_occurred_at"]), int(row["first_occurred_at"]))
             bucket["first_event_id"] = min(int(bucket["first_event_id"]), int(row["first_event_id"]))
@@ -1862,6 +2437,13 @@ def _activity_timestamps(
     ]
 
 
+def _usage_pricing_day_sql(historical_enabled: bool, federated: bool) -> str:
+    if not historical_enabled:
+        return "null"
+    local = "host = 'local' and " if federated else ""
+    return f"case when {local}effective_cost is null then substr(timestamp_utc, 1, 10) end"
+
+
 def _repriced_models(
     conn: sqlite3.Connection,
     provider: str,
@@ -1871,18 +2453,24 @@ def _repriced_models(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
-) -> list[str]:
+    historical_enabled: bool = True,
+) -> list[tuple[str, str | None]]:
     where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
     table = "unified_active_events" if cte_sql else "active_events"
-    cost_clause = "(cost_kind not in ('recorded', 'estimated') or cost_usd is null)"
-    where += (" and " if where else " where ") + cost_clause
+    stored_cost = _stored_event_cost_sql(historical_enabled, federated=bool(cte_sql))
+    pricing_day = _usage_pricing_day_sql(historical_enabled, bool(cte_sql))
+    where += (" and " if where else " where ") + "effective_cost is null"
     return [
-        str(row["model"])
-        for row in conn.execute(f"{cte_sql}select distinct model from {table}{where}", [*cte_params, *params]).fetchall()
+        (row["model"], row["pricing_day"])
+        for row in conn.execute(
+            f"{cte_sql}select distinct model, {pricing_day} pricing_day "
+            f"from (select *, {stored_cost} effective_cost from {table}){where}",
+            [*cte_params, *params],
+        )
     ]
 
 
-def _price_usage_group(row: dict, pricing: dict, all_scope: bool) -> dict:
+def _price_usage_group(row: dict, resolve_tariff, all_scope: bool) -> dict:
     provider = str(row["provider"])
     model = str(row["model"])
     model_label = f"{PROVIDER_LABELS[provider]} · {model}" if all_scope else model
@@ -1892,23 +2480,20 @@ def _price_usage_group(row: dict, pricing: dict, all_scope: bool) -> dict:
     output_tokens = int(row["output_tokens"] or 0)
     recorded_cost = float(row["recorded_cost"] or 0)
     repriced_events = int(row["repriced_events"] or 0)
-    estimated_cost = 0.0
+    stored_estimated_cost = float(row["stored_estimated_cost"] or 0.0)
+    repriced_cost = 0.0
     missing_model = None
     if repriced_events:
-        estimated_cost, missing_model = token_cost_usd(
-            {
-                "model": model,
-                "input_tokens": int(row["repriced_input_tokens"] or 0),
-                "cache_creation_input_tokens": int(row["repriced_cache_write_tokens"] or 0),
-                "cache_write_1h_tokens": int(row["repriced_cache_write_1h_tokens"] or 0),
-                "cache_read_input_tokens": int(row["repriced_cache_read_tokens"] or 0),
-                "cached_input_tokens": int(row["repriced_cache_read_tokens"] or 0)
-                + int(row["repriced_cache_write_tokens"] or 0),
-                "output_tokens": int(row["repriced_output_tokens"] or 0),
-            },
-            pricing,
-        )
-    estimated_cost += float(row["stored_estimated_cost"] or 0)
+        tariff = resolve_tariff(model, row["pricing_day"])
+        if tariff is None:
+            missing_model = model
+        else:
+            repriced_cost = token_cost_from_rates(
+                tariff[0], int(row["repriced_input_tokens"] or 0), int(row["repriced_cache_read_tokens"] or 0),
+                int(row["repriced_cache_write_tokens"] or 0), int(row["repriced_output_tokens"] or 0),
+                int(row["repriced_cache_write_1h_tokens"] or 0),
+            )
+    estimated_cost = stored_estimated_cost + repriced_cost
     return {
         **row,
         "model": model_label,
@@ -2291,9 +2876,13 @@ def load_unibase_usage(
 ) -> dict:
     started_at = time.perf_counter()
     if pricing is None:
-        pricing = load_pricing()
+        pricing = load_pricing(unibase_path.with_name("pricing-cache.json"), offline=True)
     provider = normalize_provider(provider)
     unibase = Unibase(unibase_path, migrate=False)
+    utc_today = _utc_today()
+    seed = load_pricing_history_seed()
+    monthly_cache = load_monthly_pricing(unibase_path, seed, utc_today)
+    resolve_tariff = _event_tariff_lookup(pricing, seed, monthly_cache)
     timezone = resolve_timezone(timezone_name)
     today = dt.datetime.now(timezone).date()
     filters = resolve_range(range_name, start_day, end_day, bool(ignore_auto_review), today=today)
@@ -2322,9 +2911,9 @@ def load_unibase_usage(
     with ctx_cm as ctx:
         conn = ctx.conn
         conn.execute("begin")
-        settings = conn.execute(
-            "select generation, merge_models_across_providers, non_working_weekdays from main.app_settings where id = 1"
-        ).fetchone()
+        settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
+        mode = _historical_pricing_setting(settings)
+        history_status = _history_status(conn, unibase_path, mode, seed, monthly_cache, utc_today)
         _register_local_day(conn, timezone)
         actual_start_ts, actual_end_ts = _usage_time_bounds(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review),
@@ -2333,7 +2922,7 @@ def load_unibase_usage(
         local_day_sql = _local_day_sql(timezone, actual_start_ts, actual_end_ts)
         raw_groups = _usage_group_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
+            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params, historical_enabled=mode[0],
         )
         session_rows = _usage_session_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
@@ -2348,9 +2937,9 @@ def load_unibase_usage(
             conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review),
             cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
         )
-        repriced_models = _repriced_models(
+        repriced_models = [] if same_chart_range else _repriced_models(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review),
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
+            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params, historical_enabled=mode[0],
         )
         conn.commit()
         resolved_host = ctx.host
@@ -2360,7 +2949,7 @@ def load_unibase_usage(
         scoped_remote_issues = _scoped_remote_issues(ctx)
         diagnostics_ctx = ctx
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
-    groups = [_price_usage_group(row, pricing, provider == "all" and not merge_models) for row in raw_groups]
+    groups = [_price_usage_group(row, resolve_tariff, provider == "all" and not merge_models) for row in raw_groups]
     print(
         f"[MeterMesh timing] usage SQL aggregates: {(time.perf_counter() - sql_started_at) * 1000:.0f} ms; "
         f"groups={len(groups)}; sessions={len(session_rows)}; provider={provider}; host={resolved_host}",
@@ -2397,8 +2986,8 @@ def load_unibase_usage(
         for name in SOURCE_PROVIDERS
     }
     missing_models = set()
-    for model in repriced_models:
-        if model_token_rates_with_1h_cache(model, pricing) is None:
+    for model, utc_day in repriced_models:
+        if resolve_tariff(model, utc_day) is None:
             missing_models.add(model)
     cost_breakdown = {"recorded": 0.0, "estimated": 0.0, "unavailable": 0}
     for row in groups:
@@ -2528,6 +3117,7 @@ def load_unibase_usage(
         "pricing": {
             "source": pricing["source"], "url": pricing["url"], "loaded_at": pricing["loaded_at"],
             "error": pricing["error"], "missing_models": sorted(missing_models),
+            "historical_pricing": history_status,
         },
         "favorite_model": favorite_model,
         "current_streak": current_streak(days, today=today),
@@ -2572,8 +3162,12 @@ def _request_item(
     pricing: dict,
     *,
     host_labels: dict[str, str] | None = None,
+    historical_enabled: bool = True,
+    resolve_tariff=None,
 ) -> dict:
-    event, _ = event_from_active_row(row, timezone, all_scope, pricing)
+    event, _ = event_from_active_row(
+        row, timezone, all_scope, pricing, historical_enabled=historical_enabled, resolve_tariff=resolve_tariff,
+    )
     row_host = str(row.get("host") or "local")
     host_label = (host_labels or {}).get(row_host, "Local" if row_host == "local" else row_host)
     return {
@@ -2595,6 +3189,7 @@ def _request_item(
         "classification": event["classification"],
         "cost": event["cost_usd"] if event["cost_kind"] != "unavailable" else None,
         "cost_kind": event["cost_kind"],
+        "cost_title": event["cost_title"],
         "cost_label": {
             "recorded": "Recorded by OpenCode",
             "estimated": "Estimated",
@@ -2686,7 +3281,8 @@ def load_requests(
     ) as ctx:
         conn = ctx.conn
         conn.execute("begin")
-        settings = conn.execute("select generation from main.app_settings where id = 1").fetchone()
+        settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
+        historical_enabled, _ = _historical_pricing_setting(settings)
         filters = resolve_range(
             range_name,
             start_day,
@@ -2968,19 +3564,24 @@ def load_requests(
     encoded_meta = base64.urlsafe_b64encode(meta_json).decode("ascii").rstrip("=")
     snapshot_value = f"v2:{encoded_meta}:{snapshot_digest}"
 
-    pricing = load_pricing() if group == "none" or bucket_start else None
+    if group == "none" or bucket_start:
+        pricing = load_pricing(unibase_path.with_name("pricing-cache.json"), offline=True)
+        seed = load_pricing_history_seed() if historical_enabled else None
+        monthly_cache = load_monthly_pricing(unibase_path, seed)
+        resolve_tariff = _event_tariff_lookup(pricing, seed, monthly_cache)
+
+    def public_item(row: dict) -> dict:
+        return _public_request_item(_request_item(
+            row, timezone, provider == "all", pricing, host_labels=host_labels,
+            historical_enabled=historical_enabled, resolve_tariff=resolve_tariff,
+        ))
+
     if group == "none":
-        page_items = [
-            _public_request_item(_request_item(row, timezone, provider == "all", pricing, host_labels=host_labels))
-            for row in page_rows
-        ]
+        page_items = [public_item(row) for row in page_rows]
     else:
         page_items = []
         for key, branch in branch_data.items():
-            children = [
-                _public_request_item(_request_item(row, timezone, provider == "all", pricing, host_labels=host_labels))
-                for row in children_rows
-            ]
+            children = [public_item(row) for row in children_rows]
             child_total_pages = max((branch["count"] + page_size - 1) // page_size, 1)
             page_items.append({
                 "bucket_start": key,
@@ -3080,7 +3681,9 @@ def settings_payload(
     explicit_peers_file: bool = False,
 ) -> dict:
     database = Unibase(unibase_path, migrate=False)
-    settings = database.settings()
+    today = _utc_today()
+    seed = load_pricing_history_seed()
+    monthly_cache = load_monthly_pricing(database.path, seed, today)
     groups = {provider: [] for provider in SOURCE_PROVIDERS}
     model_groups = {group: [] for group in ("gpt", "claude", "gemini", "others")}
     with open_federated_connection(
@@ -3091,6 +3694,10 @@ def settings_payload(
     ) as ctx:
         conn = ctx.conn
         conn.execute("begin")
+        settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
+        history_status = _history_status(
+            conn, database.path, _historical_pricing_setting(settings), seed, monthly_cache, today,
+        )
         rows = conn.execute(
             """
             select s.*, coalesce(sum(sf.size), 0) size_bytes
@@ -3166,6 +3773,7 @@ def settings_payload(
     return {
         "revision": settings["revision"],
         "merge_models_across_providers": bool(settings["merge_models_across_providers"]),
+        "historical_pricing": history_status,
         "non_working_weekdays": load_non_working_weekdays(settings["non_working_weekdays"]),
         "sources": groups,
         "models": model_groups,
@@ -3253,16 +3861,7 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
-                if parse_bool_flag(os.environ.get("METERMESH_FREEZE_ESTIMATES")):
-                    pricing = load_pricing(database.path.with_name("pricing-cache.json"), offline=True)
-                    def catalog_source(model):
-                        if model_price_key(model, pricing["models"], folded_keys=pricing.get("model_price_keys")) is None:
-                            return "bundled fallback"
-                        return pricing["source"]
-                    with database.connect() as conn:
-                        freeze_estimates(conn, lambda model: model_token_rates_with_1h_cache(model, pricing), catalog_source,
-                                         use_price_history=parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")),
-                                         resolve_key=lambda model: model_price_key(model, pricing["models"], folded_keys=pricing.get("model_price_keys")))
+                _freeze_unpriced_history(database)
                 if archive:
                     database.save_codex_snapshot(source["source_id"])
         except Exception as exc:
@@ -3678,6 +4277,8 @@ def schedule_enabled_sources_refresh(
                 SOURCE_REFRESH_RUNNING = False
                 SOURCE_REFRESH_COMPLETED_MONOTONIC = time.monotonic()
                 SOURCE_REFRESH_COMPLETED_AT = dt.datetime.now(dt.timezone.utc).isoformat()
+            if PRICING_DISK_CACHE_PATH == unibase_path.with_name("pricing-cache.json"):
+                schedule_historical_pricing_sync(unibase_path)
 
     try:
         threading.Thread(target=worker, name="metermesh-source-refresh", daemon=True).start()
@@ -4397,6 +4998,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/pricing/refresh":
                 self.refresh_pricing_request()
                 return
+            if parsed.path == "/api/pricing/historical/sync":
+                self.sync_historical_pricing_request()
+                return
             if parsed.path == "/api/unibase/reset":
                 self.reset_unibase_request()
                 return
@@ -4454,7 +5058,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def usage_payload(self, filters: dict) -> dict:
         if self.unibase_path:
             sync_before = source_refresh_status()
-            pricing = load_pricing()
+            pricing = load_pricing(self.unibase_path.with_name("pricing-cache.json"), offline=True)
             database = Unibase(self.unibase_path, migrate=False)
             settings = database.settings()
             generation = int(settings["generation"])
@@ -4465,6 +5069,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             provider = str(filters["provider"])
             include_diagnostics = bool(filters["include_diagnostics"])
+            utc_today = _utc_today()
+            months = load_monthly_pricing(self.unibase_path, load_pricing_history_seed(), utc_today)
+            history_key = (
+                _historical_pricing_setting(settings), utc_today.isoformat()[:7],
+                tuple(sorted((month, catalog["catalog_version"]) for month, catalog in months.items())),
+                HISTORY_SYNC_ERRORS.get(self.unibase_path.resolve()),
+            )
             # Sample initial-scan and initial peer-pull state BEFORE resolving the host context
             # so a scan/pull finishing mid-read can never return host="all" with pending=False.
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
@@ -4536,6 +5147,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 )
                 cache_key = (
                     str(self.unibase_path), generation, settings_revision, today.isoformat(),
+                    history_key,
                     ctx.host, ctx.version_fingerprint,
                     tuple((r.host_id, r.version) for r in ctx.all_remotes),
                     issues_sig, peer_diag_sig,
@@ -4836,17 +5448,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         try:
             payload = self.read_json_body()
-            if set(payload) != {
+            required = {
                 "revision",
                 "merge_models_across_providers",
                 "non_working_weekdays",
                 "sources",
                 "models",
-            }:
+            }
+            if set(payload) - {"historical_pricing"} != required:
                 raise ValueError("Unexpected settings fields")
             if (
                 not isinstance(payload["revision"], int)
                 or not isinstance(payload["merge_models_across_providers"], bool)
+                or ("historical_pricing" in payload and not isinstance(payload["historical_pricing"], bool))
                 or not isinstance(payload["non_working_weekdays"], list)
                 or not isinstance(payload["sources"], list)
                 or not isinstance(payload["models"], list)
@@ -4867,8 +5481,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload["sources"],
                 payload["models"],
                 payload["non_working_weekdays"],
+                historical_pricing=payload.get("historical_pricing"),
             )
             maintenance_required = bool(applied.pop("_maintenance_required"))
+            if applied["_historical_pricing_changed"] and _historical_pricing_setting(applied)[0]:
+                schedule_historical_pricing_sync(self.unibase_path)
             with USAGE_RESPONSE_CACHE_LOCK:
                 USAGE_RESPONSE_CACHE.clear()
             if maintenance_required:
@@ -4947,7 +5564,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "Invalid pricing refresh payload."})
             return
 
-        pricing = load_pricing(force=True)
+        cache_path = self.unibase_path.with_name("pricing-cache.json") if self.unibase_path else None
+        pricing = load_pricing(cache_path, force=True, unibase_path=self.unibase_path)
         if self.unibase_path and parse_bool_flag(os.environ.get("METERMESH_PRICE_HISTORY")):
             with Unibase(self.unibase_path).connect() as conn:
                 observe_catalog(conn, pricing)
@@ -4958,6 +5576,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "catalog_version": pricing["catalog_version"],
             "live": pricing["source"] == "LiteLLM live" and pricing["error"] is None,
         })
+
+    def sync_historical_pricing_request(self) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        try:
+            if self.headers.get("Content-Length", "0") != "0" and self.read_json_body():
+                raise ValueError("Sync body must be empty")
+        except ValueError:
+            self.send_json(400, {"error": "Invalid historical pricing sync payload."})
+            return
+        try:
+            status = sync_historical_pricing_snapshots(self.unibase_path, force=True, refresh_live=True)
+        except (OSError, sqlite3.Error, OperationConflict):
+            self.send_json(503, {"error": "Could not sync historical pricing."})
+            return
+        self.send_json(200, status)
 
     def refresh_sources_request(self) -> None:
         if not self.unibase_path:
@@ -5652,7 +6287,7 @@ def main() -> None:
     )
     PRICING_DISK_CACHE_PATH = DashboardHandler.unibase_path.parent / "pricing-cache.json"
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
-    threading.Thread(target=load_pricing, name="metermesh-pricing-warmup", daemon=True).start()
+    schedule_historical_pricing_sync(DashboardHandler.unibase_path)
     print(f"MeterMesh: http://{args.host}:{args.port}")
     print(f"Unibase: {DashboardHandler.unibase_path}")
     print(f"Codex source: {DashboardHandler.db_path}")

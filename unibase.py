@@ -15,9 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
-from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
+from usage_history import OBSERVATION_SCHEMA, SCHEMA as USAGE_HISTORY_SCHEMA
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode", "cliproxy")
 CLIPROXY_SESSION_IDLE_GAP_SECONDS = 600
@@ -255,6 +255,7 @@ create table app_settings (
     id integer primary key check (id = 1),
     revision integer not null default 1,
     merge_models_across_providers integer not null default 1,
+    historical_pricing integer not null default 1,
     ignore_codex_auto_review integer not null default 0,
     experimental_codex_deduplication integer not null default 0,
     ignore_failed_requests integer not null default 0,
@@ -513,7 +514,7 @@ class Unibase:
                     raise RuntimeError(f"Unibase schema {version} is newer than supported schema {SCHEMA_VERSION}")
                 if version == 0:
                     try:
-                        conn.executescript("begin immediate;\n" + MIGRATION_1 + USAGE_HISTORY_SCHEMA + CODEX_ARCHIVE_SCHEMA)
+                        conn.executescript("begin immediate;\n" + MIGRATION_1 + USAGE_HISTORY_SCHEMA + OBSERVATION_SCHEMA + CODEX_ARCHIVE_SCHEMA)
                         now = utc_now()
                         conn.execute(
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
@@ -751,15 +752,19 @@ class Unibase:
                 if version == 14:
                     self._rebuild_sources_schema(conn, 15, SOURCES_SCHEMA)
                     version = 15
-                if version == 15:
-                    conn.executescript("begin immediate;\n" + USAGE_HISTORY_SCHEMA + "pragma user_version=16; commit;")
-                    version = 16
-                if version == 16:
-                    conn.executescript("begin immediate;\n" + CODEX_ARCHIVE_SCHEMA + "pragma user_version=17; commit;")
-                    version = 17
-                if version == 17:
-                    conn.executescript("begin immediate;\n" + USAGE_HISTORY_SCHEMA + "pragma user_version=18; commit;")
-
+                if 15 <= version < SCHEMA_VERSION:
+                    conn.executescript(
+                        "begin immediate;\n"
+                        "drop trigger if exists restore_frozen_estimate;\n"
+                        + USAGE_HISTORY_SCHEMA + OBSERVATION_SCHEMA + CODEX_ARCHIVE_SCHEMA
+                        + f"pragma user_version = {SCHEMA_VERSION}; commit;"
+                    )
+                if "historical_pricing" not in {row[1] for row in conn.execute("pragma table_info(app_settings)")}:
+                    if not conn.in_transaction:
+                        conn.execute("begin immediate")
+                    # Another process may have completed this migration while we waited.
+                    if "historical_pricing" not in {row[1] for row in conn.execute("pragma table_info(app_settings)")}:
+                        conn.execute("alter table app_settings add column historical_pricing integer not null default 1")
 
     @staticmethod
     def _rebuild_sources_schema(conn: sqlite3.Connection, version: int, schema: str) -> None:
@@ -836,6 +841,7 @@ class Unibase:
         sources: list[dict],
         models: list[dict],
         non_working_weekdays: list[int] | None = None,
+        historical_pricing: bool | None = None,
     ) -> dict:
         with OPERATION_LOCKS.acquire("maintenance"):
             if self.active_operation():
@@ -845,6 +851,8 @@ class Unibase:
                 current = conn.execute("select * from app_settings where id = 1").fetchone()
                 if int(current["revision"]) != revision:
                     raise RevisionConflict("Settings changed since this draft was opened")
+                current_history = bool(current["historical_pricing"])
+                requested_history = current_history if historical_pricing is None else historical_pricing
                 current_weekdays = load_non_working_weekdays(current["non_working_weekdays"])
                 requested_weekdays = (
                     current_weekdays
@@ -897,13 +905,24 @@ class Unibase:
                     [(name, utc_now()) for name, item in zip(model_names, models) if not item["enabled"]],
                 )
                 conn.execute(
-                    "update app_settings set revision = revision + 1, merge_models_across_providers = ?, non_working_weekdays = ?, ignore_codex_auto_review = 0, experimental_codex_deduplication = 1, ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ? where id = 1",
-                    (int(merge_models_across_providers), json.dumps(requested_weekdays, separators=(",", ":")), utc_now()),
+                    """
+                    update app_settings set revision = revision + 1, generation = generation + ?,
+                        historical_pricing = ?, merge_models_across_providers = ?, non_working_weekdays = ?,
+                        ignore_codex_auto_review = 0, experimental_codex_deduplication = 1,
+                        ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ?
+                    where id = 1
+                    """,
+                    (
+                        int(requested_history != current_history), int(requested_history),
+                        int(merge_models_across_providers), json.dumps(requested_weekdays, separators=(",", ":")),
+                        utc_now(),
+                    ),
                 )
             if maintenance_required:
                 self.rebuild_active_events()
             result = self.settings()
             result["_maintenance_required"] = maintenance_required
+            result["_historical_pricing_changed"] = requested_history != current_history
             return result
 
     def register_source(self, source: DiscoveredSource) -> None:
