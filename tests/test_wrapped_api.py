@@ -534,7 +534,9 @@ class WrappedTests(unittest.TestCase):
             patch.object(dashboard_api, "PRICING_DISK_CACHE_PATH", disk),
             patch.object(dashboard_api, "FALLBACK_PRICING", {"a": {"output_cost_per_token": 0.01}}),
             patch.object(dashboard_api, "WRAPPED_ENABLED", True),
-            patch.dict(dashboard_api.os.environ, {"METERMESH_WRAPPED_ENABLED": "1"}),
+            patch.dict(dashboard_api.os.environ, {
+                "METERMESH_WRAPPED_ENABLED": "1", "METERMESH_FREEZE_ESTIMATES": "0",
+            }),
             patch.object(dashboard_api, "urlopen", side_effect=[
                 TimeoutError("upstream connection details"), catalog(0.03), catalog(0.04),
             ]) as network,
@@ -586,6 +588,7 @@ class WrappedTests(unittest.TestCase):
             patch.object(dashboard_api, "PRICING_CACHE", {"expires_at": 0.0, "pricing": None}),
             patch.object(dashboard_api, "PRICING_DISK_CACHE_PATH", disk),
             patch.object(dashboard_api, "FALLBACK_PRICING", fallback),
+            patch.dict(dashboard_api.os.environ, {"METERMESH_FREEZE_ESTIMATES": "0"}),
             patch.object(dashboard_api, "urlopen", side_effect=AssertionError("external pricing fetch")) as network,
         ):
             def read():

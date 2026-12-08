@@ -2165,6 +2165,13 @@ th.num .table-sort-trigger {
   color: var(--text-tertiary);
 }
 
+.settings-history-sync {
+  align-self: center;
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
 .weekday-preference {
   justify-content: space-between;
   flex-wrap: wrap;

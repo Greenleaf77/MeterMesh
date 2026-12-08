@@ -1,4 +1,5 @@
 import json
+import os
 import sqlite3
 import tempfile
 import threading
@@ -11,7 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import dashboard_api
+import export_server
 import unibase
+import wrapped_usage
 
 
 class SettingsApiTests(unittest.TestCase):
@@ -119,6 +122,108 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(schedule.call_args.kwargs["cliproxy_live_db"], self.cliproxy_db_path)
         self.assertEqual(status, 409)
         self.assertIn("error", conflict)
+
+    def test_historical_pricing_sync_and_toggle_update_all_local_views(self):
+        model = "historical-settings-test"
+        self.db.add_event("codex-live", None, {
+            "provider": "codex",
+            "event_key": "history",
+            "stream_key": "history",
+            "timestamp_utc": "2026-07-16T12:00:00Z",
+            "occurred_at": 1784203200,
+            "model": model,
+            "semantics": "exact",
+            "classification": "usage_update",
+            "input_tokens": 20,
+            "output_tokens": 10,
+        }, 1)
+        self.db.rebuild_active_events()
+        pricing = {
+            "source": "LiteLLM live", "url": "", "loaded_at": "now", "error": None,
+            "catalog_version": "original", "fallback": {},
+            "models": {model: {"input_cost_per_token": 0.01, "output_cost_per_token": 0.03}},
+        }
+        changed = {
+            **pricing, "catalog_version": "updated",
+            "models": {model: {"input_cost_per_token": 0.02, "output_cost_per_token": 0.06}},
+        }
+        export = export_server.ExportCacheManager(self.path, host_id="pricing-settings", cooldown_seconds=0)
+        flag = "METERMESH_FREEZE_ESTIMATES"
+        with (
+            patch.dict(os.environ, {"METERMESH_WRAPPED_ENABLED": "1"}),
+            patch.object(dashboard_api, "load_pricing", return_value=pricing) as load_pricing,
+            patch.object(dashboard_api, "schedule_historical_pricing_sync") as background_sync,
+        ):
+            os.environ.pop(flag, None)
+            status, settings = self.request("/api/settings")
+            self.assertEqual(status, 200)
+            self.assertTrue(settings["historical_pricing"]["enabled"])
+            self.assertEqual(settings["historical_pricing"]["frozen_events"], 0)
+            self.assertIsNone(settings["historical_pricing"]["env_override"])
+            body = {
+                "revision": settings["revision"],
+                "merge_models_across_providers": settings["merge_models_across_providers"],
+                "non_working_weekdays": settings["non_working_weekdays"],
+                "sources": [
+                    {"source_id": row["source_id"], "enabled": row["enabled"]}
+                    for rows in settings["sources"].values() for row in rows
+                ],
+                "models": [],
+            }
+            sync = "/api/pricing/historical/sync"
+            self.assertEqual(self.request(sync, "POST", {"unexpected": True})[0], 400)
+            status, result = self.request(sync, "POST", {})
+            self.assertEqual(status, 200)
+            self.assertEqual(result["frozen_events"], 1)
+            load_pricing.assert_any_call(self.path.resolve().with_name("pricing-cache.json"), force=True)
+
+            load_pricing.return_value = changed
+            usage_url = "/api/usage?provider=codex&host=local&range=all"
+            requests_url = "/api/requests?provider=codex&host=local&range=all&group=none"
+            wrapped_kwargs = {"year": 2026, "host": "local", "pricing": changed}
+            before = wrapped_usage.load_wrapped_usage(self.path, **wrapped_kwargs)
+            self.assertIs(before, wrapped_usage.load_wrapped_usage(self.path, **wrapped_kwargs))
+            self.assertAlmostEqual(before["value"]["total_cost_usd"], 0.5)
+            before_generation = self.db.settings()["generation"]
+            self.assertTrue(export.rebuild_from_unibase())
+            before_hash = export.current().sha256
+            self.assertAlmostEqual(self.request(usage_url)[1]["totals"]["cost_usd"], 0.5)
+            self.assertEqual(self.request(requests_url)[1]["items"][0]["cost_title"], "Historical estimate")
+
+            self.assertEqual(self.request("/api/settings", "POST", {**body, "historical_pricing": 0})[0], 400)
+            status, disabled = self.request("/api/settings", "POST", {**body, "historical_pricing": False})
+            self.assertEqual(status, 200)
+            self.assertFalse(disabled["historical_pricing"]["enabled"])
+            self.assertEqual(disabled["historical_pricing"]["frozen_events"], 1)
+            self.assertEqual(disabled["revision"], body["revision"] + 1)
+            self.assertEqual(disabled["unibase"]["generation"], before_generation + 1)
+            self.assertTrue(export.rebuild_from_unibase())
+            self.assertNotEqual(export.current().sha256, before_hash)
+            self.assertAlmostEqual(self.request(usage_url)[1]["totals"]["cost_usd"], 1.0)
+            self.assertEqual(self.request(requests_url)[1]["items"][0]["cost_title"], "Live catalog estimate")
+            after = wrapped_usage.load_wrapped_usage(self.path, **wrapped_kwargs)
+            self.assertIsNot(before, after)
+            self.assertAlmostEqual(after["value"]["total_cost_usd"], 1.0)
+
+            with patch.dict(os.environ, {flag: "1"}):
+                override = self.request("/api/settings")[1]["historical_pricing"]
+                self.assertTrue(override["env_override"])
+                self.assertTrue(override["enabled"])
+                self.assertAlmostEqual(self.request(usage_url)[1]["totals"]["cost_usd"], 0.5)
+
+            status, reenabled = self.request("/api/settings", "POST", {
+                **body, "revision": disabled["revision"], "historical_pricing": True,
+            })
+            self.assertEqual(status, 200)
+            self.assertTrue(reenabled["historical_pricing"]["enabled"])
+            self.assertEqual(reenabled["unibase"]["generation"], before_generation + 2)
+            background_sync.assert_called_once_with(self.path)
+            self.assertAlmostEqual(self.request(usage_url)[1]["totals"]["cost_usd"], 0.5)
+            with patch.dict(os.environ, {flag: "0"}):
+                override = self.request("/api/settings")[1]["historical_pricing"]
+                self.assertFalse(override["env_override"])
+                self.assertFalse(override["enabled"])
+                self.assertAlmostEqual(self.request(usage_url)[1]["totals"]["cost_usd"], 1.0)
 
     def test_models_are_grouped_globally_and_disabled_across_stats_and_requests(self):
         for provider in ("claude", "opencode", "antigravity"):

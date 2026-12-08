@@ -88,6 +88,98 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             "cost_kind": cost_kind,
         }, 1)
 
+    def test_v1_snapshot_estimates_are_used_with_freezing_disabled(self):
+        day = "2026-07-16T12:00:00Z"
+        self._add_event(self.local_db, "claude", "local", "session", day, model="mixed-pricing")
+        self._add_event(
+            self.remote_db, "claude", "remote", "session", day, model="mixed-pricing",
+            cost_usd=4.25, cost_kind="estimated",
+        )
+        self._add_event(
+            self.remote_db, "claude", "stored-only", "session", day, model="no-catalog-rate",
+            cost_usd=0.75, cost_kind="estimated",
+        )
+        self.local_db.rebuild_active_events()
+        self.remote_db.rebuild_active_events()
+        snapshot = self.local_db_path.parent / "inbox" / "remote.mm.sqlite"
+        meta = host_snapshots.export_host_snapshot(self.remote_db_path, snapshot, host_id="peer-estimates")
+        self.assertEqual(meta["format_version"], 1)
+        self.assertEqual(host_snapshots.sync_inbox_snapshots(
+            self.local_db_path, local_host_id="local-box",
+        ), [])
+
+        pricing = {
+            **self.pricing,
+            "models": {"mixed-pricing": {"input_cost_per_token": 0.01}},
+            "fallback": {},
+        }
+        with patch.dict(os.environ, {"METERMESH_FREEZE_ESTIMATES": "0"}), patch.object(
+            dashboard_api, "load_pricing", return_value=pricing,
+        ):
+            usage = dashboard_api.load_unibase_usage(
+                self.local_db_path, host="all", local_host_id="local-box", pricing=pricing,
+            )
+            wrapped = wrapped_usage.load_wrapped_usage(
+                self.local_db_path, year=2026, host="all", local_host_id="local-box", pricing=pricing,
+            )
+            requests = dashboard_api.load_requests(
+                self.local_db_path, host="peer-estimates", local_host_id="local-box",
+            )
+        # The local event is repriced from its 100 fresh, 10 read, and 20 written tokens.
+        self.assertAlmostEqual(usage["totals"]["cost_usd"], 6.3)
+        self.assertAlmostEqual(usage["cost"]["estimated"], 6.3)
+        self.assertEqual(usage["cost"]["recorded"], 0)
+        self.assertEqual(usage["pricing"]["missing_models"], [])
+        self.assertAlmostEqual(wrapped["value"]["total_cost_usd"], 6.3)
+        self.assertEqual({(row["cost"], row["cost_kind"]) for row in requests["items"]}, {
+            (4.25, "estimated"), (0.75, "estimated"),
+        })
+
+    def test_sender_disabling_historical_pricing_omits_frozen_estimates_from_export(self):
+        day = "2026-07-16T12:00:00Z"
+        self._add_event(
+            self.remote_db, "claude", "est-1", "session", day, model="mixed-pricing",
+            cost_usd=4.25, cost_kind="estimated",
+        )
+        self._add_event(
+            self.remote_db, "opencode", "rec-1", "session", day, model="mixed-pricing",
+            cost_usd=1.50, cost_kind="recorded",
+        )
+        self.remote_db.rebuild_active_events()
+
+        # Sender has historical_pricing OFF in app_settings -> exported snapshot must not carry frozen 'estimated'.
+        with self.remote_db.connect() as conn:
+            conn.execute("update app_settings set historical_pricing = 0 where id = 1")
+        snap_off = self.root / "sender-off.mm.sqlite"
+        with patch.dict(os.environ):
+            os.environ.pop("METERMESH_FREEZE_ESTIMATES", None)
+            host_snapshots.export_host_snapshot(self.remote_db_path, snap_off, host_id="sender-toggle")
+        with sqlite3.connect(snap_off) as conn:
+            rows_off = dict(
+                conn.execute("select event_key, cost_usd || ':' || cost_kind from active_events").fetchall()
+            )
+            raw_off = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute("select event_key, cost_usd, cost_kind from active_events").fetchall()
+            }
+        self.assertEqual(raw_off["est-1"], (None, "unavailable"))
+        self.assertEqual(raw_off["rec-1"], (1.50, "recorded"))
+
+        # Re-enabling historical_pricing on sender restores 'estimated' in newly exported snapshot.
+        with self.remote_db.connect() as conn:
+            conn.execute("update app_settings set historical_pricing = 1 where id = 1")
+        snap_on = self.root / "sender-on.mm.sqlite"
+        with patch.dict(os.environ):
+            os.environ.pop("METERMESH_FREEZE_ESTIMATES", None)
+            host_snapshots.export_host_snapshot(self.remote_db_path, snap_on, host_id="sender-toggle")
+        with sqlite3.connect(snap_on) as conn:
+            raw_on = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute("select event_key, cost_usd, cost_kind from active_events").fetchall()
+            }
+        self.assertEqual(raw_on["est-1"], (4.25, "estimated"))
+        self.assertEqual(raw_on["rec-1"], (1.50, "recorded"))
+
     def test_export_privacy_schema_and_stdout_cli(self):
         self._add_event(
             self.remote_db, "claude", "ev-1", "sess-1", "2026-07-16T12:00:00Z",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.0 - 2026-12-08
+
+- Added **Historical API rates** (on by default) backed by a bundled compact LiteLLM historical pricing seed (`pricing_history_seed.json`, covering 2025-12 through 2026-12-08 across 1,573 changed/removed models, plus `scripts/build_pricing_history_seed.py` for release refreshes) and automatic post-seed monthly snapshot sync (`pricing-history/<YYYY-MM>.json` using TOCTOU-safe `dir_fd` + `O_NOFOLLOW` + `O_NONBLOCK` + kernel-atomic `os.link`).
+- Added local append-only estimate freezing in Unibase schema v16 (`usage_history.py`, `estimate_tariffs`, `frozen_estimates`, `restore_frozen_estimate` range-checked trigger, `app_settings.historical_pricing`, atomic `generation` invalidation for Wrapped and export snapshots, cold-start protection against cementing `bundled fallback`, and `METERMESH_FREEZE_ESTIMATES` env override for CLI/Docker).
+- Updated Dashboard, Requests, Wrapped, and host snapshot v1 export to respect the effective Historical API rates setting (toggling on/off switches instantaneously without losing frozen history; exporting hosts omit frozen `estimated` amounts when disabled while preserving `recorded` costs).
+- Added minimalist UI controls: **Historical API rates** toggle + **Sync rates** button (`POST /api/pricing/historical/sync`) in Settings → General → Preferences, a one-line pricing mode note in the **API estimate** hero card, and cost-basis tooltips in Requests.
+
 ## 2.6.1 - 2026-12-06
 
 - Renamed the Settings → General `Sources` section to `Local sources` with explicit copy explaining that these entries index local sources on this machine into the local Unibase.

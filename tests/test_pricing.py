@@ -511,6 +511,7 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(handler.usage_payload(filters)["pricing"]["source"], "LiteLLM live")
 
         self.clock = 700
+        dashboard_api.sync_historical_pricing_snapshots(handler.unibase_path, refresh_live=True)
         stale = handler.usage_payload(filters)["pricing"]
         self.assertEqual(stale["source"], "LiteLLM cached")
         self.assertEqual(stale["loaded_at"], live["loaded_at"])
@@ -523,12 +524,13 @@ class PricingTests(unittest.TestCase):
         self.assertEqual(handler.usage_payload(filters)["pricing"]["error"], "TimeoutError")
 
         self.clock = 730
+        dashboard_api.sync_historical_pricing_snapshots(handler.unibase_path, refresh_live=True)
         still_stale = handler.usage_payload(filters)["pricing"]
         self.assertEqual(still_stale["source"], "LiteLLM cached")
         self.assertEqual(still_stale["loaded_at"], live["loaded_at"])
         self.assertEqual(still_stale["error"], "OSError")
 
-    def test_startup_warms_pricing_and_request_recovery_persists_it(self):
+    def test_startup_warms_pricing_and_background_recovery_persists_it(self):
         handler = self.usage_handler()
         filters = handler.filters_from_query("range=all&chart_range=all")
         self.fetch.side_effect = [TimeoutError(), response(), TimeoutError()]
@@ -540,11 +542,13 @@ class PricingTests(unittest.TestCase):
         def warmup():
             startup.server.assert_called_once()
             self.assertEqual(dashboard_api.PRICING_DISK_CACHE_PATH, self.cache_path)
-            self.assertEqual(dashboard_api.load_pricing()["source"], "bundled fallback")
+            startup.thread.call_args.kwargs["target"]()
+            self.assertEqual(handler.usage_payload(filters)["pricing"]["source"], "bundled fallback")
 
         def serve():
             startup.thread.return_value.start.assert_called_once_with()
             self.clock = 130
+            dashboard_api.sync_historical_pricing_snapshots(handler.unibase_path, refresh_live=True)
             self.assertEqual(handler.usage_payload(filters)["pricing"]["source"], "LiteLLM live")
 
         startup.thread.return_value.start.side_effect = warmup
@@ -570,9 +574,8 @@ class PricingTests(unittest.TestCase):
         for callback in (bootstrap, schedule_initial, schedule_periodic):
             self.assertEqual(callback.call_args.kwargs["zcode_live_db"], zcode_path)
             self.assertEqual(callback.call_args.kwargs["cliproxy_live_db"], cliproxy_path)
-        startup.thread.assert_called_once_with(
-            target=dashboard_api.load_pricing, name="metermesh-pricing-warmup", daemon=True,
-        )
+        self.assertEqual(startup.thread.call_args.kwargs["name"], "metermesh-historical-pricing")
+        self.assertTrue(startup.thread.call_args.kwargs["daemon"])
         startup.server.return_value.serve_forever.assert_called_once_with()
         dashboard_api.PRICING_CACHE.clear()
         offline = dashboard_api.load_pricing()

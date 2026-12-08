@@ -73,10 +73,15 @@ test("General lists all six source groups, including an uninstalled CLIProxy sou
     providerOptions, settingsOpen: true, settingsActiveTab: "general",
     settingsData: {
       sources: { cliproxy: [{ source_id: "cliproxy-live", label: "Live CLIProxy", original: true, status: "not_installed" }] },
+      historical_pricing: {
+        enabled: false, env_override: false, seed_covered_through: "2026-12-08",
+        frozen_events: 17, last_sync_error: "GitHub rate limit"
+      },
       unibase: { counts: {} }
     },
     settingsDraft: { sources: [], non_working_weekdays: [] },
     settingsLoading: false, settingsError: null, settingsApplyPending: false, settingsApplied: false,
+    historicalRatesSyncPending: false,
     resetConfirmOpen: false, weekdayOptions: [], settingsIsDirty: () => false,
     escapeHtml: String, full: String, formatMegabytes: String
   });
@@ -85,6 +90,10 @@ test("General lists all six source groups, including an uninstalled CLIProxy sou
     ["CODEX", "CLAUDE", "OPENCODE", "ANTIGRAVITY", "ZCODE", "CLIPROXY"]
   );
   assert.match(html, /<h3>Local sources<\/h3>/);
+  assert.match(html, /id="settings-merge-models"[\s\S]*id="settings-historical-pricing"[^>]*\bdisabled[\s\S]*Non-working days/);
+  assert.match(html, /2026-12\) and saves estimates locally · 17 frozen · Overridden by METERMESH_FREEZE_ESTIMATES · GitHub rate limit/);
+  assert.match(html, /id="sync-historical-rates"[^>]*>Sync rates<\/button>/);
+  assert.match(source, /fetch\("\/api\/pricing\/historical\/sync",\s*\{\s*method: "POST"/);
   assert.doesNotMatch(html, /<h3>Remote hosts<\/h3>/);
   assert.match(html, /Live CLIProxy[\s\S]*class="source-status status-not_installed">Not installed/);
 });
@@ -134,6 +143,7 @@ test("General renders read-only Remote hosts section with cached peers, uncached
     },
     settingsDraft: { sources: [], non_working_weekdays: [] },
     settingsLoading: false, settingsError: null, settingsApplyPending: false, settingsApplied: false,
+    historicalRatesSyncPending: false,
     resetConfirmOpen: false, weekdayOptions: [], settingsIsDirty: () => false,
     escapeHtml, full: (n) => Number(n || 0).toLocaleString("en-US"), formatMegabytes: String,
     formatTimestamp: (v) => String(v || "Unknown")
@@ -206,6 +216,7 @@ test("Settings Restore handles reload failure retry without repeating POST, sess
   vm.runInContext(`
     let settingsOpen = true, settingsLoading = false, settingsError = null;
     let settingsApplyPending = false, settingsApplied = false, settingsActiveTab = "general";
+    let historicalRatesSyncPending = false;
     let settingsSessionId = 1, resetConfirmOpen = false, resetConfirmation = "", operationPollTimer = null;
     const settingsRestoringHosts = new Set();
     const settingsRestoredDuringLoad = new Set();

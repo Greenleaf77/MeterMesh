@@ -38,8 +38,9 @@ from unibase import (
     sanitize_error,
     utc_now,
 )
+from usage_history import parse_historical_pricing_override
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.7.0"
 SNAPSHOT_FORMAT_VERSION = 1
 SNAPSHOT_SUFFIX = ".mm.sqlite"
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
@@ -899,6 +900,8 @@ def export_host_snapshot(
     placeholders = ", ".join("?" for _ in ACTIVE_EVENT_COLUMNS)
     model_idx = ACTIVE_EVENT_COLUMNS.index("model")
     native_idx = ACTIVE_EVENT_COLUMNS.index("native_provider_id")
+    cost_usd_idx = ACTIVE_EVENT_COLUMNS.index("cost_usd")
+    cost_kind_idx = ACTIVE_EVENT_COLUMNS.index("cost_kind")
     exported_at = utc_now()
 
     try:
@@ -925,6 +928,17 @@ def export_host_snapshot(
                         source_generation = (int(gen_row[0]), str(gen_row[1] or ""))
                 except (sqlite3.Error, ValueError, TypeError):
                     source_generation = None
+                env_override = parse_historical_pricing_override()
+                if env_override is not None:
+                    export_estimated = env_override
+                else:
+                    try:
+                        hp_row = src_conn.execute(
+                            "select historical_pricing from main.app_settings where id = 1"
+                        ).fetchone()
+                        export_estimated = True if hp_row is None else bool(hp_row[0])
+                    except sqlite3.Error:
+                        export_estimated = True
                 last_scan_row = src_conn.execute(
                     "select max(last_successful_scan) from sources where enabled = 1 and last_successful_scan is not null"
                 ).fetchone()
@@ -943,6 +957,9 @@ def export_host_snapshot(
                         mutable[model_idx] = _export_safe_identifier(mutable[model_idx], fallback="(unknown)")
                         if mutable[native_idx] is not None:
                             mutable[native_idx] = _export_safe_identifier(mutable[native_idx], fallback="") or None
+                        if not export_estimated and mutable[cost_kind_idx] == "estimated":
+                            mutable[cost_usd_idx] = None
+                            mutable[cost_kind_idx] = "unavailable"
                         sanitized_batch.append(tuple(mutable))
                     dst_conn.executemany(
                         f"insert into active_events ({col_list}) values ({placeholders})",

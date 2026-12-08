@@ -33,6 +33,49 @@ class UnibaseFoundationTests(unittest.TestCase):
         with self.db.connect(readonly=True) as conn:
             self.assertIn("color_slot", {row[1] for row in conn.execute("pragma table_info(known_models)")})
 
+    def create_v15_database(self, path):
+        with sqlite3.connect(path, factory=unibase.ClosingConnection) as conn:
+            conn.executescript(unibase.MIGRATION_1)
+            conn.execute("insert into app_settings(id, generation, created_at, updated_at) values (1, 7, 'old', 'old')")
+            conn.execute("pragma user_version = 15")
+
+    def test_estimate_history_schema_on_fresh_and_v15_databases(self):
+        old_path = self.root / "v15.sqlite3"
+        self.create_v15_database(old_path)
+        old_db = unibase.Unibase(old_path, migrate=False)
+        old_db.register_source(unibase.DiscoveredSource(
+            "old-source", "claude", "live", self.root, "live", "Existing source", True, 1000, None, None, "ready",
+        ))
+        upgraded = unibase.Unibase(old_path)
+        for db, generation in ((self.db, 0), (upgraded, 7)):
+            with self.subTest(generation=generation), db.connect(readonly=True) as conn:
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
+                self.assertEqual(conn.execute("select generation from app_settings").fetchone()[0], generation)
+                self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
+                self.assertEqual(conn.execute("select count(*) from frozen_estimates").fetchone()[0], 0)
+                self.assertEqual(conn.execute("select count(*) from estimate_tariffs").fetchone()[0], 0)
+                self.assertIsNotNone(conn.execute(
+                    "select 1 from sqlite_schema where type = 'trigger' and name = 'restore_frozen_estimate'"
+                ).fetchone())
+        self.assertEqual(upgraded.sources()[0]["source_id"], "old-source")
+
+    def test_estimate_history_schema_failure_rolls_back_ddl(self):
+        for version in (0, 15):
+            path = self.root / f"failure-v{version}.sqlite3"
+            if version == 15:
+                self.create_v15_database(path)
+            with self.subTest(version=version), patch.object(
+                unibase, "USAGE_HISTORY_SCHEMA", unibase.USAGE_HISTORY_SCHEMA + "create table ;",
+            ), self.assertRaises(sqlite3.OperationalError):
+                unibase.Unibase(path)
+            with sqlite3.connect(path, factory=unibase.ClosingConnection) as conn:
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], version)
+                names = {row[0] for row in conn.execute("select name from sqlite_schema")}
+                self.assertEqual("app_settings" in names, version == 15)
+                self.assertTrue(names.isdisjoint({
+                    "frozen_estimates", "estimate_tariffs", "restore_frozen_estimate", "active_events_unpriced",
+                }))
+
     def test_fnv1a32_utf8_vectors(self):
         self.assertEqual(unibase.fnv1a32_utf8(""), 2166136261)
         self.assertEqual(unibase.fnv1a32_utf8("a"), 3826002220)
@@ -156,7 +199,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated = unibase.Unibase(database.path)
 
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
@@ -218,7 +261,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated.rebuild_active_events()
         self.assertEqual(migrated.active_event_rows()[0]["cache_write_1h_tokens"], 4)
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
 
     def check_source_constraint_migration(self, version):
@@ -261,7 +304,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         upgraded = unibase.Unibase(path)
 
         with upgraded.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
@@ -395,6 +438,16 @@ class UnibaseFoundationTests(unittest.TestCase):
 
         migrate.assert_not_called()
         self.assertEqual(database.settings()["state"], "ready")
+
+    def test_existing_v15_and_v16_add_historical_pricing_default(self):
+        for version in (15, 16):
+            with self.subTest(version=version), self.db.connect() as conn:
+                conn.execute("alter table app_settings drop column historical_pricing")
+                conn.execute(f"pragma user_version = {version}")
+            reopened = unibase.Unibase(self.db_path)
+            self.assertEqual(reopened.settings()["historical_pricing"], 1)
+            with reopened.connect(readonly=True) as conn:
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 16)
 
     def test_version_five_database_adds_failed_request_columns(self):
         with self.db.connect() as conn:
