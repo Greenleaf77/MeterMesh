@@ -73,9 +73,17 @@ from http_peer_sync import (
     get_peer_sync_manager,
     resolve_peers_file,
 )
+from local_archives import (
+    ArchiveError, ArchiveHostMismatch, LocalArchives, VERIFICATION_SCOPE,
+    _cutoff as parse_archive_cutoff,
+    _database_has_indexed_events,
+    _uuid as validate_archive_id,
+    has_enabled_archives, run_archive_cli, sync_archives,
+)
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
 from unibase import (
+    advisory_unibase_write_lock as _advisory_unibase_write_lock,
     OPERATION_LOCKS,
     PROVIDERS as SOURCE_PROVIDERS,
     ClosingConnection,
@@ -2732,7 +2740,10 @@ def _diagnostics_from_unibase(
 ) -> dict:
     providers = SOURCE_PROVIDERS if provider == "all" else (provider,)
     include_local = True if ctx is None else ctx.includes_local
-    source_rows = [row for row in unibase.sources() if row["provider"] in providers] if include_local else []
+    source_rows = [
+        row for row in unibase.sources() if row["provider"] in providers and row["kind"] != "local_archive"
+    ] if include_local else []
+    local_archives = LocalArchives(unibase).summary() if include_local else None
     provider_breakdown = {}
     for name in providers:
         provider_groups = [row for row in groups if row["provider"] == name]
@@ -2744,6 +2755,7 @@ def _diagnostics_from_unibase(
             "error_sources": sum(row["discovery_status"] == "error" for row in provider_sources),
         }
     conflicts: int | None
+    archive_estimate_conflicts = []
     if include_local:
         with unibase.connect(readonly=True) as conn:
             conflicts = int(
@@ -2760,6 +2772,14 @@ def _diagnostics_from_unibase(
                     (provider, provider),
                 ).fetchone()[0]
             )
+            archive_estimate_conflicts = [
+                {"provider": row["provider"], "count": row["count"]}
+                for row in conn.execute("""
+                    select provider, count from diagnostic_events
+                    where kind = 'archive_frozen_estimate_conflict' and (? = 'all' or provider = ?)
+                    order by provider
+                """, (provider, provider))
+            ]
     else:
         conflicts = None
     summary = {
@@ -2826,6 +2846,8 @@ def _diagnostics_from_unibase(
         "host": host_scope,
         "summary": summary,
         "rows": [],
+        "local_archives": local_archives,
+        "archive_frozen_estimate_conflicts": archive_estimate_conflicts,
         "provider_breakdown": provider_breakdown,
         "sources": safe_sources,
         "remote_hosts": remote_hosts,
@@ -3627,7 +3649,7 @@ def display_path(path: Path) -> str:
 
 def unibase_freshness(database: Unibase, provider: str = "all") -> str | None:
     with database.connect(readonly=True) as conn:
-        clauses = ["enabled = 1", "discovery_status != 'not_installed'"]
+        clauses = ["enabled = 1", "kind != 'local_archive'", "discovery_status != 'not_installed'"]
         params: list[object] = []
         if provider != "all":
             clauses.append("provider = ?")
@@ -3695,6 +3717,7 @@ def settings_payload(
             select s.*, coalesce(sum(sf.size), 0) size_bytes
             from main.sources s
             left join main.source_files sf on sf.source_id = s.source_id
+            where s.kind != 'local_archive'
             group by s.source_id
             order by s.provider, s.priority desc, coalesce(s.snapshot_date, '') desc, s.source_id
             """
@@ -3724,7 +3747,7 @@ def settings_payload(
         counts = {
             "active_events": int(conn.execute("select count(*) from main.active_events").fetchone()[0]),
             "retained_variants": int(conn.execute("select count(*) from main.event_variants").fetchone()[0]),
-            "sources": int(conn.execute("select count(*) from main.sources").fetchone()[0]),
+            "sources": len(rows),
         }
         remote_hosts = [record.to_public_dict() for record in ctx.all_remotes]
         conn.commit()
@@ -3768,6 +3791,7 @@ def settings_payload(
         "historical_pricing": history_status,
         "non_working_weekdays": load_non_working_weekdays(settings["non_working_weekdays"]),
         "sources": groups,
+        "local_archives": LocalArchives(database).summary(),
         "models": model_groups,
         "remote_hosts": remote_hosts,
         "forgotten_hosts": forgotten_hosts,
@@ -3792,6 +3816,7 @@ def import_registered_source(
     force_full_scan: bool = False,
     non_destructive: bool = False,
     *,
+    host_id: str | None = None,
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
 ) -> None:
@@ -3800,6 +3825,9 @@ def import_registered_source(
             return
         try:
             with database.source_transaction():
+                if source["kind"] == "local_archive":
+                    sync_archives(database, host_id=host_id, force=True)
+                    return
                 if source["provider"] == "codex":
                     state_path = codex_state_db if source["kind"] == "live" else None
                     import_codex_source(
@@ -3955,6 +3983,7 @@ def enabled_sources_for_import(
                 )
                 and not source["file_count"]
                 and not source["event_count"]
+                and not (source["provider"] == "codex" and source["last_successful_scan"])
                 and not database.source_file_keys(source["source_id"])
             ):
                 with database.connect() as conn:
@@ -3965,33 +3994,6 @@ def enabled_sources_for_import(
                 continue
         sources.append(source)
     return sources
-
-
-@contextmanager
-def _advisory_unibase_write_lock(unibase_path: Path, *, blocking: bool = True):
-    """Cross-process advisory write lock so CLI `export --refresh` coordinates with a live server."""
-    try:
-        import fcntl
-    except ImportError:
-        yield
-        return
-    lock_path = Path(unibase_path).expanduser().with_name(f".{Path(unibase_path).name}.write.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fd, mode)
-        except BlockingIOError as exc:
-            raise OperationConflict("Another MeterMesh process is currently updating Unibase") from exc
-        try:
-            yield
-        finally:
-            with suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        with suppress(OSError):
-            os.close(fd)
 
 
 def refresh_enabled_sources(
@@ -4033,6 +4035,7 @@ def refresh_enabled_sources(
                     raise OperationConflict("Unibase is empty; use Reset to rebuild it")
                 if database.active_operation():
                     raise OperationConflict("A Unibase operation is already running")
+                sync_archives(database, host_id=host_id, force=force_full_scan)
                 discovery_started_at = time.perf_counter()
                 register_default_sources(
                     database,
@@ -4054,7 +4057,8 @@ def refresh_enabled_sources(
                     flush=True,
                 )
                 for source in sources:
-                    if not source["enabled"] or source["discovery_status"] in {"incomplete", "ambiguous", "unavailable"}:
+                    if (not source["enabled"] or source["kind"] == "local_archive"
+                            or source["discovery_status"] in {"incomplete", "ambiguous", "unavailable"}):
                         continue
                     if (
                         not force_full_scan
@@ -4324,6 +4328,7 @@ def resync_worker(
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
     *,
+    host_id: str | None = None,
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
 ) -> None:
@@ -4333,9 +4338,12 @@ def resync_worker(
         with _advisory_unibase_write_lock(main_path, blocking=True):
             if database.settings()["state"] == "reset_empty":
                 raise RuntimeError("Cannot resync an empty Unibase; use Reset to rebuild it")
+            with OPERATION_LOCKS.acquire("maintenance"):
+                sync_archives(database, host_id=host_id, force=True)
             enabled_sources = enabled_sources_for_import(
                 database, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db, cliproxy_live_db=cliproxy_live_db,
             )
+            enabled_sources = [source for source in enabled_sources if source["kind"] != "local_archive"]
             total = len(enabled_sources)
             database.update_operation(operation_id, state="running", current=0, total=total)
             for index, source in enumerate(enabled_sources, 1):
@@ -4375,6 +4383,7 @@ def reset_worker(
     opencode_live_db: Path | None = None,
     codex_state_db: Path | None = None,
     *,
+    host_id: str | None = None,
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
 ) -> None:
@@ -4383,10 +4392,12 @@ def reset_worker(
     try:
         with _advisory_unibase_write_lock(main_path, blocking=True):
             main.update_operation(operation_id, state="running", current=0, total=0)
-            codex_live_requires_state = codex_state_db is not None
+            preserve_frozen = has_enabled_archives(main)
+            codex_live_requires_state = codex_state_db is not None or preserve_frozen
             enabled_sources = enabled_sources_for_import(
                 main, opencode_live_db, codex_state_db, zcode_live_db=zcode_live_db, cliproxy_live_db=cliproxy_live_db,
             )
+            enabled_sources = [source for source in enabled_sources if source["kind"] != "local_archive"]
             if staging_path.exists():
                 staging_path.unlink()
             with (
@@ -4395,9 +4406,10 @@ def reset_worker(
             ):
                 source_conn.backup(destination)
             staging = Unibase(staging_path)
-            staging.reset(allow_active_operation=True)
+            staging.reset(allow_active_operation=True, preserve_frozen_estimates=preserve_frozen)
             with staging.connect() as conn:
                 conn.execute("update app_settings set state = 'ready' where id = 1")
+            sync_archives(staging, host_id=host_id, force=True, host_check_db=main)
             total = len(enabled_sources)
             main.update_operation(operation_id, state="running", current=0, total=total)
             for index, source in enumerate(enabled_sources, 1):
@@ -4871,6 +4883,58 @@ def render_error_page(message: str, db_path: Path) -> str:
 </html>"""
 
 
+ARCHIVE_ACTIONS = {"create", "verify", "toggle", "retire-codex", "delete"}
+ARCHIVE_ENTRY_FIELDS = (
+    "archive_id", "enabled", "verification", "verified_at", "integrity_verified_at", "created_at",
+    "byte_size", "variant_count", "covered_file_count", "codex_covered_file_count", "unique_event_count",
+    "superseded",
+)
+ARCHIVE_CREATE_RESULT_FIELDS = (
+    "archive_id", "restored_events", "full_projection_events", "byte_size",
+    "file_verified_for_retirement", "excluded_live_files",
+)
+ARCHIVE_CREATE_RESULT_KEY = "last_archive_create_result"
+
+
+def _public_archive_error(error) -> str | None:
+    if error is None:
+        return None
+    # Parity failures include an internal event identifier for local CLI diagnosis.
+    text, separator, _ = str(error).partition(" restore parity failed at ")
+    if separator:
+        text += " restore parity failed"
+    return sanitize_error(text)
+
+
+def _public_archive_entry(entry: dict) -> dict:
+    return {**{key: entry.get(key) for key in ARCHIVE_ENTRY_FIELDS}, "error": _public_archive_error(entry.get("error"))}
+
+
+def archive_create_worker(
+    database: Unibase, operation_id: str, *, before: str | None, host_id: str | None, codex_state_db: Path,
+) -> None:
+    try:
+        database.update_operation(operation_id, state="running")
+        result = LocalArchives(database, host_id=host_id, codex_state_db=codex_state_db).create(
+            before, operation_id=operation_id,
+        )
+        # Store only the latest compact receipt. Older operations can use the archive listing.
+        receipt = {key: result[key] for key in ARCHIVE_CREATE_RESULT_FIELDS}
+        with database.source_transaction(), database.connect() as conn:
+            conn.execute("insert or replace into meta(key, value) values (?, ?)", (
+                ARCHIVE_CREATE_RESULT_KEY, json.dumps({"operation_id": operation_id, "result": receipt}),
+            ))
+            database.update_operation(
+                operation_id, state="succeeded", current=1, total=1, generation=database.settings()["generation"],
+            )
+    except (ArchiveError, OperationConflict) as exc:
+        database.update_operation(operation_id, state="failed", error=_public_archive_error(exc))
+    except Exception:
+        database.update_operation(operation_id, state="failed", error="Could not create the local archive.")
+    finally:
+        _invalidate_federated_response_caches()
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     db_path: Path = DEFAULT_DB
     claude_projects_path: Path = DEFAULT_CLAUDE_PROJECTS
@@ -4907,6 +4971,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/settings":
                 self.serve_settings()
                 return
+            if parsed.path == "/api/archives":
+                if self.allow_same_origin():
+                    self.serve_archives()
+                return
             if parsed.path == "/api/unibase/status":
                 self.serve_unibase_status(parsed.query)
                 return
@@ -4927,6 +4995,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         print(f"[MeterMesh timing] request started: POST {parsed.path}", flush=True)
         try:
+            if not self.allow_same_origin():
+                return
             if parsed.path == "/api/settings":
                 self.apply_settings_request()
                 return
@@ -4950,6 +5020,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/hosts/unforget":
                 self.unforget_host_request()
+                return
+            prefix = "/api/archives/"
+            if parsed.path.startswith(prefix) and parsed.path[len(prefix):] in ARCHIVE_ACTIONS:
+                self.archive_request(parsed.path[len(prefix):])
                 return
             self.send_error(404)
         finally:
@@ -5153,7 +5227,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     and sync["state"] == "idle"
                 ):
                     with USAGE_RESPONSE_CACHE_LOCK:
-                        USAGE_RESPONSE_CACHE[cache_key] = (now, dict(payload))
+                        USAGE_RESPONSE_CACHE[cache_key] = (time.monotonic(), dict(payload))
                         USAGE_RESPONSE_CACHE.move_to_end(cache_key)
                         while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
                             USAGE_RESPONSE_CACHE.popitem(last=False)
@@ -5206,8 +5280,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def send_json(self, status: int, payload: dict) -> None:
         self.send_body(status, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    def read_json_body(self) -> dict:
+    def allow_same_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        try:
+            parsed = urlparse(origin) if origin is not None else None
+            matches_host = parsed is None or (
+                parsed.scheme in {"http", "https"}
+                and parsed.netloc.lower() == self.headers.get("Host", "").lower()
+                and parsed.hostname is not None
+                and not (parsed.path or parsed.params or parsed.query or parsed.fragment)
+            )
+        except ValueError:
+            matches_host = False
+        if matches_host and fetch_site not in {"cross-site", "same-site"}:
+            return True
+        self.send_json(403, {"error": "Cross-origin request rejected."})
+        return False
+
+    def read_json_body(self, *, allow_empty: bool = False) -> dict:
         content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if (
+            allow_empty and self.headers.get("Content-Length") in {None, "0"}
+            and not self.headers.get("Transfer-Encoding") and content_type in {"", "application/json"}
+        ):
+            return {}
         if content_type != "application/json":
             raise ValueError("JSON content type required")
         try:
@@ -5344,6 +5441,100 @@ class DashboardHandler(BaseHTTPRequestHandler):
             status = 503
         self.send_body(status, "application/json; charset=utf-8", json.dumps(payload).encode("utf-8"))
 
+    def serve_archives(self) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        database = Unibase(self.unibase_path, migrate=False)
+        archives = LocalArchives(database, host_id=self.host_id, blocking=False)
+        try:
+            try:
+                if database.active_operation():
+                    raise OperationConflict("A Unibase operation is already running")
+                snapshot = archives.inventory(reconcile=False)
+                entries = [_public_archive_entry(entry) for entry in snapshot["archives"]]
+                payload = {
+                    **snapshot,
+                    "archives": entries,
+                    "busy": False,
+                    "active_operation": None,
+                    "usage_scope": VERIFICATION_SCOPE,
+                }
+            except OperationConflict:
+                summary = archives.summary()
+                payload = {
+                    **summary,
+                    "archives": [],
+                    "busy": True,
+                    "active_operation": database.active_operation(),
+                    "usage_scope": VERIFICATION_SCOPE,
+                }
+            self.send_json(200, payload)
+        except ArchiveError as exc:
+            self.send_json(400, {"error": _public_archive_error(exc)})
+        except Exception:
+            self.send_json(503, {"error": "Could not read the local archives."})
+
+    def archive_request(self, action: str) -> None:
+        if not self.unibase_path:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        try:
+            payload = self.read_json_body(allow_empty=action == "create")
+            database = Unibase(self.unibase_path, migrate=False)
+            if action == "create":
+                if set(payload) - {"before"}:
+                    raise ValueError("Unexpected archive create fields")
+                before = payload.get("before")
+                if "before" in payload:
+                    if not isinstance(before, str):
+                        raise ArchiveError("Archive cutoff must be a valid YYYY-MM-DD date")
+                    parse_archive_cutoff(before)
+                with _advisory_unibase_write_lock(self.unibase_path, blocking=False):
+                    operation_id = database.create_operation("archive_create", blocking=False)
+                    operation = database.operation_status(operation_id)["operation"]
+                try:
+                    threading.Thread(
+                        target=archive_create_worker,
+                        args=(database, operation_id),
+                        kwargs={"before": before, "host_id": self.host_id, "codex_state_db": self.db_path},
+                        name=f"metermesh-archive-{operation_id}",
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    database.update_operation(operation_id, state="failed", error="Could not start the archive worker.")
+                    raise
+                self.send_json(202, {"operation": operation})
+                return
+
+            required = {"archive_id", "enabled"} if action == "toggle" else {"archive_id"}
+            if set(payload) != required:
+                raise ValueError("Unexpected archive request fields")
+            archive_id = validate_archive_id(payload["archive_id"])
+            if action == "toggle" and not isinstance(payload["enabled"], bool):
+                raise ValueError("Archive enabled value must be boolean")
+            archives = LocalArchives(database, host_id=self.host_id, codex_state_db=self.db_path, blocking=False)
+            if action == "verify":
+                result = _public_archive_entry(archives.verify(archive_id, include_entry=True))
+            elif action == "toggle":
+                entry = archives.set_enabled(archive_id, payload["enabled"], include_entry=True)
+                result = {**_public_archive_entry(entry), "retired_files_without_coverage": entry["retired_files_without_coverage"]}
+            elif action == "retire-codex":
+                retired = archives.retire_codex(archive_id)
+                result = {key: retired[key] for key in ("archive_id", "retired_codex_files", "usage_scope")}
+            else:
+                result = archives.delete(archive_id)
+            _invalidate_federated_response_caches()
+            self.send_json(200, result)
+        except OperationConflict as exc:
+            self.send_json(409, {"error": _public_archive_error(exc)})
+        except ArchiveError as exc:
+            self.send_json(400, {"error": _public_archive_error(exc)})
+        except ValueError:
+            self.send_json(400, {"error": "Invalid archive payload."})
+        except Exception:
+            self.send_json(503, {"error": "Could not complete the local archive operation."})
+
     def serve_settings(self) -> None:
         if not self.unibase_path:
             self.send_json(503, {"error": "Unibase is not configured."})
@@ -5351,7 +5542,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         try:
             refresh_running = source_refresh_running()
             database = Unibase(self.unibase_path, migrate=not refresh_running)
-            if not refresh_running:
+            if not refresh_running and not database.active_operation():
                 discovery_started_at = time.perf_counter()
                 register_default_sources(
                     database,
@@ -5368,7 +5559,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     flush=True,
                 )
             else:
-                print("[MeterMesh timing] settings source discovery skipped: source refresh is running", flush=True)
+                print("[MeterMesh timing] settings source discovery skipped: Unibase is busy", flush=True)
             self.send_json(200, settings_payload(
                 self.unibase_path,
                 sync_dirs=self.sync_dirs,
@@ -5569,7 +5760,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=reset_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
-                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path},
+                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path, "host_id": self.host_id},
                 name=f"metermesh-reset-{operation_id}",
                 daemon=True,
             ).start()
@@ -5596,7 +5787,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             threading.Thread(
                 target=resync_worker,
                 args=(self.unibase_path, operation_id, self.opencode_db_path, self.db_path),
-                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path},
+                kwargs={"zcode_live_db": self.zcode_db_path, "cliproxy_live_db": self.cliproxy_db_path, "host_id": self.host_id},
                 name=f"metermesh-resync-{operation_id}",
                 daemon=True,
             ).start()
@@ -5692,6 +5883,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             requested_host = normalize_host_scope(query.get("host", ["all"])[0])
             resolved_local_id = resolve_local_host_id(self.unibase_path, cli_value=self.host_id)
             status = database.operation_status(query.get("operation_id", [None])[0])
+            operation = status["operation"]
+            if operation and operation["kind"] == "archive_create" and operation["state"] == "succeeded":
+                with database.connect(readonly=True) as conn:
+                    row = conn.execute("select value from meta where key = ?", (ARCHIVE_CREATE_RESULT_KEY,)).fetchone()
+                if row:
+                    receipt = json.loads(row["value"])
+                    if receipt["operation_id"] == operation["operation_id"]:
+                        operation["result"] = {key: receipt["result"][key] for key in ARCHIVE_CREATE_RESULT_FIELDS}
             status["source_sync"] = source_refresh_status()
             inbox_scan_pending = is_inbox_scan_pending(self.unibase_path, sync_dirs=self.sync_dirs)
             peer_mgr = _peer_manager_for_handler(
@@ -5824,21 +6023,35 @@ def bootstrap_unibase(
     opencode_db_path: Path,
     antigravity_root: Path | None = None,
     *,
+    host_id: str | None = None,
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
 ) -> Unibase:
     started_at = time.perf_counter()
     database = Unibase(unibase_path)
-    database.recover_interrupted_operations()
-    register_default_sources(
-        database,
-        codex_root=codex_db_path.parent,
-        claude_projects_path=claude_projects_path,
-        opencode_root=opencode_db_path.parent,
-        antigravity_root=antigravity_root,
-        zcode_root=(zcode_live_db or resolve_zcode_db()).parent,
-        cliproxy_root=(cliproxy_live_db or resolve_cliproxy_db()).parent,
-    )
+    with _advisory_unibase_write_lock(unibase_path), OPERATION_LOCKS.acquire("maintenance"):
+        database.recover_interrupted_operations()
+        if (host_id or os.environ.get("METERMESH_HOST_ID")) and not _database_has_indexed_events(database):
+            try:
+                resolve_local_host_id(unibase_path, cli_value=host_id, require_persist=False, bind_explicit=True)
+            except SnapshotValidationError as exc:
+                raise ArchiveHostMismatch(str(exc)) from exc
+        register_default_sources(
+            database,
+            codex_root=codex_db_path.parent,
+            claude_projects_path=claude_projects_path,
+            opencode_root=opencode_db_path.parent,
+            antigravity_root=antigravity_root,
+            zcode_root=(zcode_live_db or resolve_zcode_db()).parent,
+            cliproxy_root=(cliproxy_live_db or resolve_cliproxy_db()).parent,
+        )
+        if database.settings()["state"] != "reset_empty":
+            try:
+                sync_archives(database, host_id=host_id, force=True)
+            except ArchiveHostMismatch:
+                raise
+            except (ArchiveError, OSError) as exc:
+                print(f"Local archive warning: {sanitize_error(exc)}", flush=True)
     if database.settings()["state"] == "reset_empty":
         print(
             f"[MeterMesh timing] Unibase bootstrap: {(time.perf_counter() - started_at) * 1000:.0f} ms; "
@@ -6007,6 +6220,7 @@ def run_export_cli(argv: list[str] | None = None) -> None:
                     antigravity_root=args.antigravity_dir.expanduser(),
                     zcode_live_db=args.zcode_db.expanduser(),
                     cliproxy_live_db=args.cliproxy_db.expanduser(),
+                    host_id=args.host_id,
                     nonblocking_lock=True,
                 )
             except OperationConflict as exc:
@@ -6095,6 +6309,9 @@ def run_unforget_cli(argv: list[str] | None = None) -> None:
 def main() -> None:
     global PRICING_DISK_CACHE_PATH
 
+    if sys.argv[1:2] == ["archive"]:
+        run_archive_cli(sys.argv[2:])
+        return
     if sys.argv[1:2] == ["export"]:
         run_export_cli(sys.argv[2:])
         return
@@ -6178,6 +6395,7 @@ def main() -> None:
         DashboardHandler.claude_projects_path,
         DashboardHandler.opencode_db_path,
         antigravity_root=DashboardHandler.antigravity_dir_path,
+        host_id=DashboardHandler.host_id,
         zcode_live_db=DashboardHandler.zcode_db_path,
         cliproxy_live_db=DashboardHandler.cliproxy_db_path,
     )

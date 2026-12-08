@@ -13,7 +13,7 @@ import unibase
 from wrapped_usage import load_wrapped_usage
 
 
-PRIVATE_COLUMNS = ("failed", "api_group_key", "source", "auth_index", "endpoint", "request_id")
+PRIVATE_COLUMNS = ("api_group_key", "source", "auth_index", "endpoint", "request_id")
 PRIVATE_TABLES = ("cpa_api_keys", "usage_identities", "auth_sessions", "redis_usage_inboxes")
 PRICING = {"models": {}, "fallback": {}, "source": "fixture", "url": "", "loaded_at": "now", "error": None}
 
@@ -39,7 +39,7 @@ class CLIProxyUsageTests(unittest.TestCase):
             create table usage_events (
                 id integer primary key, timestamp, model text, provider text, {optional_key}
                 input_tokens integer, output_tokens integer, reasoning_tokens integer, cached_tokens integer,
-                cache_read_tokens integer, cache_creation_tokens integer, total_tokens integer, {private_columns}
+                cache_read_tokens integer, cache_creation_tokens integer, total_tokens integer, failed text, {private_columns}
             )
         """)
         return conn

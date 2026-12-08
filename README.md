@@ -333,6 +333,16 @@ It uses its own compose project name and tears itself down afterwards, so it wil
 - **Full reindex** builds a staging Unibase from live sources and enabled backups, runs invariants and `PRAGMA integrity_check`, then atomically swaps the database.
 - Usage, Requests, and Data Health continue reading the previous committed database while staging is built.
 
+## Local Archive Snapshots
+
+Create compact, immutable, privacy-safe SQLite snapshots (`*.mmarchive.sqlite`, ~230 B/event — ~65 MiB for ~300k events) so you can delete tens of gigabytes of old raw provider logs while keeping **Usage**, **Requests**, **Wrapped**, **Historical API rates**, and **Multi-Host Federation** intact with zero duplicates.
+
+- Manage snapshots in **Settings → General → Local sources → Archives → Manage** (**Create & verify**, optional **Before date**, **Verify**, **Retire Codex**, **Disable/Enable**, **Delete**), or via CLI (`python3 dashboard_api.py archive create|list|verify|import|enable|disable|retire-codex|delete`).
+- MeterMesh never auto-deletes raw logs; archives preserve **MeterMesh usage statistics only** (keep an off-disk copy before deleting transcripts or app state).
+- Live logs always win over archives on `(provider, event_key)`, so keeping a snapshot as a backup changes dashboard totals by 0, and creating a new cumulative snapshot later automatically rolls up previous archives + new live logs so you can remove superseded older snapshots.
+
+See **[LOCAL_ARCHIVES.md](LOCAL_ARCHIVES.md)** for the full step-by-step workflow (passive backup, selective log pruning, Codex rollout retirement, OpenCode `VACUUM`, cumulative roll-ups), edge-case guarantees, and CLI reference.
+
 ## Multi-Host Snapshots
 
 MeterMesh can combine usage across multiple machines without modifying the local Unibase schema or adding SSH/peer networking to the dashboard process.
@@ -423,6 +433,12 @@ GET  /api/requests
 GET  /api/wrapped
 GET  /api/settings
 POST /api/settings
+GET  /api/archives
+POST /api/archives/create
+POST /api/archives/verify
+POST /api/archives/toggle
+POST /api/archives/retire-codex
+POST /api/archives/delete
 POST /api/hosts/forget
 POST /api/hosts/unforget
 POST /api/unibase/reset
@@ -433,6 +449,8 @@ GET  /api/unibase/status
 The default provider scope is `all`. Use `provider=codex`, `provider=claude`, `provider=opencode`, `provider=antigravity`, `provider=zcode`, or `provider=cliproxy` to select a single provider. When remote host snapshots are cached, use `host=all`, `host=local`, or `host=<host_id>` across `/api/usage`, `/data.json`, `/api/requests`, and `/api/wrapped`. Usage responses include `available_providers` scoped to the active host.
 
 Active time accepts `workdays=1`. When enabled, configured non-working weekdays are excluded from totals and averages but remain visible as dimmed chart activity. The persistent **Workdays only** toggle switches the visualization back to all calendar days.
+
+Archive creation returns HTTP 202 with an operation ID. Poll `/api/unibase/status?operation_id=<id>` for progress and the verification summary. The archive listing can return `busy: true` with a summary while Unibase maintenance is running. Archive actions use opaque archive IDs.
 
 ## Verification
 
@@ -451,6 +469,7 @@ npm run check
 - [@nisaev](https://github.com/nisaev) — contributor
 - [@maximkuzmin](https://github.com/maximkuzmin) — contributor
 - [@derban7ikus](https://github.com/derban7ikus) — offline read-side host snapshot federation ([#23](https://github.com/Greenleaf77/MeterMesh/pull/23)) and optional export-only HTTP(S) peer pull sync ([#25](https://github.com/Greenleaf77/MeterMesh/pull/25))
+- [@alelyanov](https://github.com/alelyanov) — local archive/snapshot design ideas ([#26](https://github.com/Greenleaf77/MeterMesh/pull/26)) and large-history cache & performance analysis ([#27](https://github.com/Greenleaf77/MeterMesh/issues/27))
 
 ## License
 

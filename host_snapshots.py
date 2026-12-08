@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as dt
+import errno
 import hashlib
 import json
 import math
@@ -437,32 +438,70 @@ def _host_id_file(unibase_path: Path) -> Path:
     return Path(unibase_path).expanduser().parent / "host_id"
 
 
+def _read_host_id_file(id_file: Path) -> str | None:
+    """Safely read local host_id without following symlinks or blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(id_file, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SnapshotValidationError("Local host_id path must not be a symlink") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SnapshotValidationError("Local host_id path must be a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(4096)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise SnapshotValidationError("Local host_id file is not valid UTF-8") from exc
+
+
 def resolve_local_host_id(
     unibase_path: Path,
     *,
     cli_value: str | None = None,
     environ: dict[str, str] | None = None,
     require_persist: bool = False,
+    bind_explicit: bool = False,
 ) -> str:
     """Resolve or atomically persist a stable opaque host ID outside Unibase."""
     env = os.environ if environ is None else environ
     explicit = cli_value or env.get("METERMESH_HOST_ID")
     if explicit:
-        return validate_host_id(explicit)
+        explicit = validate_host_id(explicit)
+        if not bind_explicit:
+            return explicit
     id_file = _host_id_file(unibase_path)
-    try:
-        if id_file.is_file() and not id_file.is_symlink():
-            existing = id_file.read_text(encoding="utf-8").strip()
-            if existing:
-                return validate_host_id(existing)
-    except (OSError, SnapshotValidationError):
-        pass
 
-    generated = f"host-{secrets.token_hex(8)}"
+    def check_existing(value: str) -> str:
+        existing = validate_host_id(value)
+        if explicit and existing != explicit:
+            raise SnapshotValidationError("Configured host ID differs from the persisted local host ID")
+        return existing
+
+    try:
+        existing = _read_host_id_file(id_file)
+        if existing:
+            return check_existing(existing)
+    except (OSError, SnapshotValidationError):
+        if bind_explicit or require_persist:
+            raise
+
+    generated = explicit or f"host-{secrets.token_hex(8)}"
     tmp_path = id_file.with_name(f".host_id.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         id_file.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp_path, create_flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(generated + "\n")
             handle.flush()
@@ -472,25 +511,25 @@ def resolve_local_host_id(
             os.link(tmp_path, id_file)
             return generated
         except FileExistsError:
-            existing = id_file.read_text(encoding="utf-8").strip()
+            existing = _read_host_id_file(id_file)
             if existing:
-                return validate_host_id(existing)
+                return check_existing(existing)
             if require_persist:
                 raise OSError("Existing host_id file is empty or invalid")
             return generated
         except OSError:
             # Fallback for filesystems without hardlink support.
             try:
-                fd2 = os.open(id_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd2 = os.open(id_file, create_flags, 0o600)
                 with os.fdopen(fd2, "w", encoding="utf-8") as handle2:
                     handle2.write(generated + "\n")
                     handle2.flush()
                     os.fsync(handle2.fileno())
                 return generated
             except FileExistsError:
-                existing = id_file.read_text(encoding="utf-8").strip()
+                existing = _read_host_id_file(id_file)
                 if existing:
-                    return validate_host_id(existing)
+                    return check_existing(existing)
                 raise
     except OSError:
         if require_persist:
@@ -928,6 +967,10 @@ def export_host_snapshot(
                         source_generation = (int(gen_row[0]), str(gen_row[1] or ""))
                 except (sqlite3.Error, ValueError, TypeError):
                     source_generation = None
+                if src_conn.execute("select 1 from sqlite_schema where type = 'table' and name = 'meta'").fetchone():
+                    binding = src_conn.execute("select value from meta where key = 'archive_origin_host_id'").fetchone()
+                    if binding and binding[0] and binding[0] != resolved_host_id:
+                        raise SnapshotValidationError("Export host ID differs from the enabled archives' local host ID")
                 env_override = parse_historical_pricing_override()
                 if env_override is not None:
                     export_estimated = env_override
@@ -940,7 +983,7 @@ def export_host_snapshot(
                     except sqlite3.Error:
                         export_estimated = True
                 last_scan_row = src_conn.execute(
-                    "select max(last_successful_scan) from sources where enabled = 1 and last_successful_scan is not null"
+                    "select max(last_successful_scan) from sources where enabled = 1 and kind != 'local_archive'"
                 ).fetchone()
                 source_last_indexed_at = str(last_scan_row[0]) if last_scan_row and last_scan_row[0] else None
 

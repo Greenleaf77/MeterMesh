@@ -447,7 +447,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             reopened = unibase.Unibase(self.db_path)
             self.assertEqual(reopened.settings()["historical_pricing"], 1)
             with reopened.connect(readonly=True) as conn:
-                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 16)
+                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 17)
 
     def test_version_five_database_adds_failed_request_columns(self):
         with self.db.connect() as conn:

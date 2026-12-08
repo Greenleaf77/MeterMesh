@@ -18,7 +18,7 @@ from typing import Iterable, Iterator
 from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode", "cliproxy")
 CLIPROXY_SESSION_IDLE_GAP_SECONDS = 600
@@ -168,21 +168,43 @@ def stable_id(*parts: object) -> str:
     return digest[:24]
 
 
-def event_payload_hash(event: dict) -> str:
-    payload = {
-        key: event.get(key)
-        for key in (
-            "stream_key", "timestamp_utc", "model", "native_provider_id", "semantics",
-            "classification", "input_tokens", "cache_read_tokens", "cache_write_tokens",
-            "output_tokens", "reasoning_tokens", "cost_usd", "cost_kind",
-        )
-    }
-    # Keep existing hashes for variants with no additional metadata.
-    if event.get("cache_write_1h_tokens"):
-        payload["cache_write_1h_tokens"] = int(event["cache_write_1h_tokens"])
-    if event.get("claude_message_complete"):
-        payload["claude_message_complete"] = True
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+EVENT_TOKEN_COLUMNS = (
+    "input_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens",
+    "output_tokens", "reasoning_tokens",
+)
+EVENT_TEXT_COLUMNS = ("stream_key", "timestamp_utc", "model", "semantics", "classification")
+
+
+def normalize_event_payload(event: dict | sqlite3.Row) -> dict:
+    event = dict(event)
+    payload = {key: str(event.get(key) or "") for key in EVENT_TEXT_COLUMNS}
+    payload.update({key: int(event.get(key) or 0) for key in EVENT_TOKEN_COLUMNS})
+    provider_id = event.get("native_provider_id")
+    cost = event.get("cost_usd")
+    cost = None if cost is None else float(cost)
+    if cost == 0:
+        cost = 0.0  # SQLite does not preserve signed zero.
+    if cost is not None and cost != cost:
+        cost = None  # SQLite stores NaN as NULL.
+    payload.update(
+        native_provider_id=None if provider_id is None else str(provider_id),
+        cost_usd=cost,
+        cost_kind=str(event.get("cost_kind") or "unavailable"),
+        claude_message_complete=bool(event.get("claude_message_complete")),
+        failed=int(event.get("failed") or 0) == 1,
+    )
+    return payload
+
+
+def _normalized_payload_hash(payload: dict) -> str:
+    # These optional fields are absent from hashes of existing ordinary events.
+    hashed = {key: value for key, value in payload.items()
+              if value or key not in {"cache_write_1h_tokens", "claude_message_complete", "failed"}}
+    return hashlib.sha256(json.dumps(hashed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def event_payload_hash(event: dict | sqlite3.Row) -> str:
+    return _normalized_payload_hash(normalize_event_payload(event))
 
 
 def safe_display_label(value: object, fallback: str) -> str:
@@ -195,7 +217,7 @@ def safe_display_label(value: object, fallback: str) -> str:
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         conn = sqlite3.connect(
-            f"file:{path}?mode=ro", uri=True, timeout=30, check_same_thread=False, factory=ClosingConnection
+            path.absolute().as_uri() + "?mode=ro", uri=True, timeout=30, check_same_thread=False, factory=ClosingConnection
         )
         conn.execute("pragma query_only = on")
     else:
@@ -212,7 +234,7 @@ SOURCES_SCHEMA = """
 create table {table_name} (
     source_id text primary key,
     provider text not null check (provider in ('codex', 'claude', 'opencode', 'antigravity', 'zcode', 'cliproxy')),
-    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup')),
+    kind text not null check (kind in ('live', 'normalized_backup', 'legacy_backup', 'local_archive')),
     root_path text not null,
     claude_projects_path text,
     relative_name text not null,
@@ -356,6 +378,7 @@ create table event_occurrences (
     source_id text not null references sources(source_id) on delete cascade,
     source_file_id integer references source_files(source_file_id) on delete cascade,
     scan_generation integer not null,
+    origin_priority integer not null default 1000,
     primary key(event_variant_id, source_id, source_file_id)
 );
 
@@ -428,17 +451,48 @@ on operations((1)) where state in ('queued', 'running');
 """
 
 
+ARCHIVE_SCHEMA = (
+    "create table if not exists meta (key text primary key, value text not null) without rowid",
+    "insert or ignore into meta(key, value) values ('archive_catalog_revision', '0')",
+    """
+    create table if not exists event_key_aliases (
+        provider text not null, old_key text not null, event_key text not null,
+        primary key(provider, old_key)
+    ) without rowid
+    """,
+    """
+    create table if not exists archive_estimate_overrides (
+        provider text not null, event_key text not null, payload_hash text not null,
+        local_tariff_id integer references estimate_tariffs(id), local_cost_usd real,
+        primary key(provider, event_key, payload_hash)
+    ) without rowid
+    """,
+    """
+    create table if not exists archive_frozen_candidates (
+        archive_id text not null, provider text not null, event_key text not null, payload_hash text not null,
+        tariff_id integer not null references estimate_tariffs(id), cost_usd real not null,
+        created_second integer not null, created_nanosecond integer not null,
+        primary key(archive_id, provider, event_key, payload_hash)
+    ) without rowid
+    """,
+)
+
+
 class OperationLocks:
     def __init__(self) -> None:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.RLock] = {}
 
     @contextlib.contextmanager
-    def acquire(self, key: str) -> Iterator[None]:
+    def acquire(self, key: str, *, blocking: bool = True) -> Iterator[None]:
         with self._guard:
             lock = self._locks.setdefault(key, threading.RLock())
-        with lock:
+        if not lock.acquire(blocking=blocking):
+            raise OperationConflict("A Unibase operation is already running")
+        try:
             yield
+        finally:
+            lock.release()
 
 
 OPERATION_LOCKS = OperationLocks()
@@ -507,6 +561,8 @@ class Unibase:
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
                             (now, now),
                         )
+                        for statement in ARCHIVE_SCHEMA:
+                            conn.execute(statement)
                         conn.execute(f"pragma user_version = {SCHEMA_VERSION}")
                         conn.commit()
                     except Exception:
@@ -740,15 +796,76 @@ class Unibase:
                     self._rebuild_sources_schema(conn, 15, SOURCES_SCHEMA)
                     version = 15
                 if version == 15:
-                    conn.executescript(
-                        "begin immediate;\n" + USAGE_HISTORY_SCHEMA + f"pragma user_version = {SCHEMA_VERSION};\n"
-                    )
+                    conn.execute("begin immediate")
+                    version = int(conn.execute("pragma user_version").fetchone()[0])
+                    if version == 15:
+                        statement = ""
+                        for line in USAGE_HISTORY_SCHEMA.splitlines(keepends=True):
+                            statement += line
+                            if sqlite3.complete_statement(statement):
+                                conn.execute(statement)
+                                statement = ""
+                        conn.execute("pragma user_version = 16")
+                        version = 16
                 if "historical_pricing" not in {row[1] for row in conn.execute("pragma table_info(app_settings)")}:
                     if not conn.in_transaction:
                         conn.execute("begin immediate")
                     # Another process may have completed this migration while we waited.
                     if "historical_pricing" not in {row[1] for row in conn.execute("pragma table_info(app_settings)")}:
                         conn.execute("alter table app_settings add column historical_pricing integer not null default 1")
+
+                if version == 16:
+                    conn.commit()
+                    self._migrate_archive_schema(conn)
+
+    def _migrate_archive_schema(self, conn: sqlite3.Connection) -> None:
+        conn.execute("pragma foreign_keys = off")
+        try:
+            conn.execute("begin immediate")
+            if conn.execute("pragma user_version").fetchone()[0] != 16:
+                conn.commit()
+                return
+            self._replace_sources_table(conn, SOURCES_SCHEMA)
+            columns = {row[1] for row in conn.execute("pragma table_info(event_occurrences)")}
+            if "origin_priority" not in columns:
+                conn.execute("alter table event_occurrences add column origin_priority integer not null default 1000")
+            conn.execute("""
+                update event_occurrences set origin_priority = (
+                    select priority from sources where sources.source_id = event_occurrences.source_id
+                )
+            """)
+            for statement in ARCHIVE_SCHEMA:
+                conn.execute(statement)
+            self._repair_payload_hashes_conn(conn)
+            self._rebuild_active_events_conn(conn, None, advance_generation=False)
+            if conn.execute("pragma foreign_key_check").fetchone() is not None:
+                raise RuntimeError("Unibase schema migration left invalid foreign keys")
+            conn.execute("pragma user_version = 17")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.execute("pragma foreign_keys = on")
+
+    @staticmethod
+    def _replace_sources_table(conn: sqlite3.Connection, schema: str) -> None:
+        # Explicit indexes must be recreated after swapping the table.
+        indexes = conn.execute(
+            "select sql from sqlite_schema where type = 'index' and tbl_name = 'sources' and sql is not null"
+        ).fetchall()
+        conn.execute(schema.format(table_name="sources_new"))
+        columns = """
+            source_id, provider, kind, root_path, claude_projects_path, relative_name,
+            label, enabled, priority, snapshot_id, snapshot_date, discovery_status, stale,
+            last_successful_generation, file_count, event_count, last_successful_scan,
+            error, inventory_signature, stable_inventory_count, created_at, updated_at
+        """
+        conn.execute(f"insert into sources_new({columns}) select {columns} from sources")
+        conn.execute("drop table sources")
+        conn.execute("alter table sources_new rename to sources")
+        for (statement,) in indexes:
+            conn.execute(statement)
 
     @staticmethod
     def _rebuild_sources_schema(conn: sqlite3.Connection, version: int, schema: str) -> None:
@@ -758,16 +875,7 @@ class Unibase:
             if conn.execute("pragma foreign_keys").fetchone()[0] != 0:
                 raise RuntimeError("Cannot disable foreign keys for Unibase schema migration")
             conn.execute("begin immediate")
-            conn.execute(schema.format(table_name="sources_new"))
-            columns = """
-                source_id, provider, kind, root_path, claude_projects_path, relative_name,
-                label, enabled, priority, snapshot_id, snapshot_date, discovery_status, stale,
-                last_successful_generation, file_count, event_count, last_successful_scan,
-                error, inventory_signature, stable_inventory_count, created_at, updated_at
-            """
-            conn.execute(f"insert into sources_new({columns}) select {columns} from sources")
-            conn.execute("drop table sources")
-            conn.execute("alter table sources_new rename to sources")
+            Unibase._replace_sources_table(conn, schema)
             conn.execute(f"pragma user_version = {version}")
             if conn.execute("pragma foreign_key_check").fetchone() is not None:
                 raise RuntimeError("Unibase schema migration left invalid foreign keys")
@@ -845,11 +953,11 @@ class Unibase:
                 )
                 registry = {
                     row["source_id"]: row["kind"]
-                    for row in conn.execute("select source_id, kind from sources").fetchall()
+                    for row in conn.execute("select source_id, kind from sources where kind != 'local_archive'")
                 }
                 current_sources = {
                     row["source_id"]: bool(row["enabled"])
-                    for row in conn.execute("select source_id, enabled from sources").fetchall()
+                    for row in conn.execute("select source_id, enabled from sources where kind != 'local_archive'")
                 }
                 provided = {str(item.get("source_id")) for item in sources}
                 if provided != set(registry) or len(provided) != len(sources):
@@ -1003,6 +1111,8 @@ class Unibase:
                 row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
                 if row is None:
                     raise ValueError("Unknown source")
+                if row["kind"] == "local_archive":
+                    raise ValueError("Use the archive command to change archive activation")
                 if row["kind"] == "live" and not enabled:
                     raise ValueError("Live sources cannot be disabled")
                 conn.execute("update sources set enabled = ?, updated_at = ? where source_id = ?", (int(enabled), utc_now(), source_id))
@@ -1129,6 +1239,209 @@ class Unibase:
                         (source_id, provider, row["event_key"]),
                     )
 
+    @staticmethod
+    def resolve_event_key(conn, provider: str, event_key: str) -> str:
+        if provider == "zcode":
+            alias = conn.execute(
+                "select event_key from event_key_aliases where provider = ? and old_key = ?",
+                (provider, event_key),
+            ).fetchone()
+            if alias:
+                return str(alias[0])
+        return event_key
+
+    @staticmethod
+    def _remap_estimate_key(conn, provider: str, old_key: str, old_hash: str, new_key: str, new_hash: str) -> None:
+        for table in ("frozen_estimates", "archive_estimate_overrides"):
+            conn.execute(
+                f"update or ignore {table} set event_key = ?, payload_hash = ? "
+                "where provider = ? and event_key = ? and payload_hash = ?",
+                (new_key, new_hash, provider, old_key, old_hash),
+            )
+            conn.execute(
+                f"delete from {table} where provider = ? and event_key = ? and payload_hash = ?",
+                (provider, old_key, old_hash),
+            )
+
+    def _remap_variant(self, conn, row, new_key: str, new_hash: str) -> None:
+        provider, old_key, old_hash, old_id = (
+            row["provider"], row["event_key"], row["payload_hash"], row["event_variant_id"],
+        )
+        self._remap_estimate_key(conn, provider, old_key, old_hash, new_key, new_hash)
+        existing = conn.execute(
+            "select event_variant_id from event_variants where provider = ? and event_key = ? and payload_hash = ?",
+            (provider, new_key, new_hash),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                "update event_variants set event_key = ?, payload_hash = ? where event_variant_id = ?",
+                (new_key, new_hash, old_id),
+            )
+            return
+        new_id = existing[0]
+        # NULL source_file_id bypasses SQLite's unique constraints.
+        conn.execute("""
+            update event_occurrences as old set scan_generation = max(old.scan_generation, target.scan_generation),
+                origin_priority = max(old.origin_priority, target.origin_priority)
+            from event_occurrences as target
+            where old.event_variant_id = ? and target.event_variant_id = ?
+              and target.source_id = old.source_id and target.source_file_id is old.source_file_id
+        """, (old_id, new_id))
+        conn.execute("""
+            delete from event_occurrences as target
+            where target.event_variant_id = ? and target.source_file_id is null and exists (
+                select 1 from event_occurrences as old where old.event_variant_id = ?
+                  and old.source_id = target.source_id and old.source_file_id is null
+            )
+        """, (new_id, old_id))
+        conn.execute("""
+            insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation, origin_priority)
+            select ?, source_id, source_file_id, scan_generation, origin_priority
+            from event_occurrences where event_variant_id = ?
+            on conflict(event_variant_id, source_id, source_file_id)
+            do update set scan_generation = excluded.scan_generation, origin_priority = excluded.origin_priority
+        """, (new_id, old_id))
+        conn.execute("delete from event_occurrences where event_variant_id = ?", (old_id,))
+        conn.execute("update active_events set event_variant_id = ? where event_variant_id = ?", (new_id, old_id))
+        conn.execute("update canonical_events set selected_variant_id = ? where selected_variant_id = ?", (new_id, old_id))
+        conn.execute("delete from event_variants where event_variant_id = ?", (old_id,))
+
+    def _repair_payload_hashes_conn(self, conn) -> int:
+        repairs = []
+        for row in conn.execute("select * from event_variants order by event_variant_id"):
+            canonical_hash = event_payload_hash(row)
+            if canonical_hash != row["payload_hash"]:
+                repairs.append((dict(row), canonical_hash))
+        # Vacate mismatched hashes first, including rows occupying another row's canonical hash.
+        for row, _ in repairs:
+            temp_hash = f"repair:{row['event_variant_id']}"
+            self._remap_variant(conn, row, row["event_key"], temp_hash)
+            row["payload_hash"] = temp_hash
+        for row, canonical_hash in repairs:
+            self._remap_variant(conn, row, row["event_key"], canonical_hash)
+        return len(repairs)
+
+    def repair_payload_hashes(self) -> int:
+        with self.source_transaction(), self.connect() as conn:
+            repaired = self._repair_payload_hashes_conn(conn)
+            if repaired:
+                self.rebuild_active_events()
+            return repaired
+
+    def apply_zcode_aliases(self, aliases: dict[str, str], *, live_source_file_id: int | None = None) -> set[tuple[str, str]]:
+        dirty = set()
+        with self.source_transaction(), self.connect() as conn:
+            for old_key, event_key in aliases.items():
+                current = self.resolve_event_key(conn, "zcode", old_key)
+                if current != old_key:
+                    if current != event_key:
+                        raise ValueError("Conflicting ZCode ledger alias")
+                else:
+                    conn.execute("insert into event_key_aliases values ('zcode', ?, ?)", (old_key, event_key))
+                    occurrences = conn.execute("""
+                        select v.*, o.source_id, o.source_file_id, o.scan_generation, o.origin_priority
+                        from event_variants v join event_occurrences o using (event_variant_id)
+                        join sources s using (source_id)
+                        where v.provider = 'zcode' and v.event_key = ? and s.kind != 'live'
+                    """, (old_key,)).fetchall()
+                    # Remap archived and backup orphan occurrences to the linked message key.
+                    for row in occurrences:
+                        self._add_event_conn(
+                            conn, row["source_id"], row["source_file_id"], row, row["scan_generation"],
+                            origin_priority=row["origin_priority"],
+                        )
+                        conn.execute("""
+                            delete from event_occurrences
+                            where (event_variant_id, source_id, source_file_id) = (?, ?, ?)
+                        """, (row["event_variant_id"], row["source_id"], row["source_file_id"]))
+                    if occurrences:
+                        dirty.update({("zcode", old_key), ("zcode", event_key)})
+                if live_source_file_id is not None:
+                    # During non-destructive Resync, drop the superseded unlinked live
+                    # model_usage occurrence from the live ZCode DB file so it does not
+                    # double-count alongside the newly linked assistant message.
+                    removed = conn.execute("""
+                        delete from event_occurrences
+                        where source_file_id = ?
+                          and event_variant_id in (
+                              select event_variant_id from event_variants
+                              where provider = 'zcode' and event_key = ?
+                          )
+                    """, (live_source_file_id, old_key)).rowcount
+                    if removed:
+                        dirty.update({("zcode", old_key), ("zcode", event_key)})
+            if dirty:
+                self.project_archive_estimates(conn)
+        return dirty
+
+    @staticmethod
+    def project_archive_estimates(conn) -> None:
+        # Remove the previous archive overlay, recovering any local estimates
+        # it covered. A staged comparison can now drop an archive's candidates
+        # and recompute final prices exactly.
+        conn.execute("""
+            delete from frozen_estimates where (provider, event_key, payload_hash) in
+                (select provider, event_key, payload_hash from archive_estimate_overrides)
+        """)
+        conn.execute("""
+            insert into frozen_estimates(provider, event_key, payload_hash, tariff_id, cost_usd)
+            select provider, event_key, payload_hash, local_tariff_id, local_cost_usd
+            from archive_estimate_overrides where local_tariff_id is not null
+        """)
+        conn.execute("delete from archive_estimate_overrides")
+        conn.execute("delete from diagnostic_events where kind = 'archive_frozen_estimate_conflict'")
+        conn.execute("""
+            create temp table ranked_archive_estimates as
+            with resolved as (
+                select c.*, coalesce(a.event_key, c.event_key) canonical_key
+                from archive_frozen_candidates c
+                left join event_key_aliases a on (a.provider, a.old_key) = (c.provider, c.event_key)
+            )
+            select *, row_number() over estimate ordinal,
+                first_value(archive_id) over estimate winner_archive_id,
+                first_value(cost_usd) over estimate winner_cost,
+                first_value(tariff_id) over estimate winner_tariff_id
+            from resolved
+            window estimate as (
+                partition by provider, canonical_key, payload_hash
+                order by created_second desc, created_nanosecond desc, archive_id asc,
+                    (event_key = canonical_key) desc, event_key asc
+            )
+        """)
+        conn.execute("""
+            insert into archive_estimate_overrides
+            select r.provider, r.canonical_key, r.payload_hash, f.tariff_id, f.cost_usd
+            from ranked_archive_estimates r
+            left join frozen_estimates f on (f.provider, f.event_key, f.payload_hash) = (r.provider, r.canonical_key, r.payload_hash)
+            where r.ordinal = 1
+        """)
+        conn.execute("""
+            insert into frozen_estimates
+            select provider, canonical_key, payload_hash, tariff_id, cost_usd
+            from ranked_archive_estimates where ordinal = 1
+            on conflict(provider, event_key, payload_hash)
+            do update set tariff_id = excluded.tariff_id, cost_usd = excluded.cost_usd
+        """)
+        for provider, count in conn.execute("""
+            select provider, count(*) from ranked_archive_estimates
+            where archive_id != winner_archive_id and (cost_usd != winner_cost or tariff_id != winner_tariff_id)
+            group by provider
+        """).fetchall():
+            details = conn.execute("""
+                select canonical_key event_key, payload_hash, winner_archive_id selected_archive_id, archive_id other_archive_id,
+                    winner_cost selected_cost_usd, cost_usd other_cost_usd,
+                    winner_tariff_id selected_tariff_id, tariff_id other_tariff_id
+                from ranked_archive_estimates where provider = ? and archive_id != winner_archive_id
+                    and (cost_usd != winner_cost or tariff_id != winner_tariff_id)
+                order by canonical_key, payload_hash, archive_id limit 50
+            """, (provider,)).fetchall()
+            conn.execute("""
+                insert into diagnostic_events(provider, kind, count, details, generation, created_at)
+                values (?, 'archive_frozen_estimate_conflict', ?, ?,
+                    (select generation + 1 from app_settings where id = 1), ?)
+            """, (provider, count, json.dumps([dict(row) for row in details]), utc_now()))
+        conn.execute("drop table temp.ranked_archive_estimates")
+
     def add_event(self, source_id: str, source_file_id: int | None, event: dict, scan_generation: int) -> int:
         with self.connect() as conn:
             return self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
@@ -1140,11 +1453,20 @@ class Unibase:
         source_file_id: int | None,
         event: dict,
         scan_generation: int,
+        *,
+        origin_priority: int | None = None,
     ) -> int:
         provider = str(event["provider"])
         event_key = str(event["event_key"])
-        payload_hash = event_payload_hash(event)
-        model = str(event["model"] or "").strip()
+        if origin_priority is not None:
+            event_key = self.resolve_event_key(conn, provider, event_key)
+        elif provider == "zcode":
+            kind_row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
+            if kind_row and kind_row[0] != "live":
+                event_key = self.resolve_event_key(conn, provider, event_key)
+        payload = normalize_event_payload(event)
+        payload_hash = _normalized_payload_hash(payload)
+        model = payload["model"].strip()
         if model and model.lower() != "(unknown)":
             now = utc_now()
             conn.execute(
@@ -1155,38 +1477,22 @@ class Unibase:
                 (model, now, now),
             )
         conn.execute(
-                """
-                insert into event_variants(
-                    provider, event_key, stream_key, timestamp_utc, occurred_at, model,
-                    native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
-                    cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
-                    claude_message_complete, cost_usd, cost_kind,
-                    payload_hash, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                on conflict(provider, event_key, payload_hash) do nothing
-                """,
-                (
-                    provider,
-                    event_key,
-                    event["stream_key"],
-                    event["timestamp_utc"],
-                    int(event["occurred_at"]),
-                    event["model"],
-                    event.get("native_provider_id"),
-                    event["semantics"],
-                    event["classification"],
-                    int(event.get("input_tokens") or 0),
-                    int(event.get("cache_read_tokens") or 0),
-                    int(event.get("cache_write_tokens") or 0),
-                    int(event.get("cache_write_1h_tokens") or 0),
-                    int(event.get("output_tokens") or 0),
-                    int(event.get("reasoning_tokens") or 0),
-                    int(bool(event.get("claude_message_complete"))),
-                    event.get("cost_usd"),
-                    event.get("cost_kind") or "unavailable",
-                    payload_hash,
-                    utc_now(),
-                ),
+            """
+            insert into event_variants(
+                provider, event_key, stream_key, timestamp_utc, occurred_at, model,
+                native_provider_id, semantics, classification, input_tokens, cache_read_tokens,
+                cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                claude_message_complete, cost_usd, cost_kind, failed, payload_hash, created_at
+            ) values (
+                :provider, :event_key, :stream_key, :timestamp_utc, :occurred_at, :model,
+                :native_provider_id, :semantics, :classification, :input_tokens, :cache_read_tokens,
+                :cache_write_tokens, :cache_write_1h_tokens, :output_tokens, :reasoning_tokens,
+                :claude_message_complete, :cost_usd, :cost_kind, :failed, :payload_hash, :created_at
+            )
+            on conflict(provider, event_key, payload_hash) do nothing
+            """,
+            dict(payload, provider=provider, event_key=event_key, occurred_at=int(event["occurred_at"]),
+                 payload_hash=payload_hash, created_at=utc_now()),
         )
         variant_id = int(
             conn.execute(
@@ -1196,12 +1502,12 @@ class Unibase:
         )
         conn.execute(
             """
-            insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation)
-            values (?, ?, ?, ?)
+            insert into event_occurrences(event_variant_id, source_id, source_file_id, scan_generation, origin_priority)
+            select ?, source_id, ?, ?, coalesce(?, priority) from sources where source_id = ?
             on conflict(event_variant_id, source_id, source_file_id)
-            do update set scan_generation = excluded.scan_generation
+            do update set scan_generation = excluded.scan_generation, origin_priority = excluded.origin_priority
             """,
-            (variant_id, source_id, source_file_id, scan_generation),
+            (variant_id, source_file_id, scan_generation, origin_priority, source_id),
         )
         conn.execute(
             "insert into canonical_events(provider, event_key) values (?, ?) on conflict(provider, event_key) do nothing",
@@ -1217,11 +1523,17 @@ class Unibase:
         scan_generation: int,
     ) -> set[tuple[str, str]]:
         event_list = list(events)
+        dirty: set[tuple[str, str]] = set()
         with self.connect() as conn:
             conn.execute("begin immediate")
+            kind_row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
+            resolve_aliases = bool(kind_row and kind_row[0] != "live")
             for event in event_list:
                 self._add_event_conn(conn, source_id, source_file_id, event, scan_generation)
-        return {(str(event["provider"]), str(event["event_key"])) for event in event_list}
+                prov = str(event["provider"])
+                key = str(event["event_key"])
+                dirty.add((prov, self.resolve_event_key(conn, prov, key) if resolve_aliases and prov == "zcode" else key))
+        return dirty
 
     def replace_source_file_events(
         self,
@@ -1259,9 +1571,21 @@ class Unibase:
         scan_generation: int,
     ) -> set[tuple[str, str]]:
         event_list = list(events)
-        updated_keys = {str(event["event_key"]) for event in event_list}
         with self.connect() as conn:
             conn.execute("begin immediate")
+            kind_row = conn.execute("select kind from sources where source_id = ?", (source_id,)).fetchone()
+            resolve_aliases = provider == "zcode" and bool(kind_row and kind_row[0] != "live")
+            resolved_active = (
+                {self.resolve_event_key(conn, provider, str(k)) for k in active_event_keys}
+                if resolve_aliases
+                else active_event_keys
+            )
+            updated_keys = {
+                self.resolve_event_key(conn, provider, str(event["event_key"]))
+                if resolve_aliases
+                else str(event["event_key"])
+                for event in event_list
+            }
             existing = conn.execute(
                 """
                 select distinct ev.event_key
@@ -1271,7 +1595,7 @@ class Unibase:
                 """,
                 (source_id, provider),
             ).fetchall()
-            keys_to_remove = updated_keys | {row["event_key"] for row in existing if row["event_key"] not in active_event_keys}
+            keys_to_remove = updated_keys | {row["event_key"] for row in existing if row["event_key"] not in resolved_active}
             for event_key in keys_to_remove:
                 conn.execute(
                     """
@@ -1362,136 +1686,145 @@ class Unibase:
         with OPERATION_LOCKS.acquire("active-events"):
             with self.connect() as conn:
                 conn.execute("begin immediate")
-                generation = int(conn.execute("select generation from app_settings where id = 1").fetchone()[0]) + 1
-                conn.execute("drop table if exists temp.dirty_event_keys")
-                if dirty is not None:
-                    conn.execute(
-                        "create temp table dirty_event_keys(provider text not null, event_key text not null, primary key(provider, event_key))"
-                    )
-                    conn.executemany(
-                        "insert into dirty_event_keys(provider, event_key) values (?, ?)",
-                        sorted(dirty),
-                    )
-                conn.execute("drop table if exists temp.active_event_winners")
-                conn.execute(
-                    f"""
-                    create temp table active_event_winners as
-                    with ranked_sources as (
-                        select ev.*, s.priority, coalesce(s.snapshot_date, '') snapshot_date,
-                               s.source_id stable_source_id, eo.scan_generation,
-                                row_number() over (
-                                    partition by ev.event_variant_id
-                                    order by s.priority desc, coalesce(s.snapshot_date, '') desc, s.source_id asc,
-                                             eo.scan_generation desc, coalesce(eo.source_file_id, 0) asc
-                                ) source_rank
-                        from event_variants ev
-                        join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
-                        join sources s on s.source_id = eo.source_id and s.enabled = 1
-                        {"join dirty_event_keys dirty on dirty.provider = ev.provider and dirty.event_key = ev.event_key" if dirty is not None else ""}
-                    ), ranked_variants as (
-                        select ranked_sources.*,
-                                row_number() over (
-                                    partition by provider, event_key
-                                    order by case when semantics = 'claude_message_dedup' then claude_message_complete end desc,
-                                             case when semantics = 'claude_message_dedup' then output_tokens end desc,
-                                              case when semantics = 'claude_message_dedup'
-                                                   then input_tokens + cache_read_tokens + cache_write_tokens end desc,
-                                              case when semantics = 'claude_message_dedup' then reasoning_tokens end desc,
-                                              case when semantics = 'claude_message_dedup' then cache_write_1h_tokens end desc,
-                                              case when semantics = 'claude_message_dedup' then occurred_at end asc,
-                                              case when semantics = 'claude_message_dedup'
-                                                   then instr(timestamp_utc, '.') > 0 end asc,
-                                              case when semantics = 'claude_message_dedup' then timestamp_utc end asc,
-                                             case when semantics = 'codex_global_dedup' then occurred_at end asc,
-                                             case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
-                                             priority desc, snapshot_date desc, stable_source_id asc,
-                                             case when semantics = 'claude_message_dedup' then payload_hash end asc,
-                                             scan_generation desc, payload_hash asc
-                                ) variant_rank,
-                               count(*) over event_group variant_count,
-                               min(model) over event_group != max(model) over event_group
-                               or min(stream_key) over event_group != max(stream_key) over event_group identity_conflict
-                        from ranked_sources
-                        where source_rank = 1
-                        window event_group as (partition by provider, event_key)
-                    )
-                    select * from ranked_variants where variant_rank = 1
-                    """
-                )
-                if dirty is None:
-                    conn.execute("delete from active_events")
-                    conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
-                else:
-                    conn.execute(
-                        """
-                        delete from active_events
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = active_events.provider and dirty.event_key = active_events.event_key
-                        )
-                        """
-                    )
-                    conn.execute(
-                        """
-                        update canonical_events
-                        set selected_variant_id = null, conflict_state = 'clean'
-                        where exists (
-                            select 1 from dirty_event_keys dirty
-                            where dirty.provider = canonical_events.provider and dirty.event_key = canonical_events.event_key
-                        )
-                        """
-                    )
-                conn.execute(
-                    """
-                    update canonical_events as canonical
-                    set selected_variant_id = winner.event_variant_id,
-                        conflict_state = case
-                            when winner.semantics = 'codex_global_dedup' then 'clean'
-                            when winner.semantics = 'claude_message_dedup'
-                                 then case when winner.identity_conflict then 'conflict' else 'clean' end
-                            when winner.variant_count > 1 then 'conflict'
-                            else 'clean'
-                        end
-                    from active_event_winners as winner
-                    where canonical.provider = winner.provider and canonical.event_key = winner.event_key
-                    """
-                )
-                conn.execute(
-                    """
-                    insert into active_events(
-                        canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
-                        timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
-                        input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
-                        output_tokens, reasoning_tokens,
-                        cost_usd, cost_kind
-                    )
-                    select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
-                           winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
-                           winner.model, winner.native_provider_id, winner.semantics, winner.classification,
-                            winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens, winner.cache_write_1h_tokens,
-                            winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind
-                    from active_event_winners winner
-                    join canonical_events canonical
-                      on canonical.provider = winner.provider and canonical.event_key = winner.event_key
-                    """,
-                    (generation,),
-                )
-                if dirty is None or any(provider == "cliproxy" for provider, _ in dirty):
-                    self._sessionize_cliproxy_events(conn)
-                conn.execute("update app_settings set generation = ?, state = 'ready', updated_at = ? where id = 1", (generation, utc_now()))
-                conn.execute(
-                    "update sources set event_count = (select count(distinct eo.event_variant_id) from event_occurrences eo where eo.source_id = sources.source_id)"
-                )
-                conn.execute("drop table temp.active_event_winners")
-                conn.execute("drop table if exists temp.dirty_event_keys")
+                generation = self._rebuild_active_events_conn(conn, dirty)
                 conn.commit()
                 return generation
+
+    def _rebuild_active_events_conn(
+        self, conn, dirty: set[tuple[str, str]] | None, *, advance_generation: bool = True,
+    ) -> int:
+        generation = int(conn.execute("select generation from app_settings where id = 1").fetchone()[0]) + int(advance_generation)
+        conn.execute("drop table if exists temp.dirty_event_keys")
+        if dirty is not None:
+            conn.execute(
+                "create temp table dirty_event_keys(provider text not null, event_key text not null, primary key(provider, event_key))"
+            )
+            conn.executemany(
+                "insert into dirty_event_keys(provider, event_key) values (?, ?)",
+                sorted(dirty),
+            )
+        conn.execute("drop table if exists temp.active_event_winners")
+        conn.execute(
+            f"""
+            create temp table active_event_winners as
+            with ranked_sources as (
+                select ev.*, eo.origin_priority, s.kind != 'local_archive' is_non_archive,
+                       coalesce(s.snapshot_date, '') snapshot_date,
+                       s.source_id stable_source_id, eo.scan_generation,
+                        row_number() over (
+                            partition by ev.event_variant_id
+                            order by eo.origin_priority desc, (s.kind != 'local_archive') desc,
+                                     coalesce(s.snapshot_date, '') desc, s.source_id asc,
+                                     case when s.kind != 'local_archive' then eo.scan_generation end desc,
+                                     coalesce(eo.source_file_id, 0) asc
+                        ) source_rank
+                from event_variants ev
+                join event_occurrences eo on eo.event_variant_id = ev.event_variant_id
+                join sources s on s.source_id = eo.source_id and s.enabled = 1
+                {"join dirty_event_keys dirty on dirty.provider = ev.provider and dirty.event_key = ev.event_key" if dirty is not None else ""}
+            ), ranked_variants as (
+                select ranked_sources.*,
+                        row_number() over (
+                            partition by provider, event_key
+                            order by case when semantics = 'claude_message_dedup' then claude_message_complete end desc,
+                                     case when semantics = 'claude_message_dedup' then output_tokens end desc,
+                                      case when semantics = 'claude_message_dedup'
+                                           then input_tokens + cache_read_tokens + cache_write_tokens end desc,
+                                      case when semantics = 'claude_message_dedup' then reasoning_tokens end desc,
+                                      case when semantics = 'claude_message_dedup' then cache_write_1h_tokens end desc,
+                                      case when semantics = 'claude_message_dedup' then occurred_at end asc,
+                                      case when semantics = 'claude_message_dedup'
+                                           then instr(timestamp_utc, '.') > 0 end asc,
+                                      case when semantics = 'claude_message_dedup' then timestamp_utc end asc,
+                                     case when semantics = 'codex_global_dedup' then occurred_at end asc,
+                                     case when semantics = 'codex_global_dedup' and lower(trim(model)) = '(unknown)' then 1 else 0 end asc,
+                                     origin_priority desc, is_non_archive desc, snapshot_date desc, stable_source_id asc,
+                                     case when is_non_archive then scan_generation end desc, payload_hash asc
+                        ) variant_rank,
+                       count(*) over event_group variant_count,
+                       min(model) over event_group != max(model) over event_group
+                       or min(stream_key) over event_group != max(stream_key) over event_group identity_conflict
+                from ranked_sources
+                where source_rank = 1
+                window event_group as (partition by provider, event_key)
+            )
+            select * from ranked_variants where variant_rank = 1
+            """
+        )
+        if dirty is None:
+            conn.execute("delete from active_events")
+            conn.execute("update canonical_events set selected_variant_id = null, conflict_state = 'clean'")
+        else:
+            conn.execute(
+                """
+                delete from active_events
+                where exists (
+                    select 1 from dirty_event_keys dirty
+                    where dirty.provider = active_events.provider and dirty.event_key = active_events.event_key
+                )
+                """
+            )
+            conn.execute(
+                """
+                update canonical_events
+                set selected_variant_id = null, conflict_state = 'clean'
+                where exists (
+                    select 1 from dirty_event_keys dirty
+                    where dirty.provider = canonical_events.provider and dirty.event_key = canonical_events.event_key
+                )
+                """
+            )
+        conn.execute(
+            """
+            update canonical_events as canonical
+            set selected_variant_id = winner.event_variant_id,
+                conflict_state = case
+                    when winner.semantics = 'codex_global_dedup' then 'clean'
+                    when winner.semantics = 'claude_message_dedup'
+                         then case when winner.identity_conflict then 'conflict' else 'clean' end
+                    when winner.variant_count > 1 then 'conflict'
+                    else 'clean'
+                end
+            from active_event_winners as winner
+            where canonical.provider = winner.provider and canonical.event_key = winner.event_key
+            """
+        )
+        conn.execute(
+            """
+            insert into active_events(
+                canonical_event_id, event_variant_id, generation, provider, event_key, stream_key,
+                timestamp_utc, occurred_at, model, native_provider_id, semantics, classification,
+                input_tokens, cache_read_tokens, cache_write_tokens, cache_write_1h_tokens,
+                output_tokens, reasoning_tokens,
+                cost_usd, cost_kind, failed
+            )
+            select canonical.canonical_event_id, winner.event_variant_id, ?, winner.provider,
+                   winner.event_key, winner.stream_key, winner.timestamp_utc, winner.occurred_at,
+                   winner.model, winner.native_provider_id, winner.semantics, winner.classification,
+                    winner.input_tokens, winner.cache_read_tokens, winner.cache_write_tokens, winner.cache_write_1h_tokens,
+                    winner.output_tokens, winner.reasoning_tokens, winner.cost_usd, winner.cost_kind, winner.failed
+            from active_event_winners winner
+            join canonical_events canonical
+              on canonical.provider = winner.provider and canonical.event_key = winner.event_key
+            """,
+            (generation,),
+        )
+        if dirty is None or any(provider == "cliproxy" for provider, _ in dirty):
+            self._sessionize_cliproxy_events(conn)
+        if advance_generation:
+            conn.execute("update app_settings set generation = ?, state = 'ready', updated_at = ? where id = 1", (generation, utc_now()))
+            conn.execute(
+                "update sources set event_count = (select count(distinct eo.event_variant_id) from event_occurrences eo where eo.source_id = sources.source_id)"
+            )
+        conn.execute("drop table temp.active_event_winners")
+        conn.execute("drop table if exists temp.dirty_event_keys")
+        return generation
 
     @staticmethod
     def _timestamp_instant_ns(occurred_at: int, timestamp_utc: str | None) -> int:
         nanos = 0
         if isinstance(timestamp_utc, str) and "." in timestamp_utc:
-            fraction = timestamp_utc.rsplit(".", 1)[1].rstrip("Zz")
+            fraction = timestamp_utc.rsplit(".", 1)[1].removesuffix("+00:00").rstrip("Zz")
             if fraction.isdigit():
                 nanos = int(fraction[:9].ljust(9, "0"))
         return int(occurred_at) * 1_000_000_000 + nanos
@@ -1559,7 +1892,7 @@ class Unibase:
             ).fetchall()
         return {str(row["event_key"]) for row in rows}
 
-    def reset(self, *, allow_active_operation: bool = False) -> None:
+    def reset(self, *, allow_active_operation: bool = False, preserve_frozen_estimates: bool = False) -> None:
         with OPERATION_LOCKS.acquire("maintenance"):
             if not allow_active_operation and self.active_operation():
                 raise OperationConflict("A Unibase operation is already running")
@@ -1568,9 +1901,12 @@ class Unibase:
                 for table in (
                     "active_events", "diagnostic_events", "record_occurrences", "record_variants",
                     "event_occurrences", "canonical_events", "event_variants", "logical_streams",
-                    "content_blobs", "source_files", "frozen_estimates", "estimate_tariffs",
+                    "content_blobs", "source_files",
                 ):
                     conn.execute(f"delete from {table}")
+                if not preserve_frozen_estimates:
+                    for table in ("archive_frozen_candidates", "archive_estimate_overrides", "frozen_estimates", "estimate_tariffs"):
+                        conn.execute(f"delete from {table}")
                 conn.execute("update sources set discovery_status = case when discovery_status = 'not_installed' then 'not_installed' else 'not_indexed' end, stale = 0, last_successful_generation = null, file_count = 0, event_count = 0, last_successful_scan = null, error = null")
                 conn.execute("update app_settings set generation = generation + 1, state = 'reset_empty', updated_at = ? where id = 1", (utc_now(),))
 
@@ -1578,10 +1914,10 @@ class Unibase:
         with self.connect(readonly=True) as conn:
             return conn.execute("pragma integrity_check").fetchone()[0] == "ok"
 
-    def create_operation(self, kind: str) -> str:
+    def create_operation(self, kind: str, *, blocking: bool = True) -> str:
         operation_id = stable_id(kind, utc_now(), threading.get_ident())
         now = utc_now()
-        with OPERATION_LOCKS.acquire("maintenance"):
+        with OPERATION_LOCKS.acquire("maintenance", blocking=blocking):
             with self.connect() as conn:
                 conn.execute("begin immediate")
                 if conn.execute("select 1 from operations where state in ('queued', 'running') limit 1").fetchone():
@@ -1642,6 +1978,33 @@ class RevisionConflict(RuntimeError):
 
 class OperationConflict(RuntimeError):
     pass
+
+
+@contextlib.contextmanager
+def advisory_unibase_write_lock(unibase_path: Path, *, blocking: bool = True):
+    """Serialize maintenance, archive catalog changes and refresh across processes."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = Path(unibase_path).expanduser().with_name(f".{Path(unibase_path).name}.write.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, mode)
+        except BlockingIOError as exc:
+            raise OperationConflict("Another MeterMesh process is currently updating Unibase") from exc
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _safe_manifest_root(child: Path, root_value: object) -> Path | None:

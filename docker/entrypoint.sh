@@ -49,6 +49,18 @@ if [[ "${1:-}" == "unforget" ]]; then
   exec python3 /app/dashboard_api.py unforget --unibase-db "${METERMESH_UNIBASE_DB:-/data/unibase/unibase.sqlite3}" "$@"
 fi
 
+if [[ "${1:-}" == "archive" ]]; then
+  shift
+  archive_args=(--unibase-db "${METERMESH_UNIBASE_DB:-/data/unibase/unibase.sqlite3}")
+  if [[ -n "${CODEX_USAGE_DB:-}" ]]; then
+    archive_args+=(--codex-db "${CODEX_USAGE_DB}")
+  fi
+  if [[ -n "${METERMESH_HOST_ID:-}" ]]; then
+    archive_args+=(--host-id "${METERMESH_HOST_ID}")
+  fi
+  exec python3 /app/dashboard_api.py archive "${archive_args[@]}" "$@"
+fi
+
 args=(
   --host 0.0.0.0
   --port 8765

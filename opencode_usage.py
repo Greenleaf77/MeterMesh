@@ -17,6 +17,7 @@ from unibase import (
 )
 
 
+KEY_SCHEMA_VERSION = 1
 PARSER_VERSION = 4
 # This fingerprint component predates the separate parser checkpoint version.
 # Keep existing OpenCode schema identities when only parsing behavior changes.
@@ -260,11 +261,14 @@ V2_MODEL_ID_SQL = f"coalesce({_json_text_expr('$.model.id')}, {V1_MODEL_ID_SQL})
 
 def _read_ledger_events(
     conn: sqlite3.Connection, active_message_ids: set[str], build_event: Callable,
-) -> tuple[list[dict], set[str]]:
+) -> tuple[list[dict], set[str], dict[str, str]]:
     events = []
     orphans = {}
+    aliases = {}
     for row in conn.execute(MODEL_USAGE_SQL):
         message_id = str(row["assistant_message_id"] or "").strip()
+        if message_id and row["id"] is not None and str(row["id"]).strip():
+            aliases[stable_id("zcode", "model_usage", row["id"])] = stable_id("zcode", "message", message_id)
         if message_id in active_message_ids:
             continue
         event = build_event(row, ledger=True)
@@ -278,7 +282,7 @@ def _read_ledger_events(
         if previous is None or rank > previous[0]:
             orphans[message_id] = (rank, event)
     orphan_events = [event for _, event in orphans.values()]
-    return events + orphan_events, {event["event_key"] for event in orphan_events}
+    return events + orphan_events, {event["event_key"] for event in orphan_events}, aliases
 
 
 def _message_filters(capabilities: dict) -> dict[str, str]:
@@ -494,8 +498,9 @@ def import_usage_sqlite_source(
                             provider=provider, build_event=build_event, active_message_ids=active_message_ids,
                         )
                         orphan_event_keys = set()
+                        aliases = {}
                         if active_message_ids is not None:
-                            ledger_events, orphan_event_keys = _read_ledger_events(conn, active_message_ids, build_event)
+                            ledger_events, orphan_event_keys, aliases = _read_ledger_events(conn, active_message_ids, build_event)
                             events.extend(ledger_events)
                             all_event_keys.update(event["event_key"] for event in ledger_events)
                         # ZCode session counters need not cover its independent usage ledger.
@@ -533,6 +538,9 @@ def import_usage_sqlite_source(
                     change_cursor=json.dumps(cursor),
                 )
                 imported = len(events)
+                alias_keys = unibase.apply_zcode_aliases(
+                    aliases, live_source_file_id=source_file_id if non_destructive else None
+                ) if aliases else set()
                 if non_destructive:
                     dirty_event_keys = unibase.add_events(source_id, source_file_id, events, scan_generation)
                 else:
@@ -540,6 +548,7 @@ def import_usage_sqlite_source(
                         source_id, source_file_id, provider, events, all_event_keys, scan_generation,
                     )
 
+                dirty_event_keys.update(alias_keys)
             retained_paths = {relative_path}
             if non_destructive:
                 retained_paths.update(unibase.source_file_keys(source_id))

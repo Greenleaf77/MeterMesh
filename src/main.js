@@ -197,6 +197,10 @@ let settingsRemoteReloadError = null;
 let settingsRemoteReloadPending = false;
 let settingsRemoteReloadQueued = false;
 let settingsRemoteReloadVersion = 0;
+const archivePanel = {
+  inventory: null, before: "", pending: null, operation: null, error: "", notice: "",
+  controller: null, reloadTimer: null, pollTimer: null, polling: false, pollVersion: 0
+};
 let resetConfirmOpen = false;
 let resetConfirmation = "";
 let operationPollTimer = null;
@@ -1209,6 +1213,15 @@ function renderDataHealth(diagnostics, data) {
   const remoteWarningText = remoteWarnings.length
     ? `${full(remoteWarnings.length)} remote snapshot ${remoteWarnings.length === 1 ? "warning" : "warnings"}`
     : "";
+  const archiveErrors = remoteOnlyScope
+    ? 0
+    : Number(diagnostics.local_archives?.error_count || (diagnostics.local_archives?.error ? 1 : 0));
+  const archiveErrorText = archiveErrors
+    ? (diagnostics.local_archives?.error || `${full(archiveErrors)} archive ${archiveErrors === 1 ? "error" : "errors"}`)
+    : "";
+  const archiveFrozenConflicts = remoteOnlyScope
+    ? 0
+    : (diagnostics.archive_frozen_estimate_conflicts || []).reduce((total, item) => total + Number(item.count || 0), 0);
   if (remoteOnlyScope) {
     if (remoteErrors.length) {
       healthTone = "bad";
@@ -1219,23 +1232,25 @@ function renderDataHealth(diagnostics, data) {
       healthLabel = "Review recommended";
       healthMessage = remoteWarningText;
     }
-  } else if (errorSources.length || conflicts || remoteErrors.length) {
+  } else if (errorSources.length || conflicts || remoteErrors.length || archiveErrors) {
     healthTone = "bad";
     healthLabel = "Needs attention";
     const parts = [];
     if (enabledSources.length || errorSources.length || conflicts) {
       parts.push(`${full(errorSources.length)} source errors`, `${full(conflicts || 0)} index conflicts`);
     }
+    if (archiveErrorText) parts.push(archiveErrorText);
     if (remoteErrorText) parts.push(remoteErrorText);
     if (remoteWarningText) parts.push(remoteWarningText);
     healthMessage = parts.join(" · ");
-  } else if (staleSources.length || unverifiable || remoteWarnings.length) {
+  } else if (staleSources.length || unverifiable || remoteWarnings.length || archiveFrozenConflicts) {
     healthTone = "warn";
     healthLabel = "Review recommended";
     const parts = [];
     if (enabledSources.length || staleSources.length || unverifiable) {
       parts.push(`${full(staleSources.length)} stale sources`, `${full(unverifiable)} unverifiable updates`);
     }
+    if (archiveFrozenConflicts) parts.push(`${full(archiveFrozenConflicts)} frozen estimate conflicts`);
     if (remoteWarningText) parts.push(remoteWarningText);
     healthMessage = parts.join(" · ");
   } else if (!enabledSources.length) {
@@ -1427,6 +1442,7 @@ function renderDataHealth(diagnostics, data) {
       <div class="health-section-heading"><div><span>Provider coverage</span><strong>Indexed activity by provider</strong></div></div>
       <div class="health-provider-grid">${providerCards}</div>
       ${remoteSnapshotSection}
+      ${remoteOnlyScope ? "" : renderArchiveHealth(diagnostics.local_archives, diagnostics.archive_frozen_estimate_conflicts)}
       ${remoteOnlyScope ? "" : `
       <div class="health-section-heading health-sources-heading"><div><span>Source registry</span><strong>Freshness and ingestion status</strong></div><small>${full(enabledSources.length)} enabled · ${full(visibleSources.length)} registered</small></div>
       <div class="health-source-list">
@@ -1434,6 +1450,24 @@ function renderDataHealth(diagnostics, data) {
       </div>
       `}
     </div>
+  `;
+}
+
+function renderArchiveHealth(archives, conflicts = []) {
+  const frozenConflicts = conflicts.reduce((total, item) => total + Number(item.count || 0), 0);
+  if (!archives?.total_count && !archives?.error_count && !archives?.error && !frozenConflicts) return "";
+  const details = [
+    archives?.total_count ? `${full(archives.enabled_count)}/${full(archives.total_count)} enabled` : "",
+    archives?.total_count ? `${full(archives.archive_only_events)} archive-only events` : "",
+    archives?.retired_codex_count ? `${full(archives.retired_codex_count)} retired Codex rollouts` : "",
+    archives?.error || (archives?.error_count ? `${full(archives.error_count)} archive errors` : ""),
+    frozenConflicts ? `${full(frozenConflicts)} frozen estimate conflicts` : ""
+  ].filter(Boolean);
+  return `
+    <article class="health-local-archives">
+      <div><strong>Local archives</strong><small>${escapeHtml(details.join(" · "))}</small></div>
+      ${archives?.last_verified_at ? `<div><small>Last verified</small><strong>${escapeHtml(formatTimestamp(archives.last_verified_at, "Unknown"))}</strong></div>` : ""}
+    </article>
   `;
 }
 
@@ -2115,6 +2149,99 @@ function renderModelGroup(group, models) {
   `;
 }
 
+function renderArchiveSummary(summary) {
+  const label = summary?.error ? "Archive status unavailable" : summary?.total_count
+    ? `${full(summary.enabled_count)} enabled · ${formatMegabytes(summary.total_bytes)} · ${full(summary.archive_only_events)} archive-only events`
+    : "No snapshots yet";
+  return `
+    <div class="settings-archive-summary">
+      <span><strong>Archives</strong><small>${escapeHtml(label)}</small></span>
+      <button class="health-restore-btn" id="settings-manage-archives" type="button">Manage</button>
+    </div>`;
+}
+
+function renderArchiveRow(archive, locked) {
+  const id = escapeHtml(archive.archive_id);
+  const orphan = archive.verification === "recoverable_orphan";
+  const verification = archive.verification === "events_verified" ? "Events verified"
+    : archive.verification === "integrity_verified" ? "Integrity verified" : "Orphan";
+  const details = [
+    archive.byte_size != null ? formatMegabytes(archive.byte_size) : "",
+    archive.variant_count != null ? `${full(archive.variant_count)} events` : "",
+    archive.unique_event_count != null ? `${full(archive.unique_event_count)} unique events` : "",
+    archive.enabled ? "Enabled" : "Disabled"
+  ].filter(Boolean);
+  const button = (action, label) =>
+    `<button class="health-restore-btn" type="button" id="archive-${action}-${id}" data-archive-action="${action}" ${locked ? "disabled" : ""}>${label}</button>`;
+  return `
+    <article class="settings-archive-row" data-archive-id="${id}">
+      <div class="settings-archive-details">
+        <div class="settings-archive-labels">
+          <strong>${escapeHtml(formatTimestamp(archive.created_at, "Unknown creation date"))}</strong>
+          <span class="source-origin-badge">${verification}</span>
+          ${archive.superseded === true ? '<span class="source-origin-badge">Superseded</span>' : ""}
+        </div>
+        <small>${escapeHtml(details.join(" · "))}</small>
+        <small>Verified ${escapeHtml(formatTimestamp(archive.verified_at, "—"))} · Integrity check ${escapeHtml(formatTimestamp(archive.integrity_verified_at, "—"))}</small>
+        ${archive.error ? `<small class="danger-text">${escapeHtml(archive.error)}</small>` : ""}
+        ${orphan ? "<small>Use the archive CLI to import this snapshot.</small>" : ""}
+      </div>
+      <div class="settings-archive-actions">
+        ${orphan ? "" : button("toggle", archive.enabled ? "Disable" : "Enable")}
+        ${button("verify", "Verify")}
+        ${archive.enabled && archive.codex_covered_file_count > 0 ? button("retire-codex", "Retire Codex") : ""}
+        ${archive.enabled || orphan ? "" : button("delete", "Delete")}
+      </div>
+    </article>`;
+}
+
+function renderArchiveManager(panel, currentOperation) {
+  const { inventory, operation, before, pending, controller, error, notice } = panel;
+  const active = operation || (["queued", "running"].includes(currentOperation?.state) ? currentOperation : null);
+  const locked = Boolean(!inventory || active || inventory.busy || pending || controller);
+  const working = active?.kind === "archive_create"
+    ? active.state === "queued" ? "Archive creation queued…" : "Creating and verifying snapshot…"
+    : active || inventory?.busy ? "Unibase is busy. Waiting to reload archives…" : pending ? "Updating archive…" : "";
+  const rows = inventory?.archives || [];
+  const list = rows.length ? rows.map((row) => renderArchiveRow(row, locked)).join("")
+    : controller || locked || error ? "" : '<p class="settings-empty">No snapshots yet.</p>';
+  return `
+    <dialog class="settings-dialog archives-dialog" id="settings-dialog" aria-labelledby="settings-title">
+      <div class="settings-shell">
+        <div class="settings-header">
+          <h2 id="settings-title">Local Archives</h2>
+          <button class="health-restore-btn" id="archives-back" type="button" autofocus>Back</button>
+        </div>
+        <section class="settings-section">
+          <form class="settings-archive-create" id="archive-create-form">
+            <label for="archive-before"><strong>Before date <small>(YYYY-MM-DD, optional, UTC)</small></strong>
+              <input id="archive-before" type="date" min="0001-01-01" max="9999-12-31" value="${escapeHtml(before)}" ${locked ? "disabled" : ""}>
+            </label>
+            <div class="settings-actions"><button class="settings-apply" id="archive-create" type="submit" ${locked ? "disabled" : ""}>Create &amp; verify</button></div>
+          </form>
+          <p>Verified for MeterMesh usage statistics only. Deleting raw logs removes transcripts and app state; keep an off-disk copy.</p>
+        </section>
+        ${error ? `<div class="settings-error" role="alert">${escapeHtml(error)}
+          ${!controller && !active && !pending ? '<button class="health-restore-btn" id="archives-reload" type="button">Retry refresh</button>' : ""}
+        </div>` : ""}
+        ${working || controller || notice ? `<div class="operation-progress" role="status">
+          ${working && active?.kind === "archive_create" ? '<progress aria-label="Archive creation progress"></progress>' : ""}
+          <span>${escapeHtml(working || (controller ? "Loading archives…" : notice))}</span>
+        </div>` : ""}
+        <div class="settings-archive-list">${list}</div>
+      </div>
+    </dialog>`;
+}
+
+function archiveActionConfirmation(action, archive) {
+  if (action === "delete") return "Permanently delete this snapshot? Any history available only in this file will be lost.";
+  if (action === "retire-codex") return "Retire the verified Codex rollouts covered by this snapshot? This allows Reset to skip deleted verified Codex rollouts while the archive is enabled.";
+  if (action !== "toggle" || !archive.enabled || (archive.superseded === true && archive.unique_event_count === 0)) return "";
+  const count = archive.unique_event_count;
+  const loss = count > 0 ? `${full(count)} archive-only events will disappear from MeterMesh. ` : "";
+  return `Disable this snapshot? ${loss}The usage projection or coverage for retired Codex rollouts may change.`;
+}
+
 function renderSettingsDialog() {
   if (!settingsOpen) return "";
   if (settingsLoading) {
@@ -2124,6 +2251,7 @@ function renderSettingsDialog() {
     return `<dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-title"><div class="settings-loading"><strong id="settings-title">Could not load Settings.</strong><code>${escapeHtml(settingsError || "Unknown error")}</code><div class="settings-actions"><button class="settings-close" type="button">Close</button><button class="settings-retry" type="button">Retry</button></div></div></dialog>`;
   }
   const operation = settingsData.unibase.current_operation;
+  if (settingsActiveTab === "archives") return renderArchiveManager(archivePanel, operation);
   const operationRunning = operation && ["queued", "running"].includes(operation.state);
   const settingsLocked = operationRunning || settingsApplyPending;
   const dirty = settingsIsDirty();
@@ -2161,6 +2289,7 @@ function renderSettingsDialog() {
             <section class="settings-section">
               <div class="settings-section-heading"><div><h3>Local sources</h3><p>Sources indexed on this machine into your local Unibase. Original live sources are always enabled; optional sources remain registered when unchecked.</p></div></div>
               <div class="settings-source-groups">${providerOptions.slice(1).map(({ value }) => renderSourceGroup(value, settingsData.sources[value] || [])).join("")}</div>
+              ${renderArchiveSummary(settingsData.local_archives)}
             </section>
             ${renderRemoteHostsSection(settingsLocked)}
             <section class="settings-section unibase-settings">
@@ -2251,12 +2380,25 @@ async function openSettings() {
     if (!settingsError && settingsData && (settingsRemoteReloadQueued || openVersion !== settingsRemoteReloadVersion)) {
       void reloadSettingsRemoteHosts(session);
     }
-    if (operation && ["queued", "running"].includes(operation.state) && !operationPollTimer) {
-      pollOperation(operation.operation_id).catch((error) => {
-        if (!settingsOpen || settingsSessionId !== session) return;
-        settingsError = error.message;
-        renderCurrentData();
-      });
+    if (operation?.kind === "archive_create" && ["queued", "running"].includes(operation.state)) {
+      watchArchiveOperation(operation);
+    } else {
+      if (!settingsError && settingsData && typeof archivePanel !== "undefined" && archivePanel.operation) {
+        archivePanel.pollVersion = (archivePanel.pollVersion || 0) + 1;
+        archivePanel.operation = null;
+        archivePanel.polling = false;
+        if (archivePanel.pollTimer) {
+          window.clearTimeout(archivePanel.pollTimer);
+          archivePanel.pollTimer = null;
+        }
+      }
+      if (operation && ["queued", "running"].includes(operation.state) && !operationPollTimer) {
+        pollOperation(operation.operation_id).catch((error) => {
+          if (!settingsOpen || settingsSessionId !== session) return;
+          settingsError = error.message;
+          renderCurrentData();
+        });
+      }
     }
   }
 }
@@ -2277,6 +2419,15 @@ function closeSettings() {
   settingsRemoteReloadVersion += 1;
   if (operationPollTimer) window.clearTimeout(operationPollTimer);
   operationPollTimer = null;
+  if (archivePanel.pollTimer && (archivePanel.error || !archivePanel.operation)) {
+    archivePanel.pollVersion = (archivePanel.pollVersion || 0) + 1;
+    window.clearTimeout(archivePanel.pollTimer);
+    archivePanel.pollTimer = null;
+    archivePanel.polling = false;
+    if (archivePanel.error) archivePanel.operation = null;
+  }
+  window.clearTimeout(archivePanel.reloadTimer);
+  archivePanel.reloadTimer = null;
   renderCurrentData();
 }
 
@@ -2596,8 +2747,127 @@ function renderSettingsUpdate() {
   render(currentData);
 }
 
-async function pollOperation(operationId) {
-  operationPollTimer = null;
+function archiveManagerOpen() {
+  return settingsOpen && settingsActiveTab === "archives";
+}
+
+function watchArchiveOperation(operation) {
+  if (archivePanel.operation?.operation_id === operation.operation_id && archivePanel.polling) return;
+  const pollVersion = (archivePanel.pollVersion = (archivePanel.pollVersion || 0) + 1);
+  if (archivePanel.pollTimer) {
+    window.clearTimeout(archivePanel.pollTimer);
+    archivePanel.pollTimer = null;
+  }
+  archivePanel.operation = operation;
+  archivePanel.polling = true;
+  if (settingsOpen && settingsData) settingsData.unibase.current_operation = operation;
+  void pollOperation(operation.operation_id, true, pollVersion);
+}
+
+async function loadArchiveInventory() {
+  window.clearTimeout(archivePanel.reloadTimer);
+  archivePanel.reloadTimer = null;
+  archivePanel.controller?.abort();
+  const controller = new AbortController();
+  archivePanel.controller = controller;
+  archivePanel.error = "";
+  if (settingsOpen) renderSettingsUpdate();
+  try {
+    const response = await fetch("/api/archives", { cache: "no-store", signal: controller.signal });
+    const payload = await response.json();
+    if (controller.signal.aborted) return;
+    if (!response.ok) throw new Error(payload.error || `Archives returned HTTP ${response.status}`);
+    const rows = payload.busy ? archivePanel.inventory?.archives || [] : payload.archives;
+    archivePanel.inventory = { ...payload, archives: rows };
+    if (payload.active_operation?.kind === "archive_create") {
+      if (settingsOpen && settingsData) settingsData.local_archives = payload;
+      watchArchiveOperation(payload.active_operation);
+    } else {
+      if (!payload.busy && !payload.active_operation) {
+        archivePanel.pollVersion = (archivePanel.pollVersion || 0) + 1;
+        archivePanel.operation = null;
+        archivePanel.polling = false;
+        if (archivePanel.pollTimer) {
+          window.clearTimeout(archivePanel.pollTimer);
+          archivePanel.pollTimer = null;
+        }
+      }
+      if (settingsOpen && settingsData) {
+        settingsData.local_archives = payload;
+        if (!archivePanel.operation) settingsData.unibase.current_operation = payload.active_operation;
+      }
+      if (payload.busy && archiveManagerOpen()) {
+        archivePanel.reloadTimer = window.setTimeout(() => {
+          if (archiveManagerOpen()) void loadArchiveInventory();
+        }, 1200);
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      archivePanel.inventory = null;
+      archivePanel.error = error.message;
+    }
+  } finally {
+    if (archivePanel.controller === controller) {
+      archivePanel.controller = null;
+      if (settingsOpen) renderSettingsUpdate();
+    }
+  }
+}
+
+async function mutateArchive(action, archive = null) {
+  if (archivePanel.pending || archivePanel.operation || archivePanel.controller || archivePanel.inventory?.busy) return;
+  if ((action !== "create" && !archive) || (action === "delete" && archive.enabled)) return;
+  const confirmation = archiveActionConfirmation(action, archive);
+  if (confirmation && !window.confirm(confirmation)) return;
+  const payload = archive ? { archive_id: archive.archive_id } : archivePanel.before ? { before: archivePanel.before } : {};
+  if (action === "toggle") payload.enabled = !archive.enabled;
+  archivePanel.pending = action;
+  archivePanel.error = "";
+  archivePanel.notice = "";
+  renderSettingsUpdate();
+  try {
+    const response = await fetch(`/api/archives/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      if (response.status === 409) void loadArchiveInventory();
+      throw new Error(result.error || `Archive operation returned HTTP ${response.status}`);
+    }
+    if (action === "create") {
+      watchArchiveOperation(result.operation);
+      return;
+    }
+    if (action === "verify") archivePanel.notice = "Archive integrity and restore verified.";
+    if (action === "retire-codex") archivePanel.notice = `${full(result.retired_codex_files)} Codex rollouts marked retired.`;
+    if (action === "toggle" && result.retired_files_without_coverage) {
+      archivePanel.notice = `${full(result.retired_files_without_coverage)} retired Codex rollouts lack archive coverage. Reset may fail if those logs were deleted.`;
+    }
+    await refreshArchiveViews();
+  } catch (error) {
+    archivePanel.error = error.message;
+  } finally {
+    archivePanel.pending = null;
+    if (settingsOpen) renderSettingsUpdate();
+  }
+}
+
+async function refreshArchiveViews() {
+  invalidateDashboardCaches();
+  await Promise.all([loadArchiveInventory(), refresh({ background: true })]);
+}
+
+async function pollOperation(operationId, watchingArchive = false, pollVersion = null) {
+  const expectedVersion = watchingArchive ? (pollVersion ?? (archivePanel.pollVersion || 0)) : null;
+  if (!watchingArchive) operationPollTimer = null;
+  else {
+    if ((archivePanel.pollVersion || 0) !== expectedVersion) return;
+    archivePanel.pollTimer = null;
+    archivePanel.polling = true;
+  }
   let payload;
   try {
     const params = new URLSearchParams({ operation_id: operationId, provider: activeProvider });
@@ -2605,11 +2875,60 @@ async function pollOperation(operationId) {
     if (!response.ok) throw new Error(`Operation status returned HTTP ${response.status}`);
     payload = await response.json();
   } catch (error) {
-    if (!settingsOpen) return;
-    settingsError = `${error.message} Retrying…`;
+    if (watchingArchive && (archivePanel.pollVersion || 0) !== expectedVersion) return;
+    if (!settingsOpen) {
+      if (watchingArchive) {
+        archivePanel.polling = false;
+        archivePanel.pollTimer = null;
+        archivePanel.operation = null;
+      }
+      return;
+    }
+    if (watchingArchive) archivePanel.error = `${error.message} Retrying…`;
+    else settingsError = `${error.message} Retrying…`;
     renderSettingsUpdate();
-    if (settingsOpen) {
-      operationPollTimer = window.setTimeout(() => pollOperation(operationId), 1500);
+    const timer = window.setTimeout(() => pollOperation(operationId, watchingArchive, expectedVersion), 1500);
+    if (watchingArchive) {
+      if (archivePanel.pollTimer) window.clearTimeout(archivePanel.pollTimer);
+      archivePanel.pollTimer = timer;
+    } else {
+      operationPollTimer = timer;
+    }
+    return;
+  }
+  if (watchingArchive) {
+    if ((archivePanel.pollVersion || 0) !== expectedVersion) return;
+    const operation = payload.operation;
+    const running = ["queued", "running"].includes(operation?.state);
+    archivePanel.operation = running ? operation : null;
+    archivePanel.error = operation?.state === "failed" ? operation.error || "Archive creation failed." : "";
+    if (settingsOpen && settingsData) {
+      settingsData.unibase.current_operation = running ? operation : null;
+      settingsData.unibase.generation = payload.generation;
+    }
+    if (running) {
+      if (settingsOpen) renderSettingsUpdate();
+      if (archivePanel.pollTimer) window.clearTimeout(archivePanel.pollTimer);
+      archivePanel.pollTimer = window.setTimeout(() => pollOperation(operationId, true, expectedVersion), 600);
+    } else if (operation?.state === "succeeded") {
+      archivePanel.polling = false;
+      archivePanel.pollTimer = null;
+      const result = operation.result;
+      archivePanel.before = "";
+      archivePanel.notice = result
+        ? `Verified ${full(result.restored_events)} restored events · ${formatMegabytes(result.byte_size)} · ${full(result.file_verified_for_retirement)} files verified for retirement · ${full(result.excluded_live_files)} live files excluded`
+        : "Snapshot created and verified.";
+      await refreshArchiveViews();
+    } else {
+      archivePanel.polling = false;
+      archivePanel.pollTimer = null;
+      if (settingsOpen) {
+        // A completed failure can leave a recoverable orphan. Keep the failure visible while reloading it.
+        const error = archivePanel.error || "Archive operation is unavailable.";
+        await loadArchiveInventory();
+        archivePanel.error = error;
+        renderSettingsUpdate();
+      }
     }
     return;
   }
@@ -2732,6 +3051,7 @@ function render(data) {
   exportMenuOpen = false;
   const heatmapPosition = heatmapScrollPosition();
   const prevSettingsDialog = document.querySelector("#settings-dialog");
+  const prevArchiveManager = prevSettingsDialog?.classList.contains("archives-dialog");
   const prevSettingsScrollTop = prevSettingsDialog?.scrollTop || 0;
   const prevSettingsFocusedEl = prevSettingsDialog?.contains?.(document.activeElement) ? document.activeElement : null;
   const prevSettingsFocusedId = prevSettingsFocusedEl?.id || "";
@@ -3079,7 +3399,17 @@ function render(data) {
   const settingsDialog = document.querySelector("#settings-dialog");
   if (settingsDialog) {
     settingsDialog.showModal();
-    const dismissSettings = () => closeSettings();
+    const managingArchives = settingsDialog.classList.contains("archives-dialog");
+    const dismissSettings = () => {
+      if (!managingArchives) {
+        closeSettings();
+        return;
+      }
+      window.clearTimeout(archivePanel.reloadTimer);
+      archivePanel.reloadTimer = null;
+      settingsActiveTab = "general";
+      renderSettingsUpdate();
+    };
     settingsDialog.addEventListener("cancel", (event) => {
       event.preventDefault();
       dismissSettings();
@@ -3089,6 +3419,26 @@ function render(data) {
     settingsDialog.querySelector(".settings-cancel")?.addEventListener("click", dismissSettings);
     settingsDialog.addEventListener("click", (event) => {
       if (event.target === settingsDialog) dismissSettings();
+    });
+    settingsDialog.querySelector("#settings-manage-archives")?.addEventListener("click", () => {
+      settingsActiveTab = "archives";
+      void loadArchiveInventory();
+    });
+    settingsDialog.querySelector("#archives-back")?.addEventListener("click", dismissSettings);
+    settingsDialog.querySelector("#archives-reload")?.addEventListener("click", () => void loadArchiveInventory());
+    settingsDialog.querySelector("#archive-before")?.addEventListener("input", (event) => {
+      archivePanel.before = event.target.value;
+    });
+    settingsDialog.querySelector("#archive-create-form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void mutateArchive("create");
+    });
+    settingsDialog.querySelectorAll("[data-archive-action]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const archiveId = button.closest("[data-archive-id]")?.dataset.archiveId;
+        const archive = archivePanel.inventory?.archives.find((row) => row.archive_id === archiveId);
+        if (!button.disabled && archive) void mutateArchive(button.dataset.archiveAction, archive);
+      });
     });
     const syncDirtyControls = () => {
       const dirty = settingsIsDirty();
@@ -3217,12 +3567,16 @@ function render(data) {
         renderCurrentData();
       }
     });
-    if (prevSettingsDialog) {
+    if (prevSettingsDialog && prevArchiveManager !== managingArchives) {
+      settingsDialog.querySelector(managingArchives ? "#archives-back" : "#settings-manage-archives")?.focus();
+    } else if (prevSettingsDialog) {
       settingsDialog.scrollTop = prevSettingsScrollTop;
       if (prevSettingsFocusedId) {
         const exact = typeof document.getElementById === "function" ? document.getElementById(prevSettingsFocusedId) : null;
         if (exact && !exact.disabled) {
           exact.focus({ preventScroll: true });
+        } else if (managingArchives) {
+          settingsDialog.querySelector("#archives-back")?.focus({ preventScroll: true });
         } else if (prevFocusedInRemoteHosts) {
           const fallback = settingsDialog.querySelector(".settings-remote-hosts button:not([disabled])")
             || settingsDialog.querySelector("#settings-close");

@@ -166,6 +166,7 @@ test("Settings Restore handles reload failure retry without repeating POST, sess
     "renderSourceGroup",
     "renderRemoteHostsSection",
     "renderModelGroup",
+    "renderArchiveSummary",
     "renderSettingsDialog",
     "openSettings",
     "closeSettings",
@@ -218,6 +219,7 @@ test("Settings Restore handles reload failure retry without repeating POST, sess
     let settingsApplyPending = false, settingsApplied = false, settingsActiveTab = "general";
     let historicalRatesSyncPending = false;
     let settingsSessionId = 1, resetConfirmOpen = false, resetConfirmation = "", operationPollTimer = null;
+    const archivePanel = { operation: null, reloadTimer: null };
     const settingsRestoringHosts = new Set();
     const settingsRestoredDuringLoad = new Set();
     let settingsRemoteReloadError = null, settingsRemoteReloadPending = false;

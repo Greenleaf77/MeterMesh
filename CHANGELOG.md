@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.0 - 2026-12-08
+
+- Added **Local Archive Snapshots** (`local_archives.py`, detailed guide in `LOCAL_ARCHIVES.md`): compact, immutable, privacy-safe standalone SQLite archives (`*.mmarchive.sqlite`, `format_version=1`, `WITHOUT ROWID`, stream dictionary, 32-byte binary `payload_hash`, inline frozen tariffs, ~230 B/event) stored in an owner-only `0700` `archives/` directory with an atomic `catalog.json`, shared inter-process lock (`.metermesh-archives.lock`), `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + `os.link` publication, 2-scope 3-state restore parity verification, cumulative roll-up inheritance, exact `Superseded` evaluation, and explicit Codex rollout retirement with automatic revocation on file modification.
+- Upgraded Unibase to **schema v17** (`unibase.py`): added `sources.kind = 'local_archive'`, per-occurrence `event_occurrences.origin_priority` ranking across both `rebuild_active_events` windows (preserving live > archive-of-live > backup precedence across arbitrary cumulative archive generations), canonical event normalization before `event_payload_hash()` with transactional legacy hash repair, CLIProxy `failed` flag threading, proven ZCode `model_usage → message` key aliasing across both Resync and Reset, and preservation of late-frozen estimates across Reset when archives are active.
+- Added minimalist **Settings → General → Local sources → Archives** management UI (async background `archive_create` with live progress, confirmation guardrails, `Superseded` badge, separate `verified_at` and `integrity_verified_at` timestamps), **Data Health** archive status & error degradation, `/api/archives*` HTTP endpoints (same-origin protected with Vite proxy `Host` header preservation), and full CLI (`dashboard_api.py archive create|list|verify|import|enable|disable|retire-codex|delete`).
+- Fixed `USAGE_RESPONSE_CACHE` TTL to start upon successful aggregation completion rather than before SQL execution so slow cold loads still receive the full 30-second cache reuse window (#27).
+- Added `@alelyanov` to `Contributors` in `README.md` and `package.json`.
+
 ## 2.7.0 - 2026-12-08
 
 - Added **Historical API rates** (on by default) backed by a bundled compact LiteLLM historical pricing seed (`pricing_history_seed.json`, covering 2025-12 through 2026-12-08 across 1,573 changed/removed models, plus `scripts/build_pricing_history_seed.py` for release refreshes) and automatic post-seed monthly snapshot sync (`pricing-history/<YYYY-MM>.json` using TOCTOU-safe `dir_fd` + `O_NOFOLLOW` + `O_NONBLOCK` + kernel-atomic `os.link`).

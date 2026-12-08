@@ -22,6 +22,7 @@ from unibase import (
 )
 
 
+KEY_SCHEMA_VERSION = 1
 PARSER_VERSION = 2
 EFFORT_SUFFIX = re.compile(r"-(low|medium|high|xhigh|minimal|max)$", re.IGNORECASE)
 

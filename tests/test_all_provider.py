@@ -334,6 +334,38 @@ class AllProviderTests(unittest.TestCase):
         self.assertEqual(first["generation"], second["generation"])
         self.assertEqual(load_usage.call_count, 1)
 
+    def test_usage_cache_ttl_starts_after_aggregation_completes(self):
+        handler = object.__new__(dashboard_api.DashboardHandler)
+        handler.unibase_path = self.path
+        source_root = Path(self.temp_dir.name) / "sources"
+        handler.db_path = source_root / ".codex" / "state_5.sqlite"
+        handler.claude_projects_path = source_root / ".claude" / "projects"
+        handler.opencode_db_path = source_root / "opencode" / "opencode.db"
+        filters = handler.filters_from_query("provider=all&range=all&chart_range=all")
+
+        clock = [100.0]
+        original_load = dashboard_api.load_unibase_usage
+
+        def slow_load(*args, **kwargs):
+            # Simulate a 20-second aggregation before completion.
+            clock[0] += 20.0
+            return original_load(*args, **kwargs)
+
+        with patch.object(dashboard_api, "load_pricing", return_value=self.pricing), patch.object(
+            dashboard_api.time, "monotonic", side_effect=lambda: clock[0]
+        ), patch.object(
+            dashboard_api, "load_unibase_usage", side_effect=slow_load
+        ) as load_usage:
+            handler.usage_payload(filters)
+            # 25 seconds after completion (45s after request start) must still hit the 30s cache.
+            clock[0] += 25.0
+            handler.usage_payload(filters)
+            self.assertEqual(load_usage.call_count, 1)
+            # 31 seconds after completion must expire and recompute.
+            clock[0] += 6.0
+            handler.usage_payload(filters)
+            self.assertEqual(load_usage.call_count, 2)
+
     def test_usage_settings_and_events_share_a_snapshot_after_pricing_refresh(self):
         def refresh_during_pricing(*args, **kwargs):
             with self.db.connect() as conn:

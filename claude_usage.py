@@ -13,6 +13,7 @@ from unibase import ClosingConnection, Unibase, event_payload_hash, sanitize_err
 
 DEFAULT_CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 DEFAULT_CLAUDE_DB = Path.home() / ".claude" / "usage-dashboard.sqlite"
+KEY_SCHEMA_VERSION = 1
 PARSER_VERSION = 4
 
 

@@ -10,7 +10,8 @@ from opencode_usage import import_usage_sqlite_source
 from unibase import Unibase, default_zcode_db_path
 
 
-PARSER_VERSION = 1
+KEY_SCHEMA_VERSION = 1
+PARSER_VERSION = 2
 VENDOR_IDS = {"zai-api", "zai", "zhipu", "openai", "anthropic", "google", "deepseek", "openrouter", "ollama"}
 
 

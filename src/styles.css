@@ -1584,6 +1584,28 @@ th.num .table-sort-trigger {
   gap: 8px;
 }
 
+.health-local-archives {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 10px 20px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--surface-inset);
+}
+
+.health-local-archives > div {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.health-local-archives small {
+  color: var(--text-tertiary);
+}
+
 .health-provider-card {
   --provider-health-color: var(--blue);
   min-width: 0;
@@ -2036,6 +2058,10 @@ th.num .table-sort-trigger {
   width: min(1180px, calc(100vw - 28px));
 }
 
+.archives-dialog {
+  width: min(720px, calc(100vw - 28px));
+}
+
 .confirm-dialog {
   width: min(520px, calc(100vw - 28px));
 }
@@ -2170,6 +2196,86 @@ th.num .table-sort-trigger {
   flex-shrink: 0;
   margin-inline-start: auto;
   white-space: nowrap;
+}
+
+.settings-archive-summary,
+.settings-archive-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.settings-archive-summary {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.settings-archive-summary > span,
+.settings-archive-details,
+.settings-archive-create label,
+.settings-archive-list {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.settings-archive-list {
+  gap: 8px;
+}
+
+.settings-archive-row {
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  background: var(--surface-inset);
+}
+
+.settings-archive-details {
+  flex: 1 1 280px;
+  overflow-wrap: anywhere;
+}
+
+.settings-archive-summary small,
+.settings-archive-details small,
+.settings-archive-create small {
+  color: var(--text-tertiary);
+}
+
+.settings-archive-details .danger-text {
+  color: var(--coral);
+}
+
+.settings-archive-create,
+.settings-archive-labels,
+.settings-archive-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.settings-archive-create {
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.settings-archive-create input {
+  min-height: 38px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--text-primary);
+  background: var(--surface-2);
+}
+
+.archives-dialog .operation-progress {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .weekday-preference {

@@ -2,7 +2,7 @@
   "name": "metermesh",
   "description": "Local multi-provider usage dashboard backed by the privacy-preserving Unibase index.",
   "private": false,
-  "version": "2.7.0",
+  "version": "2.8.0",
   "license": "MIT",
   "contributors": [
     {
@@ -20,6 +20,10 @@
     {
       "name": "derban7ikus",
       "url": "https://github.com/derban7ikus"
+    },
+    {
+      "name": "alelyanov",
+      "url": "https://github.com/alelyanov"
     }
   ],
   "type": "module",

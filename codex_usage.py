@@ -15,6 +15,7 @@ from pathlib import Path
 from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
+KEY_SCHEMA_VERSION = 1
 PARSER_VERSION = 4
 METADATA_LINES = 80
 DEDUP_USAGE_FIELDS = (
@@ -268,6 +269,30 @@ def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
     return rollouts, complete
 
 
+def rollout_id_hash(path: Path) -> str:
+    identity = str(logical_rollout_path(path.resolve()))
+    return hashlib.sha256(f"codex:rollout:{identity}".encode()).hexdigest()
+
+
+def read_rollout_events(
+    path: Path, content_hash: str, model: str | None = None, *, identity_path: Path | None = None,
+) -> tuple[list[dict], dict]:
+    with open_rollout_text(path) as handle:
+        header = list(islice(handle, METADATA_LINES))
+        stream_key, metadata_model = _rollout_metadata_from_lines(identity_path or path, content_hash, header)
+        telemetry = scan_rollout_deduplicated_usage(path, stream_key, model or metadata_model, lines=chain(header, handle))
+    events = [{
+        "provider": "codex", "event_key": item["dedup_key"], "stream_key": stream_key,
+        "timestamp_utc": item["timestamp_utc"], "occurred_at": item["occurred_at"],
+        "model": item["model"], "native_provider_id": "openai",
+        "semantics": "codex_global_dedup", "classification": item["classification"],
+        "input_tokens": item["input_tokens"], "cache_read_tokens": item["cache_read_tokens"],
+        "cache_write_tokens": 0, "output_tokens": item["output_tokens"],
+        "reasoning_tokens": item["reasoning_tokens"], "cost_usd": None, "cost_kind": "unavailable",
+    } for item in telemetry["usage_events"]]
+    return events, telemetry["diagnostics"]
+
+
 def import_codex_source(
     unibase: Unibase,
     source: dict,
@@ -279,7 +304,7 @@ def import_codex_source(
 ) -> dict[str, object]:
     source_id = str(source["source_id"])
     root = Path(source["root_path"])
-    if not root.exists():
+    if not root.is_dir():
         error = FileNotFoundError("Codex source is unavailable")
         unibase.mark_source_error(source_id, error)
         raise error
@@ -297,6 +322,23 @@ def import_codex_source(
         default_paths.add(resolved)
         relative = logical_rollout_path(path).relative_to(root).as_posix()
         inventory.append((path, f'file:{stable_id("codex", "source-file", relative)}'))
+    retired_rollouts: dict[str, set[str]] = {}
+    retired_watch: dict[str, set[str]] = {}
+    if is_live:
+        with unibase.connect(readonly=True) as conn:
+            for meta_key, target in (("retired_codex_rollouts", retired_rollouts), ("retired_codex_catalog", retired_watch)):
+                row = conn.execute("select value from meta where key = ?", (meta_key,)).fetchone()
+                if row:
+                    parsed = json.loads(row[0])
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            if v:
+                                target.setdefault(str(k), set()).update(str(d) for d in v)
+                    elif isinstance(parsed, list):
+                        for k in parsed:
+                            target.setdefault(str(k), set())
+        for k, v in retired_rollouts.items():
+            retired_watch.setdefault(k, set()).update(v)
     for path in (sorted(state_rollouts) if is_live else []):
         if path in default_paths:
             continue
@@ -309,7 +351,11 @@ def import_codex_source(
         file_key = stable_id("codex", "source-file", relative)
         external_key = f"external:{root_key}:{file_key}"
         physical = available_rollout_path(resolved)
-        if not physical.is_file() or _validated_state_rollout(str(physical)) is None:
+        if not physical.is_file():
+            if physical.exists() or physical.is_symlink() or not retired_rollouts.get(rollout_id_hash(resolved)):
+                state_inventory_complete = False
+            continue
+        if _validated_state_rollout(str(physical)) is None:
             state_inventory_complete = False
             continue
         inventory.append((physical, external_key))
@@ -328,12 +374,17 @@ def import_codex_source(
     minimum_timestamp = None
     maximum_timestamp = None
     dirty_event_keys: set[tuple[str, str]] = set()
+    revoked_retired_rollouts: dict[str, str] = {}
     try:
         checkpoints = unibase.file_checkpoints(source_id)
         for path, file_key in inventory:
             seen_paths.append(file_key)
             stat = path.stat()
             previous = checkpoints.get(file_key)
+            logical = logical_rollout_path(path.resolve())
+            rhash = rollout_id_hash(logical) if is_live and retired_watch else ""
+            watch_digests = retired_watch.get(rhash) if rhash else None
+            content_hash: str | None = None
             if (
                 previous
                 and not force_full_scan
@@ -341,8 +392,17 @@ def import_codex_source(
                 and int(previous["size"]) == stat.st_size
                 and int(previous["mtime_ns"]) == stat.st_mtime_ns
             ):
-                continue
-            content_hash = _file_hash(path)
+                if watch_digests is None:
+                    continue
+                content_hash = _file_hash(path)
+                if content_hash not in watch_digests:
+                    revoked_retired_rollouts[rhash] = content_hash
+                if previous.get("content_hash") == content_hash:
+                    continue
+            if content_hash is None:
+                content_hash = _file_hash(path)
+            if watch_digests is not None and content_hash not in watch_digests:
+                revoked_retired_rollouts[rhash] = content_hash
             unchanged = bool(
                 previous
                 and not force_full_scan
@@ -362,13 +422,9 @@ def import_codex_source(
                 source_id, file_key, "codex_rollout", size=0, mtime_ns=0, content_hash=None,
                 scan_generation=scan_generation, parser_version=parser_version,
             )
-            logical = logical_rollout_path(path.resolve())
-            with open_rollout_text(path) as handle:
-                header = list(islice(handle, METADATA_LINES))
-                stream_key, metadata_model = _rollout_metadata_from_lines(path, content_hash, header)
-                model = state_rollouts.get(logical, backup_models.get(logical.name, metadata_model))
-                telemetry = scan_rollout_deduplicated_usage(path, stream_key, model, lines=chain(header, handle))
-            diagnostics = telemetry["diagnostics"]
+            parsed_events, diagnostics = read_rollout_events(
+                path, content_hash, state_rollouts.get(logical, backup_models.get(logical.name)),
+            )
             processed_lines += int(diagnostics["processed_lines"])
             malformed_lines += int(diagnostics["malformed_lines"])
             token_count_events += int(diagnostics["token_count_events"])
@@ -378,28 +434,7 @@ def import_codex_source(
                 minimum_timestamp = file_minimum
             if file_maximum and (maximum_timestamp is None or file_maximum > maximum_timestamp):
                 maximum_timestamp = file_maximum
-            parsed_events = []
-            for item in telemetry["usage_events"]:
-                event_key = item["dedup_key"]
-                parsed_events.append({
-                    "provider": "codex",
-                    "event_key": event_key,
-                    "stream_key": stream_key,
-                    "timestamp_utc": item["timestamp_utc"],
-                    "occurred_at": item["occurred_at"],
-                    "model": item["model"],
-                    "native_provider_id": "openai",
-                    "semantics": "codex_global_dedup",
-                    "classification": item["classification"],
-                    "input_tokens": item["input_tokens"],
-                    "cache_read_tokens": item["cache_read_tokens"],
-                    "cache_write_tokens": 0,
-                    "output_tokens": item["output_tokens"],
-                    "reasoning_tokens": item["reasoning_tokens"],
-                    "cost_usd": None,
-                    "cost_kind": "unavailable",
-                })
-                imported += 1
+            imported += len(parsed_events)
             if non_destructive:
                 dirty_event_keys.update(
                     unibase.add_events(source_id, source_file_id, parsed_events, scan_generation)
@@ -414,6 +449,9 @@ def import_codex_source(
                 parser_version=parser_version,
             )
             parsed_files += 1
+        if revoked_retired_rollouts:
+            from local_archives import revoke_codex_rollout_retirement
+            revoke_codex_rollout_retirement(unibase, revoked_retired_rollouts)
         if is_live and not state_inventory_complete:
             # Missing state entries can refer to ordinary sessions too. Until
             # the inventory is complete, absence is not evidence of deletion.

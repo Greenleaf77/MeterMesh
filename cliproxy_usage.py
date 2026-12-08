@@ -16,11 +16,12 @@ from unibase import (
 )
 
 
-PARSER_VERSION = 1
+KEY_SCHEMA_VERSION = 1
+PARSER_VERSION = 2
 REQUIRED_COLUMNS = {"id", "timestamp", "model", "input_tokens", "output_tokens"}
 OPTIONAL_COLUMNS = {
     "provider", "reasoning_tokens", "cached_tokens", "cache_read_tokens",
-    "cache_creation_tokens", "total_tokens",
+    "cache_creation_tokens", "total_tokens", "failed",
 }
 ALLOWED_USAGE_COLUMNS = REQUIRED_COLUMNS | OPTIONAL_COLUMNS
 VENDOR_IDS = {
@@ -211,7 +212,7 @@ def _event_from_row(row: sqlite3.Row) -> dict | None:
         "semantics": "cliproxy_keeper", "classification": "usage_update",
         "input_tokens": fresh_input, "output_tokens": output, "reasoning_tokens": reasoning,
         "cache_read_tokens": cache_read, "cache_write_tokens": cache_write,
-        "cost_usd": None, "cost_kind": "unavailable",
+        "cost_usd": None, "cost_kind": "unavailable", "failed": _nonnegative_int(row["failed"]) == 1,
     }
 
 
