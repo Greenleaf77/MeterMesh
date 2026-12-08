@@ -24,9 +24,12 @@ import time
 import warnings
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext, suppress
+from copy import deepcopy
+from dataclasses import dataclass, field
 from functools import cache, lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Iterable, Iterator
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
@@ -113,6 +116,8 @@ CHART_RANGES = {"all", "1y", "6m", "90d", "30d", "21d", "14d", "7d", "3d", "1d",
 REQUEST_GROUPS = {"none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"}
 REQUEST_PAGE_SIZES = {10, 25, 50, 100}
 ACTIVITY_IDLE_TIMEOUT_SECONDS = 10 * 60
+SECONDS_PER_DAY = 24 * 60 * 60
+EPOCH_DATE = dt.date(1970, 1, 1)
 AUTO_REVIEW_MODEL = "codex-auto-review"
 WRAPPED_ENABLED = True
 PRICING_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -133,8 +138,30 @@ HISTORY_SYNC_ERRORS: dict[Path, str] = {}
 HISTORY_SYNC_RETRY_AT: dict[Path, float] = {}
 USAGE_RESPONSE_CACHE_SECONDS = 30.0
 USAGE_RESPONSE_CACHE_MAX_ENTRIES = 32
-USAGE_RESPONSE_CACHE_LOCK = threading.Lock()
-USAGE_RESPONSE_CACHE: OrderedDict[tuple[object, ...], tuple[float, dict]] = OrderedDict()
+USAGE_RESPONSE_CACHE_LOCK = threading.RLock()
+USAGE_CACHE_EPOCH = 0
+
+
+class _EpochOrderedDict(OrderedDict):
+    def clear(self) -> None:
+        global USAGE_CACHE_EPOCH
+        with USAGE_RESPONSE_CACHE_LOCK:
+            USAGE_CACHE_EPOCH += 1
+            super().clear()
+
+
+USAGE_RESPONSE_CACHE: OrderedDict[tuple[object, ...], tuple[float, dict]] = _EpochOrderedDict()
+
+
+@dataclass
+class _InflightUsageCall:
+    epoch: int
+    event: threading.Event = field(default_factory=threading.Event)
+    payload: dict | None = None
+    error: BaseException | None = None
+
+
+USAGE_INFLIGHT: dict[tuple[object, ...], _InflightUsageCall] = {}
 SOURCE_REFRESH_STATE_LOCK = threading.Lock()
 SOURCE_REFRESH_RUNNING = False
 SOURCE_REFRESH_COMPLETED_MONOTONIC = 0.0
@@ -1525,8 +1552,10 @@ def activity_from_timestamps(
     idle_timeout_seconds: int = ACTIVITY_IDLE_TIMEOUT_SECONDS,
     non_working_weekdays: tuple[int, ...] | list[int] = (5, 6),
     workdays_only: bool = False,
+    *,
+    already_sorted: bool = False,
 ) -> dict:
-    ordered = sorted(int(value) for value in timestamps)
+    ordered = timestamps if already_sorted else sorted(int(value) for value in timestamps)
     start_day = parse_iso_day(str(filters["start_day"])) if filters.get("start_day") else None
     end_day = parse_iso_day(str(filters["end_day"])) if filters.get("end_day") else None
     today = parse_iso_day(str(filters.get("today_day") or "")) or dt.datetime.now(timezone).date()
@@ -1542,39 +1571,81 @@ def activity_from_timestamps(
     range_end = int(
         dt.datetime.combine(end_day + dt.timedelta(days=1), dt.time.min, timezone).timestamp()
     )
-    intervals: list[list[int]] = []
+    intervals: list[tuple[int, int]] = []
     excluded_weekdays = set(non_working_weekdays)
     included_request_days: dict[str, int] = {}
     excluded_request_days: dict[str, int] = {}
-    for timestamp in ordered:
-        if range_start <= timestamp < range_end:
-            request_day = dt.datetime.fromtimestamp(timestamp, timezone).date()
-            day_key = request_day.isoformat()
-            target = (
-                excluded_request_days
-                if workdays_only and request_day.weekday() in excluded_weekdays
-                else included_request_days
-            )
+    offset_segments = (
+        _utc_offset_segments(
+            timezone,
+            max(range_start, ordered[0]),
+            min(range_end, ordered[-1] + max(idle_timeout_seconds, 1)),
+            max_segments=None,
+        )
+        if ordered else ()
+    )
+    segment_index = 0
+    request_day_end = range_start
+    last_start, last_end = range_start, range_start
+    append_interval = intervals.append
+    for timestamp in ordered if range_start < range_end else ():
+        if timestamp >= range_end:
+            break
+        if timestamp >= range_start:
+            if timestamp >= request_day_end:
+                request_day = dt.datetime.fromtimestamp(timestamp, timezone).date()
+                day_key = request_day.isoformat()
+                target = (
+                    excluded_request_days
+                    if workdays_only and request_day.weekday() in excluded_weekdays
+                    else included_request_days
+                )
+                if offset_segments:
+                    while (
+                        segment_index + 1 < len(offset_segments)
+                        and timestamp >= offset_segments[segment_index + 1][0]
+                    ):
+                        segment_index += 1
+                    offset = offset_segments[segment_index][1]
+                    request_day_end = timestamp + SECONDS_PER_DAY - (timestamp + offset) % SECONDS_PER_DAY
+                    # An offset change can repeat part of the previous date at midnight.
+                    if segment_index + 1 < len(offset_segments):
+                        request_day_end = min(request_day_end, offset_segments[segment_index + 1][0])
             target[day_key] = target.get(day_key, 0) + 1
-        interval_start = max(timestamp, range_start)
-        interval_end = min(timestamp + idle_timeout_seconds, range_end)
-        if interval_end <= interval_start:
-            continue
-        if intervals and interval_start <= intervals[-1][1]:
-            intervals[-1][1] = max(intervals[-1][1], interval_end)
-        else:
-            intervals.append([interval_start, interval_end])
+        if idle_timeout_seconds > 0:
+            interval_end = timestamp + idle_timeout_seconds
+            if interval_end <= range_start:
+                continue
+            if interval_end > range_end:
+                interval_end = range_end
+            if timestamp > last_end:
+                if last_end > last_start:
+                    append_interval((last_start, last_end))
+                last_start = timestamp
+            last_end = interval_end
+    if last_end > last_start:
+        append_interval((last_start, last_end))
 
     included_daily_seconds: dict[str, int] = {}
     excluded_daily_seconds: dict[str, int] = {}
     included_focus_blocks = 0
+    interval_segment_index = 0
     for interval_start, interval_end in intervals:
         cursor = interval_start
         interval_has_included_segment = False
         while cursor < interval_end:
-            local_day = dt.datetime.fromtimestamp(cursor, timezone).date()
-            next_day = local_day + dt.timedelta(days=1)
-            next_day_start = int(dt.datetime.combine(next_day, dt.time.min, timezone).timestamp())
+            local_time = dt.datetime.fromtimestamp(cursor, timezone)
+            local_day = local_time.date()
+            utcoffset = local_time.utcoffset()
+            offset = int(utcoffset.total_seconds()) if utcoffset else 0
+            next_day_start = cursor + SECONDS_PER_DAY - (cursor + offset) % SECONDS_PER_DAY
+            while (
+                interval_segment_index + 1 < len(offset_segments)
+                and cursor >= offset_segments[interval_segment_index + 1][0]
+            ):
+                interval_segment_index += 1
+            if interval_segment_index + 1 < len(offset_segments):
+                next_day_start = min(next_day_start, offset_segments[interval_segment_index + 1][0])
             segment_end = min(interval_end, next_day_start)
             day_key = local_day.isoformat()
             if workdays_only and local_day.weekday() in excluded_weekdays:
@@ -2154,14 +2225,34 @@ def _aggregate_rows(events: list[dict]) -> tuple[list[dict], list[dict]]:
     return daily_rows, model_rows
 
 
+_UsageSources = tuple[tuple[str, str], ...]
+
+
+def _usage_tables(
+    sources: _UsageSources | None, cte_sql: str, cte_params: tuple[object, ...],
+) -> Iterator[tuple[str | None, str, str, tuple[object, ...]]]:
+    if sources is None:
+        if cte_sql:
+            yield None, "unified_active_events", cte_sql, cte_params
+        else:
+            yield "local", "active_events", "", ()
+    else:
+        for host, schema in sources:
+            yield host, f"{schema}.active_events", "", ()
+
+
 def _usage_where(
     provider: str,
     start_ts: int | None,
     end_ts: int | None,
     ignore_auto_review: bool,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> tuple[str, list[object]]:
-    clauses = ["model not in (select model from main.disabled_models)"]
+    clauses = []
     params: list[object] = []
+    # Retain the indexed subquery for nonempty lists without adding bind variables.
+    if disabled_models is None or disabled_models:
+        clauses.append("model not in (select model from main.disabled_models)")
     if provider != "all":
         clauses.append("provider = ?")
         params.append(provider)
@@ -2186,23 +2277,56 @@ def _register_local_day(conn: sqlite3.Connection, timezone: ZoneInfo) -> None:
     conn.create_function("mm_local_day", 1, local_day, deterministic=True)
 
 
-def _local_day_sql(timezone: ZoneInfo, start_ts: int | None, end_ts: int | None) -> str:
+def _utc_offset_segments(
+    timezone: ZoneInfo, start_ts: int | None, end_ts: int | None, *, max_segments: int | None = 32,
+) -> tuple[tuple[int, int], ...]:
+    """Return (inclusive UTC start, offset in seconds) for offset intervals covering [start_ts, end_ts)."""
     if start_ts is None or end_ts is None or end_ts <= start_ts:
-        return "mm_local_day(occurred_at)"
-    offsets = set()
-    cursor = start_ts
+        return ()
+
+    def offset_at(timestamp: int) -> int:
+        offset = dt.datetime.fromtimestamp(timestamp, timezone).utcoffset()
+        return int(offset.total_seconds()) if offset else 0
+
+    offset = offset_at(start_ts)
+    segments = [(start_ts, offset)]
+    previous = start_ts
     last_ts = end_ts - 1
-    while cursor <= last_ts:
-        offset = dt.datetime.fromtimestamp(cursor, timezone).utcoffset()
-        offsets.add(int(offset.total_seconds()) if offset else 0)
-        if len(offsets) > 1:
-            return "mm_local_day(occurred_at)"
-        cursor += 24 * 60 * 60
-    offset = dt.datetime.fromtimestamp(last_ts, timezone).utcoffset()
-    offsets.add(int(offset.total_seconds()) if offset else 0)
-    if len(offsets) != 1:
+    while previous < last_ts:
+        current = min(previous + SECONDS_PER_DAY, last_ts)
+        next_offset = offset_at(current)
+        if next_offset != offset:
+            before, after = previous, current
+            while after - before > 1:
+                middle = (before + after) // 2
+                if offset_at(middle) == offset:
+                    before = middle
+                else:
+                    after = middle
+            segments.append((after, next_offset))
+            if max_segments is not None and len(segments) > max_segments:
+                return ()
+            offset = next_offset
+        previous = current
+    return tuple(segments)
+
+
+def _local_day_sql(segments: tuple[tuple[int, int], ...]) -> str:
+    if not segments or any(start + offset < 0 for start, offset in segments):
         return "mm_local_day(occurred_at)"
-    return f"date(occurred_at + {offsets.pop()}, 'unixepoch')"
+    expressions = [f"(occurred_at + {offset}) / {SECONDS_PER_DAY}" for _, offset in segments]
+    if len(expressions) == 1:
+        return expressions[0]
+    cases = " ".join(
+        f"when occurred_at < {next_start} then {expression}"
+        for (next_start, _), expression in zip(segments[1:], expressions)
+    )
+    return f"case {cases} else {expressions[-1]} end"
+
+
+@lru_cache(maxsize=1024)
+def _iso_usage_day(day: int | str) -> str:
+    return (EPOCH_DATE + dt.timedelta(days=day)).isoformat() if isinstance(day, int) else day
 
 
 def _usage_time_bounds(
@@ -2214,16 +2338,39 @@ def _usage_time_bounds(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> tuple[int | None, int | None]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    row = conn.execute(
-        f"{cte_sql}select min(occurred_at) first_event, max(occurred_at) last_event from {table}{where}",
-        [*cte_params, *params],
-    ).fetchone()
-    if row["first_event"] is None:
-        return start_ts, end_ts
-    return int(row["first_event"]), int(row["last_event"]) + 1
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    starts, ends = [], []
+    for _, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        if prefix:
+            sql = f"{prefix}select min(occurred_at), max(occurred_at) from {table}{where}"
+            values = (*prefix_params, *params)
+        else:
+            sql = (
+                f"select (select min(occurred_at) from {table}{where}), "
+                f"(select max(occurred_at) from {table}{where})"
+            )
+            values = params * 2
+        first, last = conn.execute(sql, values).fetchone()
+        if first is not None:
+            starts.append(int(first))
+            ends.append(int(last))
+    return (min(starts), max(ends) + 1) if starts else (start_ts, end_ts)
+
+
+def _usage_pricing_day_sql(
+    historical_enabled: bool, federated: bool, stored_cost: str = "effective_cost",
+) -> str:
+    if not historical_enabled:
+        return "null"
+    local = "host = 'local' and " if federated else ""
+    return f"case when {local}({stored_cost}) is null then substr(timestamp_utc, 1, 10) end"
+
+
+def _usage_row_order(row: dict) -> tuple[int, int]:
+    return row["first_occurred_at"], row["first_event_id"]
 
 
 def _usage_group_rows(
@@ -2237,53 +2384,59 @@ def _usage_group_rows(
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
     historical_enabled: bool = True,
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
+    merge_hosts: bool = True,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    group_by = "day, pricing_day, provider, model, native_provider_id"
-    if cte_sql:
-        group_by = "host, " + group_by
-    stored_cost = _stored_event_cost_sql(historical_enabled, federated=bool(cte_sql))
-    pricing_day = _usage_pricing_day_sql(historical_enabled, bool(cte_sql))
-    rows = conn.execute(
-        cte_sql
-        + """
-        select """ + local_day_sql + """ day,
-               """ + pricing_day + """ pricing_day,
-               provider,
-               model,
-               coalesce(nullif(native_provider_id, ''), provider) native_provider_id,
-               count(*) event_count,
-               sum(input_tokens) input_tokens,
-               sum(cache_read_tokens) cache_read_tokens,
-               sum(cache_write_tokens) cache_write_tokens,
-               sum(output_tokens) output_tokens,
-               sum(reasoning_tokens) reasoning_tokens,
-               sum(case when cost_kind = 'recorded' then effective_cost else 0.0 end) recorded_cost,
-               sum(case when cost_kind = 'estimated' then effective_cost end) stored_estimated_cost,
-               sum(case when effective_cost is not null then 0 else input_tokens end) repriced_input_tokens,
-               sum(case when effective_cost is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
-               sum(case when effective_cost is not null then 0
-                        else max(cache_write_tokens, 0) end) repriced_cache_write_tokens,
-               sum(case when effective_cost is not null then 0
-                        else min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0)) end) repriced_cache_write_1h_tokens,
-               sum(case when effective_cost is not null then 0 else output_tokens end) repriced_output_tokens,
-               sum(effective_cost is null) repriced_events,
-               sum(classification = 'counter_reset') counter_resets,
-               sum(classification = 'unverifiable_event') unverifiable_events,
-               sum(semantics = 'exact') exact_usage_events,
-               sum(semantics = 'cumulative_fallback') fallback_usage_events,
-               min(occurred_at) first_occurred_at,
-               min(canonical_event_id) first_event_id
-        from (select *, """ + stored_cost + " effective_cost from " + table + """)
-        """ + where + """
-        group by """ + group_by + """
-        order by first_occurred_at, first_event_id
-        """,
-        [*cte_params, *params],
-    ).fetchall()
-    if not cte_sql:
-        return [dict(row) for row in rows]
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    rows = []
+    for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        stored_cost = _stored_event_cost_sql(historical_enabled or host not in (None, "local"), federated=bool(prefix))
+        repriced = f"({stored_cost}) is null"
+        pricing_day = _usage_pricing_day_sql(historical_enabled and host in (None, "local"), bool(prefix), stored_cost)
+        host_column = ", host" if prefix else ""
+        sql = f"""
+            {prefix}select {local_day_sql} day, {pricing_day} pricing_day,
+                   provider, model, native_provider_id,
+                   count(*) event_count,
+                   sum(input_tokens) input_tokens,
+                   sum(cache_read_tokens) cache_read_tokens,
+                   sum(cache_write_tokens) cache_write_tokens,
+                   sum(output_tokens) output_tokens,
+                   sum(reasoning_tokens) reasoning_tokens,
+                   sum(case when cost_kind = 'recorded' then cost_usd else 0.0 end) recorded_cost,
+                   sum(case when cost_kind = 'estimated' then {stored_cost} end) stored_estimated_cost,
+                   sum(case when {repriced} then input_tokens else 0 end) repriced_input_tokens,
+                   sum(case when {repriced} then cache_read_tokens else 0 end) repriced_cache_read_tokens,
+                   sum(case when {repriced} then max(cache_write_tokens, 0) else 0 end) repriced_cache_write_tokens,
+                   sum(case when {repriced} then min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0))
+                            else 0 end) repriced_cache_write_1h_tokens,
+                   sum(case when {repriced} then output_tokens else 0 end) repriced_output_tokens,
+                   sum({repriced}) repriced_events,
+                   sum(classification = 'counter_reset') counter_resets,
+                   sum(classification = 'unverifiable_event') unverifiable_events,
+                   sum(semantics = 'exact') exact_usage_events,
+                   sum(semantics = 'cumulative_fallback') fallback_usage_events,
+                   min(occurred_at) first_occurred_at,
+                   min(canonical_event_id) first_event_id{host_column}
+            from {table}{where}
+            group by {"host, " if prefix else ""}day, pricing_day, provider, model, native_provider_id
+            order by first_occurred_at, first_event_id{host_column}, day, pricing_day, provider, model, native_provider_id
+        """
+        for raw in conn.execute(sql, (*prefix_params, *params)):
+            row = dict(raw)
+            row["day"] = _iso_usage_day(row["day"])
+            row["host"] = host if host is not None else row["host"]
+            row["native_provider_id"] = row["native_provider_id"] or row["provider"]
+            rows.append(row)
+    if sources is not None and len(sources) > 1:
+        rows.sort(key=lambda row: (*_usage_row_order(row), row["host"]))
+    if not merge_hosts:
+        return rows
+    return _merge_usage_group_rows(rows)
+
+
+def _merge_usage_group_rows(rows: list[dict]) -> list[dict]:
     # Merge per-host aggregates in arbitrary-precision Python ints so combining
     # across hosts can never overflow SQLite's signed 64-bit SUM().
     merged: dict[tuple, dict] = {}
@@ -2305,8 +2458,8 @@ def _usage_group_rows(
         "exact_usage_events",
         "fallback_usage_events",
     )
-    for raw in rows:
-        row = dict(raw)
+    for row in rows:
+        row.pop("host")
         key = (row["day"], row["pricing_day"], row["provider"], row["model"], row["native_provider_id"])
         bucket = merged.get(key)
         if bucket is None:
@@ -2318,9 +2471,9 @@ def _usage_group_rows(
                 row["stored_estimated_cost"] or 0.0
             )
             bucket["recorded_cost"] = float(bucket["recorded_cost"] or 0.0) + float(row["recorded_cost"] or 0.0)
-            bucket["first_occurred_at"] = min(int(bucket["first_occurred_at"]), int(row["first_occurred_at"]))
-            bucket["first_event_id"] = min(int(bucket["first_event_id"]), int(row["first_event_id"]))
-    return sorted(merged.values(), key=lambda item: (int(item["first_occurred_at"]), int(item["first_event_id"])))
+            bucket["first_occurred_at"] = min(bucket["first_occurred_at"], row["first_occurred_at"])
+            bucket["first_event_id"] = min(bucket["first_event_id"], row["first_event_id"])
+    return sorted(merged.values(), key=_usage_row_order)
 
 
 def _usage_session_rows(
@@ -2333,24 +2486,68 @@ def _usage_session_rows(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    host_col = "host" if cte_sql else "'local' as host"
-    rows = conn.execute(
-        cte_sql
-        + """
-        select distinct """ + local_day_sql + """ day,
-               """ + host_col + """,
-               provider,
-               stream_key,
-               model,
-               coalesce(nullif(native_provider_id, ''), provider) native_provider_id
-        from """ + table + """
-        """ + where,
-        [*cte_params, *params],
-    ).fetchall()
-    return [dict(row) for row in rows]
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    cursor = conn.cursor()
+    cursor.row_factory = None
+    rows = []
+    for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        columns = f"{local_day_sql}, provider, stream_key, model"
+        if prefix:
+            sql = f"{prefix}select distinct {columns}, host from {table}{where}"
+            tuples = cursor.execute(sql, (*prefix_params, *params))
+            rows.extend(
+                {"day": _iso_usage_day(day), "host": host_id, "provider": name, "stream_key": stream, "model": model}
+                for day, name, stream, model, host_id in tuples
+            )
+        else:
+            tuples = cursor.execute(f"select distinct {columns} from {table}{where}", params)
+            rows.extend(
+                {"day": _iso_usage_day(day), "host": host, "provider": name, "stream_key": stream, "model": model}
+                for day, name, stream, model in tuples
+            )
+    return rows
+
+
+def _chart_token_row(raw: sqlite3.Row | dict) -> dict:
+    total = int(raw["input_tokens"] or 0) + int(raw["output_tokens"] or 0)
+    return {
+        "day": _iso_usage_day(raw["day"]),
+        "provider": raw["provider"],
+        "model": raw["model"],
+        "total_tokens": total,
+        "total_with_cached_tokens": total + int(raw["cache_read_tokens"] or 0) + int(raw["cache_write_tokens"] or 0),
+        "first_occurred_at": int(raw["first_occurred_at"]),
+        "first_event_id": int(raw["first_event_id"]),
+        "host": raw["host"],
+    }
+
+
+def _merge_chart_group_rows(rows: Iterable[dict], *, by_host: bool = False) -> list[dict]:
+    merged: dict[tuple, dict] = {}
+    for row in rows:
+        key = (row["day"], row["provider"], row["model"])
+        if by_host:
+            key = (row["host"], *key)
+        bucket = merged.get(key)
+        if bucket is None:
+            merged[key] = row
+        else:
+            bucket["total_tokens"] += row["total_tokens"]
+            bucket["total_with_cached_tokens"] += row["total_with_cached_tokens"]
+            bucket["first_occurred_at"] = min(bucket["first_occurred_at"], row["first_occurred_at"])
+            bucket["first_event_id"] = min(bucket["first_event_id"], row["first_event_id"])
+    if by_host:
+        # The original chart query ordered per-host groups before merging. The
+        # minimum timestamp and event ID can come from different usage buckets.
+        return sorted(merged.values(), key=lambda row: (
+            *_usage_row_order(row), row["host"], row["day"], row["provider"], row["model"],
+        ))
+    for row in merged.values():
+        row.pop("host")
+    return sorted(merged.values(), key=_usage_row_order)
 
 
 def _chart_group_rows(
@@ -2363,55 +2560,58 @@ def _chart_group_rows(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    group_by = "host, day, provider, model" if cte_sql else "day, provider, model"
-    rows = conn.execute(
-        cte_sql
-        + """
-        select """ + local_day_sql + """ day,
-               provider,
-               model,
-               sum(input_tokens) input_tokens,
-               sum(output_tokens) output_tokens,
-               sum(cache_read_tokens) cache_read_tokens,
-               sum(cache_write_tokens) cache_write_tokens,
-               min(occurred_at) first_occurred_at,
-               min(canonical_event_id) first_event_id
-        from """ + table + """
-        """ + where + """
-        group by """ + group_by + """
-        order by first_occurred_at, first_event_id
-        """,
-        [*cte_params, *params],
-    ).fetchall()
-    merged: dict[tuple[str, str, str], dict] = {}
-    for raw in rows:
-        in_tok = int(raw["input_tokens"] or 0)
-        out_tok = int(raw["output_tokens"] or 0)
-        cache_r = int(raw["cache_read_tokens"] or 0)
-        cache_w = int(raw["cache_write_tokens"] or 0)
-        total_tok = in_tok + out_tok
-        total_with_cache = total_tok + cache_r + cache_w
-        key = (str(raw["day"]), str(raw["provider"]), str(raw["model"]))
-        bucket = merged.get(key)
-        if bucket is None:
-            merged[key] = {
-                "day": raw["day"],
-                "provider": raw["provider"],
-                "model": raw["model"],
-                "total_tokens": total_tok,
-                "total_with_cached_tokens": total_with_cache,
-                "first_occurred_at": int(raw["first_occurred_at"]),
-                "first_event_id": int(raw["first_event_id"]),
-            }
-        else:
-            bucket["total_tokens"] += total_tok
-            bucket["total_with_cached_tokens"] += total_with_cache
-            bucket["first_occurred_at"] = min(bucket["first_occurred_at"], int(raw["first_occurred_at"]))
-            bucket["first_event_id"] = min(bucket["first_event_id"], int(raw["first_event_id"]))
-    return sorted(merged.values(), key=lambda item: (item["first_occurred_at"], item["first_event_id"]))
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    rows = []
+    for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        host_column = "host" if prefix else "? as host"
+        values = (*prefix_params, *(() if prefix else (host,)), *params)
+        sql = f"""
+            {prefix}select {local_day_sql} day, provider, model,
+                   sum(input_tokens) input_tokens,
+                   sum(output_tokens) output_tokens,
+                   sum(cache_read_tokens) cache_read_tokens,
+                   sum(cache_write_tokens) cache_write_tokens,
+                   min(occurred_at) first_occurred_at,
+                   min(canonical_event_id) first_event_id,
+                   {host_column}
+            from {table}{where}
+            group by {"host, " if prefix else ""}day, provider, model
+            order by first_occurred_at, first_event_id, host, day, provider, model
+        """
+        rows.extend(_chart_token_row(row) for row in conn.execute(sql, values))
+    if sources is not None and len(sources) > 1:
+        rows.sort(key=lambda row: (*_usage_row_order(row), row["host"]))
+    return _merge_chart_group_rows(rows)
+
+
+def _chart_day_filter_matches_timestamps(
+    segments: tuple[tuple[int, int], ...],
+    actual_end_ts: int | None,
+    chart_filters: dict[str, str | int | bool | None],
+    chart_start_ts: int | None,
+    chart_end_ts: int | None,
+) -> bool:
+    if not segments or actual_end_ts is None:
+        return False
+    # A fold across midnight can make membership in a local day differ from
+    # membership in the UTC interval bounded by the first local midnights.
+    lower, upper = (
+        (dt.date.fromisoformat(str(chart_filters[key])) - EPOCH_DATE).days * SECONDS_PER_DAY
+        if chart_filters[key] else None
+        for key in ("start_day", "end_day")
+    )
+    ends = [start for start, _ in segments[1:]] + [actual_end_ts]
+    for (start, offset), end in zip(segments, ends):
+        day_start = start if lower is None else max(start, lower - offset)
+        day_end = end if upper is None else min(end, upper + SECONDS_PER_DAY - offset)
+        time_start = start if chart_start_ts is None else max(start, chart_start_ts)
+        time_end = end if chart_end_ts is None else min(end, chart_end_ts)
+        if (day_start, day_end) != (time_start, time_end) and (day_start < day_end or time_start < time_end):
+            return False
+    return True
 
 
 def _activity_timestamps(
@@ -2423,25 +2623,20 @@ def _activity_timestamps(
     *,
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> list[int]:
     query_start = start_ts - ACTIVITY_IDLE_TIMEOUT_SECONDS if start_ts is not None else None
-    where, params = _usage_where(provider, query_start, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    order_clause = " order by occurred_at, host, canonical_event_id" if cte_sql else " order by occurred_at, canonical_event_id"
-    return [
-        int(row["occurred_at"])
-        for row in conn.execute(
-            f"{cte_sql}select occurred_at from {table}{where}{order_clause}",
-            [*cte_params, *params],
-        ).fetchall()
-    ]
-
-
-def _usage_pricing_day_sql(historical_enabled: bool, federated: bool) -> str:
-    if not historical_enabled:
-        return "null"
-    local = "host = 'local' and " if federated else ""
-    return f"case when {local}effective_cost is null then substr(timestamp_utc, 1, 10) end"
+    where, params = _usage_where(provider, query_start, end_ts, ignore_auto_review, disabled_models)
+    cursor = conn.cursor()
+    cursor.row_factory = None
+    timestamps = []
+    for _, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        sql = f"{prefix}select occurred_at from {table}{where} order by occurred_at"
+        timestamps.extend(timestamp for timestamp, in cursor.execute(sql, (*prefix_params, *params)))
+    if sources is not None and len(sources) > 1:
+        timestamps.sort()
+    return timestamps
 
 
 def _repriced_models(
@@ -2454,20 +2649,18 @@ def _repriced_models(
     cte_sql: str = "",
     cte_params: tuple[object, ...] = (),
     historical_enabled: bool = True,
+    sources: _UsageSources | None = None,
+    disabled_models: tuple[str, ...] | None = None,
 ) -> list[tuple[str, str | None]]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
-    table = "unified_active_events" if cte_sql else "active_events"
-    stored_cost = _stored_event_cost_sql(historical_enabled, federated=bool(cte_sql))
-    pricing_day = _usage_pricing_day_sql(historical_enabled, bool(cte_sql))
-    where += (" and " if where else " where ") + "effective_cost is null"
-    return [
-        (row["model"], row["pricing_day"])
-        for row in conn.execute(
-            f"{cte_sql}select distinct model, {pricing_day} pricing_day "
-            f"from (select *, {stored_cost} effective_cost from {table}){where}",
-            [*cte_params, *params],
-        )
-    ]
+    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    models: dict[tuple[str, str | None], None] = {}
+    for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
+        stored_cost = _stored_event_cost_sql(historical_enabled or host not in (None, "local"), federated=bool(prefix))
+        pricing_day = _usage_pricing_day_sql(historical_enabled and host in (None, "local"), bool(prefix), stored_cost)
+        cost_filter = (" and " if where else " where ") + f"({stored_cost}) is null"
+        sql = f"{prefix}select distinct model, {pricing_day} from {table}{where}{cost_filter}"
+        models.update(((str(row[0]), row[1]), None) for row in conn.execute(sql, (*prefix_params, *params)))
+    return list(models)
 
 
 def _price_usage_group(row: dict, resolve_tariff, all_scope: bool) -> dict:
@@ -2608,9 +2801,13 @@ def _scoped_remote_issues(ctx: FederatedReadContext | None) -> list[dict[str, ob
     ]
 
 
-def _invalidate_federated_response_caches(_host_id: str | None = None) -> None:
+def _clear_usage_response_cache() -> None:
     with USAGE_RESPONSE_CACHE_LOCK:
         USAGE_RESPONSE_CACHE.clear()
+
+
+def _invalidate_federated_response_caches(_host_id: str | None = None) -> None:
+    _clear_usage_response_cache()
     with suppress(Exception):
         import wrapped_usage
         with wrapped_usage.RESPONSE_CACHE_LOCK:
@@ -2926,34 +3123,63 @@ def load_unibase_usage(
         conn = ctx.conn
         conn.execute("begin")
         settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
+        disabled_models = tuple(row[0] for row in conn.execute("select model from main.disabled_models"))
         mode = _historical_pricing_setting(settings)
         history_status = _history_status(conn, unibase_path, mode, seed, monthly_cache, utc_today)
-        _register_local_day(conn, timezone)
+        query_options = {
+            "cte_sql": ctx.cte_sql,
+            "cte_params": ctx.cte_params,
+            "sources": ctx.attached_sources or None,
+            "disabled_models": disabled_models,
+        }
         actual_start_ts, actual_end_ts = _usage_time_bounds(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review),
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
+            **query_options,
         )
-        local_day_sql = _local_day_sql(timezone, actual_start_ts, actual_end_ts)
+        segments = _utc_offset_segments(timezone, actual_start_ts, actual_end_ts)
+        local_day_sql = _local_day_sql(segments)
+        if local_day_sql == "mm_local_day(occurred_at)":
+            _register_local_day(conn, timezone)
+        same_chart_range = (usage_start_ts, usage_end_ts) == (chart_start_ts, chart_end_ts)
+        covered_chart_range = (
+            (envelope_start_ts, envelope_end_ts) == (usage_start_ts, usage_end_ts)
+        )
+        reuse_chart_groups = not same_chart_range and covered_chart_range and _chart_day_filter_matches_timestamps(
+            segments, actual_end_ts, chart_filters, chart_start_ts, chart_end_ts,
+        )
         raw_groups = _usage_group_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params, historical_enabled=mode[0],
+            historical_enabled=mode[0], merge_hosts=not reuse_chart_groups, **query_options,
         )
         session_rows = _usage_session_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
+            **query_options,
         )
-        same_chart_range = (usage_start_ts, usage_end_ts) == (chart_start_ts, chart_end_ts)
-        raw_chart_rows = raw_groups if same_chart_range else _chart_group_rows(
-            conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), local_day_sql,
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
-        )
+        raw_chart_rows = []
+        if reuse_chart_groups:
+            first_day, last_day = chart_filters["start_day"], chart_filters["end_day"]
+            per_host_chart_rows = _merge_chart_group_rows(
+                (
+                    _chart_token_row(row) for row in raw_groups
+                    if (first_day is None or row["day"] >= first_day)
+                    and (last_day is None or row["day"] <= last_day)
+                ),
+                by_host=True,
+            )
+            raw_chart_rows = _merge_chart_group_rows(per_host_chart_rows)
+            raw_groups = _merge_usage_group_rows(raw_groups)
+        elif not same_chart_range:
+            raw_chart_rows = _chart_group_rows(
+                conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), local_day_sql,
+                **query_options,
+            )
         activity_timestamps = _activity_timestamps(
             conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review),
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params,
+            **query_options,
         )
-        repriced_models = [] if same_chart_range else _repriced_models(
+        repriced_models = [] if covered_chart_range else _repriced_models(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review),
-            cte_sql=ctx.cte_sql, cte_params=ctx.cte_params, historical_enabled=mode[0],
+            historical_enabled=mode[0], **query_options,
         )
         conn.commit()
         resolved_host = ctx.host
@@ -3127,6 +3353,7 @@ def load_unibase_usage(
             timezone,
             non_working_weekdays=load_non_working_weekdays(settings["non_working_weekdays"]),
             workdays_only=workdays_only,
+            already_sorted=True,
         ),
         "pricing": {
             "source": pricing["source"], "url": pricing["url"], "loaded_at": pricing["loaded_at"],
@@ -4101,8 +4328,7 @@ def refresh_enabled_sources(
                         flush=True,
                     )
     finally:
-        with USAGE_RESPONSE_CACHE_LOCK:
-            USAGE_RESPONSE_CACHE.clear()
+        _clear_usage_response_cache()
     print(
         f"[MeterMesh timing] source refresh total: {(time.perf_counter() - started_at) * 1000:.0f} ms",
         flush=True,
@@ -4373,8 +4599,7 @@ def resync_worker(
     except Exception as exc:  # noqa: BLE001
         database.update_operation(operation_id, state="failed", error=exc)
     finally:
-        with USAGE_RESPONSE_CACHE_LOCK:
-            USAGE_RESPONSE_CACHE.clear()
+        _clear_usage_response_cache()
 
 
 def reset_worker(
@@ -4447,8 +4672,7 @@ def reset_worker(
             if staging_path.exists():
                 staging_path.unlink()
     finally:
-        with USAGE_RESPONSE_CACHE_LOCK:
-            USAGE_RESPONSE_CACHE.clear()
+        _clear_usage_response_cache()
 
 
 def heatmap_days(
@@ -5170,67 +5394,96 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     bool(filters["workdays_only"]),
                 )
                 now = time.monotonic()
+                inflight = None
+                leader = False
                 with USAGE_RESPONSE_CACHE_LOCK:
+                    cache_epoch = USAGE_CACHE_EPOCH
                     cached = USAGE_RESPONSE_CACHE.get(cache_key)
                     if cached and now - cached[0] <= USAGE_RESPONSE_CACHE_SECONDS:
                         USAGE_RESPONSE_CACHE.move_to_end(cache_key)
-                        payload = dict(cached[1])
+                        payload = cached[1]
                     else:
                         if cached:
                             del USAGE_RESPONSE_CACHE[cache_key]
                         payload = None
-                cache_miss = payload is None
-                for attempt in range(2):
-                    if attempt or payload is None:
-                        payload = load_unibase_usage(
-                            self.unibase_path,
-                            str(filters["range"]),
-                            filters["start_day"],
-                            filters["end_day"],
-                            bool(filters["ignore_auto_review"]),
-                            str(filters["chart_range"]),
-                            filters["chart_start_day"],
-                            filters["chart_end_day"],
-                            include_diagnostics,
-                            provider=provider,
-                            timezone_name=timezone_name,
-                            workdays_only=bool(filters["workdays_only"]),
-                            pricing=pricing,
-                            host=ctx.host,
-                            sync_dirs=self.sync_dirs,
-                            local_host_id=resolved_local_id,
-                            local_display_name=self.host_name,
-                            federated_ctx=ctx,
-                            peers_file=self.peers_file,
-                            explicit_peers_file=self.explicit_peers_file,
-                        )
-                    sync = source_refresh_status()
-                    active_operation = database.active_operation()
-                    if ctx.includes_local:
-                        fresh_at = unibase_freshness(database, provider)
-                    elif ctx.attached_remotes:
-                        remote = ctx.attached_remotes[0]
-                        fresh_at = remote.source_last_indexed_at or remote.exported_at or remote.received_at
-                    else:
-                        fresh_at = None
-                    current_settings = database.settings()
-                    if int(current_settings["generation"]) == int(payload["generation"]):
-                        break
-                else:
-                    if sync["state"] == "idle":
-                        raise RuntimeError("Usage changed while refreshing the dashboard")
-                if (
-                    cache_miss
-                    and generation == int(payload["generation"]) == int(current_settings["generation"])
-                    and settings_revision == int(current_settings["revision"])
-                    and sync_before == sync
-                    and sync["state"] == "idle"
-                ):
+                        inflight = USAGE_INFLIGHT.get(cache_key)
+                        if inflight is None or inflight.epoch != cache_epoch:
+                            inflight = USAGE_INFLIGHT[cache_key] = _InflightUsageCall(cache_epoch)
+                            leader = True
+                if inflight is not None and not leader:
+                    inflight.event.wait()
                     with USAGE_RESPONSE_CACHE_LOCK:
-                        USAGE_RESPONSE_CACHE[cache_key] = (time.monotonic(), dict(payload))
-                        USAGE_RESPONSE_CACHE.move_to_end(cache_key)
-                        while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
-                            USAGE_RESPONSE_CACHE.popitem(last=False)
+                        if inflight.epoch == USAGE_CACHE_EPOCH and inflight.error is None:
+                            payload = inflight.payload
+                cache_miss = payload is None
+                try:
+                    if payload is not None:
+                        payload = deepcopy(payload)
+                    for attempt in range(2):
+                        if attempt or payload is None:
+                            payload = load_unibase_usage(
+                                self.unibase_path,
+                                str(filters["range"]),
+                                filters["start_day"],
+                                filters["end_day"],
+                                bool(filters["ignore_auto_review"]),
+                                str(filters["chart_range"]),
+                                filters["chart_start_day"],
+                                filters["chart_end_day"],
+                                include_diagnostics,
+                                provider=provider,
+                                timezone_name=timezone_name,
+                                workdays_only=bool(filters["workdays_only"]),
+                                pricing=pricing,
+                                host=ctx.host,
+                                sync_dirs=self.sync_dirs,
+                                local_host_id=resolved_local_id,
+                                local_display_name=self.host_name,
+                                federated_ctx=ctx,
+                                peers_file=self.peers_file,
+                                explicit_peers_file=self.explicit_peers_file,
+                            )
+                        sync = source_refresh_status()
+                        active_operation = database.active_operation()
+                        if ctx.includes_local:
+                            fresh_at = unibase_freshness(database, provider)
+                        elif ctx.attached_remotes:
+                            remote = ctx.attached_remotes[0]
+                            fresh_at = remote.source_last_indexed_at or remote.exported_at or remote.received_at
+                        else:
+                            fresh_at = None
+                        current_settings = database.settings()
+                        if int(current_settings["generation"]) == int(payload["generation"]):
+                            break
+                    else:
+                        if sync["state"] == "idle":
+                            raise RuntimeError("Usage changed while refreshing the dashboard")
+                    if (
+                        cache_miss
+                        and generation == int(payload["generation"]) == int(current_settings["generation"])
+                        and settings_revision == int(current_settings["revision"])
+                        and sync_before == sync
+                        and sync["state"] == "idle"
+                    ):
+                        snapshot = deepcopy(payload)
+                        with USAGE_RESPONSE_CACHE_LOCK:
+                            if cache_epoch == USAGE_CACHE_EPOCH:
+                                USAGE_RESPONSE_CACHE[cache_key] = (time.monotonic(), snapshot)
+                                USAGE_RESPONSE_CACHE.move_to_end(cache_key)
+                                while len(USAGE_RESPONSE_CACHE) > USAGE_RESPONSE_CACHE_MAX_ENTRIES:
+                                    USAGE_RESPONSE_CACHE.popitem(last=False)
+                                if leader:
+                                    inflight.payload = snapshot
+                except BaseException as exc:
+                    if leader:
+                        inflight.error = exc
+                    raise
+                finally:
+                    if leader:
+                        with USAGE_RESPONSE_CACHE_LOCK:
+                            if USAGE_INFLIGHT.get(cache_key) is inflight:
+                                del USAGE_INFLIGHT[cache_key]
+                            inflight.event.set()
                 payload["sync"] = sync
                 payload["peer_sync"] = {
                     "configured": bool(peer_status.get("configured")),
@@ -5615,8 +5868,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             maintenance_required = bool(applied.pop("_maintenance_required"))
             if applied["_historical_pricing_changed"] and _historical_pricing_setting(applied)[0]:
                 schedule_historical_pricing_sync(self.unibase_path)
-            with USAGE_RESPONSE_CACHE_LOCK:
-                USAGE_RESPONSE_CACHE.clear()
+            _clear_usage_response_cache()
             if maintenance_required:
                 schedule_enabled_sources_refresh(
                     self.unibase_path,

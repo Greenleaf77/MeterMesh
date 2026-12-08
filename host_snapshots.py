@@ -228,6 +228,7 @@ class FederatedReadContext:
     cte_sql: str
     cte_params: tuple[object, ...]
     version_fingerprint: tuple[tuple[str, str], ...]
+    attached_sources: tuple[tuple[str, str], ...] = ()
 
     @property
     def includes_local(self) -> bool:
@@ -2035,6 +2036,7 @@ def open_federated_connection(
             cte_sql=cte_sql,
             cte_params=cte_params,
             version_fingerprint=version_fingerprint,
+            attached_sources=(("local", "main"), *attached_pairs) if include_local else tuple(attached_pairs),
         )
     finally:
         conn.close()

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.8.1 - 2026-12-08
+
+- Optimized cold `/api/usage` aggregation queries in `dashboard_api.py` and `host_snapshots.py` with zero schema changes and bit-for-bit JSON parity (#27):
+  - Added `FederatedReadContext.attached_sources` so usage SQL passes query local `main.active_events` and attached remote snapshots directly, bypassing the `UNION ALL` CTE co-routine while preserving arbitrary-precision Python int merging for int64 overflow safety.
+  - Omitted the `disabled_models` subquery predicate when no models are disabled, enabling O(log N) covering-index seeks for `_usage_time_bounds` and avoiding temp B-tree sorts for `_activity_timestamps`.
+  - Replaced per-row SQLite `date(...)` / Python `mm_local_day` UDF calls with integer local-day bucketing and pure-SQL piecewise `CASE` expressions across DST offset transitions (with automatic fallback for wide ranges or pre-epoch timestamps).
+  - Reused already-computed usage aggregates for covered chart ranges (such as default `range=all, chart_range=30d`, with a midnight-fold DST guard) and skipped redundant `_repriced_models` scans when the chart window lies inside the usage range.
+  - Accelerated `_activity_timestamps` and `activity_from_timestamps` via `cursor.row_factory = None`, cached local-day boundaries, and DST-transition-aware interval splitting (including midnight-fold transitions).
+- Added thread-safe in-flight singleflight coalescing in `DashboardHandler.usage_payload` so concurrent cold misses for the same `cache_key` share one aggregation pass and receive independent payload copies, while keeping uncacheable active-sync reads unshared and guarding cache epoch invalidation with a reentrant `RLock` even on direct `USAGE_RESPONSE_CACHE.clear()` calls.
+- Added comprehensive parity, query-plan, DST, int64-overflow, and singleflight concurrency tests in `tests/test_usage_query_optimization.py`.
+
 ## 2.8.0 - 2026-12-08
 
 - Added **Local Archive Snapshots** (`local_archives.py`, detailed guide in `LOCAL_ARCHIVES.md`): compact, immutable, privacy-safe standalone SQLite archives (`*.mmarchive.sqlite`, `format_version=1`, `WITHOUT ROWID`, stream dictionary, 32-byte binary `payload_hash`, inline frozen tariffs, ~230 B/event) stored in an owner-only `0700` `archives/` directory with an atomic `catalog.json`, shared inter-process lock (`.metermesh-archives.lock`), `dir_fd` + `O_NOFOLLOW | O_NONBLOCK` + `os.link` publication, 2-scope 3-state restore parity verification, cumulative roll-up inheritance, exact `Superseded` evaluation, and explicit Codex rollout retirement with automatic revocation on file modification.
