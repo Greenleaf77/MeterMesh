@@ -81,6 +81,25 @@ class SqlUsageTests(unittest.TestCase):
             "cost_kind": cost_kind,
         }, 1)
 
+    def test_frozen_estimates_survive_catalog_changes_and_rebuild(self):
+        from usage_history import freeze_estimates
+        self.add_event("codex", "a", "s", "2026-07-14T12:15:00Z", "example", input_tokens=100)
+        self.add_event("codex", "b", "s", "2026-07-14T12:16:00Z", "example", input_tokens=10,
+                       cost_usd=7, cost_kind="recorded")
+        self.db.rebuild_active_events()
+        def freeze(rate):
+            with self.db.source_transaction(), self.db.connect() as conn:
+                freeze_estimates(conn, lambda model: (rate,) * 5, lambda model: "synthetic")
+        freeze(.05)
+        self.db.rebuild_active_events()
+        freeze(.7)
+        with self.db.connect(readonly=True) as conn:
+            self.assertEqual(list(map(tuple, conn.execute(
+                "select event_key,cost_usd,cost_kind from active_events order by 1"))),
+                [("a", 5.0, "estimated"), ("b", 7.0, "recorded")])
+            self.assertEqual(conn.execute("select input from estimate_tariffs").fetchone()[0], .05)
+            self.assertEqual(conn.execute("select count(*) from frozen_estimates").fetchone()[0], 1)
+
     def python_reference(self):
         timezone = dashboard_api.resolve_timezone("America/New_York")
         filters = dashboard_api.resolve_range("custom", "2026-07-14", "2026-07-16", True)

@@ -706,7 +706,7 @@ def load_wrapped_usage(
             ctx.cte_sql
             + "select host, occurred_at, provider, stream_key, model, input_tokens, cache_read_tokens, "
             "cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens, "
-            "case when cost_kind = 'recorded' then cost_usd end "
+            "case when cost_kind in ('recorded', 'estimated') then cost_usd end "
             "from unified_active_events" + where + " order by occurred_at, host, canonical_event_id",
             [*ctx.cte_params, *params],
         )

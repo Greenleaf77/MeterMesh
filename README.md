@@ -443,3 +443,30 @@ npm run check
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Historical estimates and Codex quota observations
+
+Set `METERMESH_FREEZE_ESTIMATES=1` to save a request's first estimated USD
+amount and the catalog source and per-token rates used to calculate it.
+The next source import also prices existing entries that lack an amount.
+The dashboard, request list, host snapshots and Wrapped respect stored
+estimated amounts. On the originating host, `frozen_estimates` links the event
+variant to its unit rates in `estimate_tariffs`. Host snapshot format v1
+carries the amount and its kind. Unknown models remain eligible for pricing
+when a rate becomes available. A database reset clears local price evidence.
+
+The [reference CSV](docs/observed-model-rates.csv) lists historical catalog
+observations in USD per million tokens, including an older derived estimate.
+It contains no account or request records. Observation alone does not establish
+a provider effective date. Dated standard Codex rates for the July and August
+2026 GPT-5.6 changes use the [OpenAI changelog](https://developers.openai.com/api/docs/changelog).
+
+Set `METERMESH_COLLECT_LIMITS=1` to collect primary and secondary Codex quota
+windows during the normal local rollout scan. The first enabled scan backfills
+available files. Check `GET /api/limits?limit=200` for timestamped observations,
+in descending time order. `before` is an exclusive Unix timestamp, and the
+maximum result size is 2000. Each observation contains an opaque source scope
+and pool, window duration in minutes, measured utilization and reset timestamp.
+One source may contain sessions from different accounts. Quota applies to an
+account and is sampled when Codex writes a measurement. Gaps have no inferred
+values. Collection uses local logs without credentials or an additional poller.

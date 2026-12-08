@@ -1,0 +1,17 @@
+model,source,input_usd_per_million,cache_read_usd_per_million,cache_write_usd_per_million,output_usd_per_million
+gpt-5.5,bundled fallback,5,0.5,5,30
+gpt-5.5,LiteLLM,5,0.5,5,30
+gpt-5.6-luna,LiteLLM,0.2,0.02,0.25,1.2
+gpt-5.6-sol,bundled fallback,5,0.5,6.25,30
+gpt-5.6-sol,LiteLLM,5,0.5,6.25,30
+gpt-5.6-sol,LiteLLM,4,0.4,5,20
+gpt-5.6-terra,legacy derived estimate,3.125,0.3125,3.90625,18.75
+gpt-5.6-terra,bundled fallback,2.5,0.25,3.125,15
+gpt-5.6-terra,LiteLLM,2,0.2,2.5,12
+gpt-6-astra,LiteLLM,10,1,12.5,50
+gpt-6-luna,LiteLLM,0.1,0.01,0.125,0.5
+gpt-6-sol,LiteLLM,2,0.2,2.5,10
+gpt-6.1-sol,LiteLLM,2,0.1,2.5,10
+gpt-6.1-terra,LiteLLM,1,0.05,1.25,5
+gpt-6.2-astra,LiteLLM,8,0.4,10,40
+gpt-6.2-sol,LiteLLM,2,0.1,2.5,10

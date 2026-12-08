@@ -6,12 +6,14 @@ import datetime as dt
 import contextlib
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Iterable
 from itertools import chain, islice
 from pathlib import Path
 
+from usage_history import observed_windows, save_windows
 from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
@@ -109,9 +111,10 @@ def usage_event(
 
 
 def scan_rollout_deduplicated_usage(
-    rollout_path: Path, stream_key: str, model: str, *, lines: Iterable[str] | None = None,
+    rollout_path: Path, stream_key: str, model: str, *, lines: Iterable[str] | None = None, quota_scope: str | None = None,
 ) -> dict:
     usage_events = []
+    observations = set()
     diagnostics = {
         "processed_lines": 0,
         "malformed_lines": 0,
@@ -144,6 +147,16 @@ def scan_rollout_deduplicated_usage(
             if not isinstance(payload, dict) or payload.get("type") != "token_count":
                 continue
             diagnostics["token_count_events"] += 1
+            limits = payload.get("rate_limits")
+            if quota_scope and isinstance(limits, dict):
+                try:
+                    instant = dt.datetime.fromisoformat(item["timestamp"].replace("Z", "+00:00"))
+                    if instant.tzinfo is not None:
+                        limit_id = limits.get("limit_id")
+                        pool = "unspecified" if not isinstance(limit_id, str) or not limit_id else stable_id("quota-pool", limit_id)
+                        observations.update(observed_windows(limits, int(instant.timestamp()), quota_scope, pool))
+                except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+                    pass
             info = payload.get("info") or {}
             usage_value = info.get("last_token_usage") if isinstance(info, dict) else None
             try:
@@ -167,7 +180,7 @@ def scan_rollout_deduplicated_usage(
                 diagnostics["minimum_timestamp"] = normalized_timestamp
             if diagnostics["maximum_timestamp"] is None or normalized_timestamp > diagnostics["maximum_timestamp"]:
                 diagnostics["maximum_timestamp"] = normalized_timestamp
-    return {"usage_events": usage_events, "diagnostics": diagnostics}
+    return {"usage_events": usage_events, "diagnostics": diagnostics, "quota_observations": observations}
 
 
 def codex_usage_files(root: Path) -> list[Path]:
@@ -318,7 +331,10 @@ def import_codex_source(
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
 
     scan_generation = unibase.begin_source_scan(source_id)
-    parser_version = PARSER_VERSION
+    collect_limits = os.environ.get("METERMESH_COLLECT_LIMITS", "").lower() in {"1", "true", "yes", "on"}
+    scope = source_id if is_live and collect_limits else None
+    # Backfill existing logs once when collection is first enabled.
+    parser_version = PARSER_VERSION if not scope else PARSER_VERSION + 1000000
     seen_paths = []
     parsed_files = 0
     imported = 0
@@ -367,7 +383,10 @@ def import_codex_source(
                 header = list(islice(handle, METADATA_LINES))
                 stream_key, metadata_model = _rollout_metadata_from_lines(path, content_hash, header)
                 model = state_rollouts.get(logical, backup_models.get(logical.name, metadata_model))
-                telemetry = scan_rollout_deduplicated_usage(path, stream_key, model, lines=chain(header, handle))
+                telemetry = scan_rollout_deduplicated_usage(path, stream_key, model, lines=chain(header, handle), quota_scope=scope)
+            if telemetry["quota_observations"]:
+                with unibase.connect() as conn:
+                    save_windows(conn, telemetry["quota_observations"])
             diagnostics = telemetry["diagnostics"]
             processed_lines += int(diagnostics["processed_lines"])
             malformed_lines += int(diagnostics["malformed_lines"])

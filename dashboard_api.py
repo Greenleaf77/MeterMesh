@@ -72,6 +72,7 @@ from http_peer_sync import (
 )
 from opencode_usage import PARSER_VERSION as OPENCODE_PARSER_VERSION
 from opencode_usage import import_opencode_source, resolve_opencode_db
+from usage_history import freeze_estimates
 from unibase import (
     OPERATION_LOCKS,
     PROVIDERS as SOURCE_PROVIDERS,
@@ -1529,7 +1530,7 @@ def event_from_active_row(row: dict, timezone: ZoneInfo, all_scope: bool, pricin
         }.get(row["semantics"], str(row["semantics"])),
     }
     missing_model = None
-    if row["cost_kind"] == "recorded" and row["cost_usd"] is not None:
+    if row["cost_kind"] in {"recorded", "estimated"} and row["cost_usd"] is not None:
         event["cost_usd"] = float(row["cost_usd"])
     else:
         event["cost_usd"], missing_model = token_cost_usd({**event, "model": model}, pricing)
@@ -1680,14 +1681,15 @@ def _usage_group_rows(
                sum(output_tokens) output_tokens,
                sum(reasoning_tokens) reasoning_tokens,
                sum(case when cost_kind = 'recorded' and cost_usd is not null then cost_usd else 0.0 end) recorded_cost,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else input_tokens end) repriced_input_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0
+               sum(case when cost_kind = 'estimated' then coalesce(cost_usd, 0.0) else 0.0 end) stored_estimated_cost,
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else input_tokens end) repriced_input_tokens,
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else cache_read_tokens end) repriced_cache_read_tokens,
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0
                         else max(cache_write_tokens, 0) end) repriced_cache_write_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0
                         else min(max(cache_write_1h_tokens, 0), max(cache_write_tokens, 0)) end) repriced_cache_write_1h_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else output_tokens end) repriced_output_tokens,
-               sum(case when cost_kind = 'recorded' and cost_usd is not null then 0 else 1 end) repriced_events,
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else output_tokens end) repriced_output_tokens,
+               sum(case when cost_kind in ('recorded', 'estimated') and cost_usd is not null then 0 else 1 end) repriced_events,
                sum(classification = 'counter_reset') counter_resets,
                sum(classification = 'unverifiable_event') unverifiable_events,
                sum(semantics = 'exact') exact_usage_events,
@@ -1733,6 +1735,7 @@ def _usage_group_rows(
         else:
             for field in int_fields:
                 bucket[field] = int(bucket[field] or 0) + int(row[field] or 0)
+            bucket["stored_estimated_cost"] += row["stored_estimated_cost"]
             bucket["recorded_cost"] = float(bucket["recorded_cost"] or 0.0) + float(row["recorded_cost"] or 0.0)
             bucket["first_occurred_at"] = min(int(bucket["first_occurred_at"]), int(row["first_occurred_at"]))
             bucket["first_event_id"] = min(int(bucket["first_event_id"]), int(row["first_event_id"]))
@@ -1865,7 +1868,7 @@ def _repriced_models(
 ) -> list[str]:
     where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review)
     table = "unified_active_events" if cte_sql else "active_events"
-    cost_clause = "(cost_kind != 'recorded' or cost_usd is null)"
+    cost_clause = "(cost_kind not in ('recorded', 'estimated') or cost_usd is null)"
     where += (" and " if where else " where ") + cost_clause
     return [
         str(row["model"])
@@ -1899,6 +1902,7 @@ def _price_usage_group(row: dict, pricing: dict, all_scope: bool) -> dict:
             },
             pricing,
         )
+    estimated_cost += float(row["stored_estimated_cost"] or 0)
     return {
         **row,
         "model": model_label,
@@ -3239,6 +3243,14 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
+                if parse_bool_flag(os.environ.get("METERMESH_FREEZE_ESTIMATES")):
+                    pricing = load_pricing(database.path.with_name("pricing-cache.json"), offline=True)
+                    def catalog_source(model):
+                        if model_price_key(model, pricing["models"], folded_keys=pricing.get("model_price_keys")) is None:
+                            return "bundled fallback"
+                        return pricing["source"]
+                    with database.connect() as conn:
+                        freeze_estimates(conn, lambda model: model_token_rates_with_1h_cache(model, pricing), catalog_source)
         except Exception as exc:
             database.mark_source_error(str(source["source_id"]), exc)
             raise
@@ -4294,6 +4306,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/settings":
                 self.serve_settings()
                 return
+            if parsed.path == "/api/limits":
+                self.serve_limits(parsed.query)
+                return
             if parsed.path == "/api/unibase/status":
                 self.serve_unibase_status(parsed.query)
                 return
@@ -4825,6 +4840,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": "Invalid settings payload."})
         except Exception:
             self.send_json(503, {"error": "Could not apply MeterMesh settings."})
+
+    def serve_limits(self, query_string: str) -> None:
+        if self.unibase_path is None:
+            self.send_json(503, {"error": "Unibase is not configured."})
+            return
+        params = parse_qs(query_string)
+        try:
+            limit = int(params.get("limit", ["200"])[0])
+            before = int(params.get("before", ["4102444800"])[0])
+            if not (1 <= limit <= 2000 and 0 <= before <= 4102444800):
+                raise ValueError
+        except ValueError:
+            self.send_json(400, {"error": "Invalid observation limit or timestamp."})
+            return
+        with Unibase(self.unibase_path, migrate=False).connect(readonly=True) as conn:
+            observations = [dict(row) for row in conn.execute(
+                """select scope,pool,observed_at,window_minutes,resets_at,used_percent
+                   from quota_observations where observed_at < ? order by observed_at desc,
+                   scope,pool,window_minutes,resets_at,used_percent limit ?""", (before, limit))]
+        self.send_json(200, {"observations": observations})
 
     def refresh_pricing_request(self) -> None:
         try:

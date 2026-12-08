@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator
 
+from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode", "cliproxy")
 CLIPROXY_SESSION_IDLE_GAP_SECONDS = 600
@@ -498,7 +499,7 @@ class Unibase:
                     raise RuntimeError(f"Unibase schema {version} is newer than supported schema {SCHEMA_VERSION}")
                 if version == 0:
                     try:
-                        conn.executescript("begin immediate;\n" + MIGRATION_1)
+                        conn.executescript("begin immediate;\n" + MIGRATION_1 + USAGE_HISTORY_SCHEMA)
                         now = utc_now()
                         conn.execute(
                             "insert into app_settings(id, created_at, updated_at) values (1, ?, ?)",
@@ -735,6 +736,9 @@ class Unibase:
                     version = 14
                 if version == 14:
                     self._rebuild_sources_schema(conn, 15, SOURCES_SCHEMA)
+                    version = 15
+                if version == 15:
+                    conn.executescript("begin immediate;\n" + USAGE_HISTORY_SCHEMA + "pragma user_version=16; commit;")
 
     @staticmethod
     def _rebuild_sources_schema(conn: sqlite3.Connection, version: int, schema: str) -> None:
@@ -1540,7 +1544,7 @@ class Unibase:
                 for table in (
                     "active_events", "diagnostic_events", "record_occurrences", "record_variants",
                     "event_occurrences", "canonical_events", "event_variants", "logical_streams",
-                    "content_blobs", "source_files",
+                    "content_blobs", "source_files", "frozen_estimates", "estimate_tariffs", "quota_observations",
                 ):
                     conn.execute(f"delete from {table}")
                 conn.execute("update sources set discovery_status = case when discovery_status = 'not_installed' then 'not_installed' else 'not_indexed' end, stale = 0, last_successful_generation = null, file_count = 0, event_count = 0, last_successful_scan = null, error = null")

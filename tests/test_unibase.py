@@ -156,7 +156,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated = unibase.Unibase(database.path)
 
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
@@ -218,7 +218,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         migrated.rebuild_active_events()
         self.assertEqual(migrated.active_event_rows()[0]["cache_write_1h_tokens"], 4)
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
 
     def check_source_constraint_migration(self, version):
@@ -261,7 +261,7 @@ class UnibaseFoundationTests(unittest.TestCase):
         upgraded = unibase.Unibase(path)
 
         with upgraded.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 15)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
             self.assertEqual(conn.execute("pragma foreign_keys").fetchone()[0], 1)
             self.assertEqual(conn.execute("pragma foreign_key_check").fetchall(), [])
             for table in tables:
