@@ -1882,7 +1882,8 @@ th.num .table-sort-trigger {
   font-size: 11px;
 }
 
-.request-provider {
+.request-provider,
+.request-failed {
   padding: 2px 7px;
   border: 1px solid var(--border-soft);
   border-radius: 999px;
@@ -1901,6 +1902,10 @@ th.num .table-sort-trigger {
 
 .request-provider.provider-cliproxy {
   color: var(--rose);
+}
+
+.request-failed {
+  color: var(--text-secondary);
 }
 
 .request-values {
@@ -3213,6 +3218,11 @@ td.empty,
   color: var(--ash);
   font-size: 11px;
   line-height: 1.35;
+}
+
+.metric-overlap-note {
+  grid-column: 1 / -1;
+  margin: 0;
 }
 
 .group-metric-item {

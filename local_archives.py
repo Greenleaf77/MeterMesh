@@ -36,7 +36,7 @@ from host_snapshots import (
 )
 from unibase import (
     CLIPROXY_SESSION_IDLE_GAP_SECONDS, EVENT_TOKEN_COLUMNS, OPERATION_LOCKS, PROVIDERS, SOURCE_PRIORITIES, DiscoveredSource, OperationConflict,
-    Unibase, advisory_unibase_write_lock, event_payload_hash, resolve_unibase_path, stable_id, utc_now,
+    Unibase, advisory_unibase_write_lock, event_payload_hash, parse_iso_timestamp, resolve_unibase_path, stable_id, utc_now,
 )
 from usage_history import MAX_EVENT_COST_USD
 
@@ -217,7 +217,7 @@ def _timestamp(value: str) -> dt.datetime:
     if not isinstance(value, str) or UTC_TIMESTAMP.fullmatch(value) is None:
         raise ArchiveError("Invalid archive UTC timestamp")
     try:
-        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parse_iso_timestamp(value)
     except ValueError:
         raise ArchiveError("Invalid archive UTC timestamp") from None
 

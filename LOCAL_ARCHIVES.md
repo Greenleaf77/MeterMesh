@@ -25,8 +25,10 @@ Instead of storing daily totals (which break 24-hour clocks, streaks, 600s CLIPr
 
 In **Settings → General → Local sources → Archives → Manage** (or via CLI):
 
+- Before pruning OpenCode, quit OpenCode and wait for MeterMesh to finish importing its latest rows. Run **Resync** if needed and wait for it to complete before creating the archive.
 - Leave **Before date** blank to create a full cumulative snapshot up to now, or enter `YYYY-MM-DD` to include events strictly before midnight UTC on that day.
 - Click **Create & verify**. Creation runs asynchronously in the background: MeterMesh builds and `VACUUM`s the immutable archive, publishes it atomically via `os.link`, and runs a **2-scope 3-state restore parity check** in an isolated temporary Unibase before enabling it.
+- For OpenCode, **Create & verify** snapshots the currently indexed Unibase and checks restore parity against that snapshot. Rows that have never been imported are outside that check. Codex, Claude, and Antigravity have additional file-based source verification.
 - New snapshots are enabled by default so deleted logs are picked up seamlessly on the next Resync or Reset.
 
 ### 2. Choose how you want to use it
@@ -44,14 +46,14 @@ In **Settings → General → Local sources → Archives → Manage** (or via CL
   - Events that remain in raw logs match the same `(provider, event_key)` and take precedence over the archive — **zero duplicates**.
 - **Provider-specific notes:**
   - **Codex (`~/.codex/sessions/` + `state_5.sqlite`):** before deleting verified rollout `.jsonl` files still referenced in `state_5.sqlite`, click **Retire Codex** (or run `archive retire-codex <id>`). Strict **Reset** will then skip those exact retired rollouts while an enabled archive covers them, while continuing to fail loudly on any unretired missing rollout or broken `state_5.sqlite`. *(Note: `~/.codex/thread_history_1.sqlite` is Codex Desktop thread history and is not read by MeterMesh.)*
-  - **OpenCode (`opencode.db`):** close OpenCode before pruning old rows from `opencode.db`, and run `VACUUM` afterward so disk space is actually reclaimed. MeterMesh re-indexes the smaller database and fills the pruned history from the archive.
+  - **OpenCode (`opencode.db`):** quit OpenCode, wait for the latest import or **Resync** to finish, then create and verify an archive covering the rows you plan to prune. Delete those rows from `opencode.db` only after verification succeeds, and run `VACUUM` afterward to reclaim disk space. MeterMesh re-indexes the smaller database and fills the pruned history from the archive.
   - **Partial files spanning `--before`:** files containing events on both sides of the cutoff have their earlier events archived, but are excluded from `File verified for retirement` so you do not accidentally delete unarchived events.
 
 ### 3. Advancing your cutoff later (Cumulative Roll-Up: Archive A → Archive B)
 
 When you have already deleted older logs covered by **Archive A** and later want to move your cleanup cutoff forward (`X₁ → X₂`):
 
-1. Keep **Archive A** enabled and click **Create & verify** again (blank **Before date** or new cutoff `X₂`).
+1. If the next cleanup includes OpenCode, quit OpenCode and wait for MeterMesh to import its latest rows. Keep **Archive A** enabled and click **Create & verify** again (blank **Before date** or new cutoff `X₂`).
 2. Because Unibase's `active_events` already merges `(Archive A)` ∪ `(live logs since X₁)`, the new **Archive B** automatically contains **both** the historical events from **A** and all new live events up to `X₂` in one self-contained file with zero duplicates.
 3. **Archive B** preserves each event's original `origin_priority` (`live` > `normalized_backup` > `legacy_backup`) across arbitrary generations and conservatively inherits verified retired Codex fingerprints from **A** (only when every event of that provider from **A** in **A**'s range is present in **B**).
 4. Once **Archive A** displays the **`Superseded`** badge, disable **A** and then delete **A**. You are back to a single compact archive **B** and can safely delete raw logs up to `X₂`.
@@ -68,7 +70,7 @@ When you have already deleted older logs covered by **Archive A** and later want
 | **Retired Codex rollout is modified after retirement** | If a previously retired rollout is appended to or modified (even keeping identical byte size and `mtime_ns`) and re-indexed — even while its archive is temporarily disabled — MeterMesh automatically revokes the stale retirement fingerprint from `catalog.json`. Deleting the modified file will fail strict Reset loudly instead of silently losing the new events. |
 | **Deleting live logs when older local backups still exist** | Unibase v17 tracks per-occurrence `origin_priority` (`1000` live, `500` normalized backup, `400` legacy backup) and preserves it across cumulative archives. Deleting a live log leaves an archive-of-live (`1000`) outranking an older backup (`500`), preventing silent fallback to older partial token counts. |
 | **`Superseded` vs `unique_event_count == 0`** | `unique_event_count` is informational only. MeterMesh marks an archive **`Superseded`** ONLY after verifying that removing it leaves every winning event, final `cost_kind`, `cost_usd`, tariff natural key, and every retired Codex fingerprint 100% preserved by the remaining sources and enabled archives. |
-| **Historical API rates & late-frozen estimates** | Genuine frozen estimates (`0 <= cost_usd <= MAX_EVENT_COST_USD`) and their tariffs are sealed inside the archive. Post-archive frozen estimates are preserved across **Reset**. If two archives contain different frozen costs for the same event hash, conflicts resolve deterministically by `(created_at DESC, archive_id ASC)` and are surfaced in **Data Health**. |
+| **Historical API rates & late-frozen estimates** | Genuine frozen estimates (`0 <= cost_usd <= MAX_EVENT_COST_USD`) and their tariffs are sealed inside the archive. Post-archive frozen estimates are preserved across **Reset** while at least one local archive is enabled. If two archives contain different frozen costs for the same event hash, conflicts resolve deterministically by `(created_at DESC, archive_id ASC)` and are surfaced in **Data Health**. |
 | **ZCode unlinked `model_usage` → `message` linking** | If an unlinked ZCode `model_usage` row is archived and later linked to an assistant message, MeterMesh records a proven key alias (`model_usage:<id> → <message_key>`) and merges both archived and live occurrences into 1 request on both **Resync** and **Reset**. |
 | **CLIProxy sessions & `failed` flag** | Archives seal raw CLIProxy `stream_key`, nanosecond-precision timestamps, and `failed` status; inferred 600s sessions recompute seamlessly across merged archive + live streams. |
 | **Missing or corrupt enabled archive** | Strict **Reset** refuses to replace a healthy live Unibase and **Data Health** degrades to **Needs attention**. To recover a missing file from an off-disk copy, run `python3 dashboard_api.py archive import <backup-path>` — MeterMesh verifies the SHA-256 and atomically restores the missing file without ever overwriting a tampered file on disk. |

@@ -27,7 +27,7 @@ from host_snapshots import export_host_snapshot, resolve_local_host_id, validate
 from local_archives import ArchiveError, LocalArchives
 from test_codex_usage import session_meta, token, usage, write_rows, write_state
 from test_zcode_usage import LEDGER_SCHEMA
-from unibase import DiscoveredSource, Unibase, advisory_unibase_write_lock, event_payload_hash, stable_id
+from unibase import SCHEMA_VERSION, DiscoveredSource, Unibase, advisory_unibase_write_lock, event_payload_hash, stable_id
 from usage_history import freeze_estimates
 from wrapped_usage import load_wrapped_usage
 
@@ -354,7 +354,7 @@ class CanonicalPayloadTests(ArchiveTestCase):
             conn.execute("pragma user_version = 15")
         migrated = Unibase(self.db.path)
         with migrated.connect(readonly=True) as conn:
-            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 17)
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertEqual(conn.execute("select count(*) from event_variants").fetchone()[0], 1)
             self.assertEqual(tuple(conn.execute("select event_variant_id, scan_generation, origin_priority from event_occurrences").fetchone()),
                              (canonical_id, 5, 500))

@@ -895,6 +895,20 @@ test("the Wrapped share card displays the CLIProxy scope label", () => {
   assert.ok(ctx.textRuns.some(({ text }) => text === "CLIProxy"));
 });
 
+test("the existing API value slot distinguishes unavailable cost from zero and legacy payloads", () => {
+  for (const [coverage, expected] of [
+    [{ priced_requests: 0 }, "N/A"],
+    [{ cost_available: false }, "N/A"],
+    [{ priced_requests: 1, cost_available: true }, formatMoney(0)],
+    [{}, formatMoney(0)]
+  ]) {
+    const ctx = canvasContext();
+    assert.ok(drawShareCard({ getContext: () => ctx }, { ...summary, total_cost_usd: 0, ...coverage }));
+    assert.ok(ctx.textRuns.some(({ text, x, y }) => text === "EST. API VALUE" && x === 565 && y === 1573));
+    assert.ok(ctx.textRuns.some(({ text, x, y }) => text === expected && x === 565 && y === 1642));
+  }
+});
+
 test("PNG export draws at 1080×1920 and removes the link and object URL", async (t) => {
   const { document, downloads, timers } = mockBrowser(t);
   const canvas = document.createElement("canvas");

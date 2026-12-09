@@ -370,12 +370,23 @@ function formatRequestDateTime(value, timezone, includeSeconds = true) {
   }).format(timestamp);
 }
 
+function extractIsoOffset(value) {
+  const match = String(value || "").match(/(Z|[+-]\d{2}:\d{2})$/);
+  if (!match) return null;
+  return match[1] === "Z" ? "+00:00" : match[1];
+}
+
 function formatRequestWindow(startValue, endValue, timezone) {
   const start = new Date(startValue);
   const end = new Date(endValue);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return String(startValue || "");
+  const startOffset = extractIsoOffset(startValue);
+  const endOffset = extractIsoOffset(endValue);
+  const showOffsets = Boolean(startOffset && endOffset && startOffset !== endOffset);
+  const startSuffix = showOffsets ? ` UTC${startOffset}` : "";
+  const endSuffix = showOffsets ? ` UTC${endOffset}` : "";
   if (requestDayKey(start, timezone) !== requestDayKey(end, timezone)) {
-    return `${formatRequestDateTime(startValue, timezone, false)} – ${formatRequestDateTime(endValue, timezone, false)}`;
+    return `${formatRequestDateTime(startValue, timezone, false)}${startSuffix} – ${formatRequestDateTime(endValue, timezone, false)}${endSuffix}`;
   }
   const date = new Intl.DateTimeFormat("en-US", {
     year: "numeric",
@@ -389,16 +400,12 @@ function formatRequestWindow(startValue, endValue, timezone) {
     hourCycle: "h23",
     timeZone: timezone
   });
-  return `${date} · ${time.format(start)}–${time.format(end)}`;
+  return `${date} · ${time.format(start)}${startSuffix}–${time.format(end)}${endSuffix}`;
 }
 
 function requestTimezoneLabel(payload) {
   const values = payload.items.flatMap((item) => [item.bucket_start, item.bucket_end, item.local_timestamp]).filter(Boolean);
-  const offsets = new Set(values.map((value) => {
-    const match = String(value).match(/(Z|[+-]\d{2}:\d{2})$/);
-    if (!match) return null;
-    return match[1] === "Z" ? "+00:00" : match[1];
-  }).filter(Boolean));
+  const offsets = new Set(values.map(extractIsoOffset).filter(Boolean));
   const offset = offsets.size === 1 ? ` (UTC${[...offsets][0]})` : "";
   return `${payload.timezone || "UTC"}${offset}`;
 }
@@ -1491,6 +1498,7 @@ function renderRequestEvent(item, timezone) {
         <time datetime="${escapeHtml(item.timestamp)}">${escapeHtml(formatRequestDateTime(item.local_timestamp || item.timestamp, timezone))}</time>
         <strong>${escapeHtml(item.model)}</strong>
         <span class="request-provider provider-${escapeHtml(item.provider)}">${escapeHtml(item.provider)}</span>
+        ${item.failed ? '<span class="request-failed" data-export-hide data-export-collapse>Failed</span>' : ""}
       </div>
       <div class="request-values">${renderRequestValues(item)}</div>
       <div class="request-labels"><span>${escapeHtml(item.event_label)}</span><span title="${escapeHtml(item.cost_title || item.cost_label)}">${escapeHtml(item.cost_label)}${item.cost == null ? "" : ` · ${money(item.cost)}`}</span></div>
@@ -1535,6 +1543,7 @@ function renderRequests(payload) {
         <div>
           <h2 class="section-title"><span class="section-icon tone-cyan">${icon("usage")}</span><span>Requests</span></h2>
           <p>Metadata-only usage events from Unibase. No prompts, responses, paths, tools, or raw IDs are shown.</p>
+          ${payload.host_coverage?.partial ? `<p class="host-coverage-note" data-export-hide data-export-collapse>Partial coverage: ${full(payload.host_coverage.attached)} of ${full(payload.host_coverage.total)} remote hosts</p>` : ""}
         </div>
         <div class="requests-controls">
           <label>Group<select id="request-group">${requestGroupOptions.map((value) => `<option value="${value}" ${payload.group === value ? "selected" : ""}>${value === "none" ? "None" : value}</option>`).join("")}</select></label>
@@ -1995,6 +2004,7 @@ function settingsIsDirty() {
 function settingsDraftFromData(payload) {
   return {
     merge_models_across_providers: payload.merge_models_across_providers,
+    exclude_cliproxy_from_all: Boolean(payload.exclude_cliproxy_from_all),
     ...(payload.historical_pricing?.env_override == null
       ? { historical_pricing: payload.historical_pricing?.enabled ?? true }
       : {}),
@@ -2279,6 +2289,7 @@ function renderSettingsDialog() {
             <section class="settings-section">
               <h3>Preferences</h3>
               <label class="settings-preference"><input id="settings-merge-models" type="checkbox" ${settingsDraft.merge_models_across_providers ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span><strong>Merge matching models in "All" mode</strong><small>Combines the same model name across Codex, Claude, OpenCode, Antigravity, ZCode, and CLIProxy in charts and model usage tables.</small></span></label>
+              <label class="settings-preference"><input id="settings-exclude-cliproxy" type="checkbox" ${settingsDraft.exclude_cliproxy_from_all ? "checked" : ""} ${settingsLocked ? "disabled" : ""}><span><strong>Exclude CLIProxy from All</strong><small>Avoid double-counting when a local client routes requests through CLIProxy. The CLIProxy tab stays available.</small></span></label>
               <div class="settings-preference">
                 <input id="settings-historical-pricing" type="checkbox" aria-describedby="settings-historical-summary" ${(settingsDraft.historical_pricing ?? history?.enabled) ? "checked" : ""} ${settingsLocked || historyOverride ? "disabled" : ""}>
                 <span><label for="settings-historical-pricing"><strong>Historical API rates</strong></label><small id="settings-historical-summary">Uses LiteLLM rates from the time of usage${historySeed ? ` (seeded through ${escapeHtml(historySeed)})` : ""} and saves estimates locally · ${full(history?.frozen_events ?? 0)} frozen${historyNote ? ` · ${escapeHtml(historyNote)}` : ""}</small></span>
@@ -2300,7 +2311,7 @@ function renderSettingsDialog() {
               </div>
               <div class="unibase-actions">
                 <span><button id="resync-unibase" type="button" ${dirty || settingsLocked || settingsData.unibase.state === "reset_empty" ? "disabled" : ""}>Resync</button><small>Reload every enabled source and deduplicate without deleting retained Unibase records.</small></span>
-                <span><button id="reset-unibase" class="danger" type="button" ${dirty || settingsLocked ? "disabled" : ""}>Reset</button><small>Replace all derived Unibase data with a clean rebuild from enabled sources.</small></span>
+                <span><button id="reset-unibase" class="danger" type="button" ${dirty || settingsLocked ? "disabled" : ""}>Reset</button><small>Replace usage data with a clean rebuild from enabled sources.</small></span>
               </div>
               ${operation ? `<div class="operation-progress" role="status" aria-live="polite"><div><strong>${escapeHtml(operation.kind)}</strong><span>${escapeHtml(operation.state)}</span></div><progress aria-label="${escapeHtml(operation.kind)} progress" max="${Math.max(operation.progress_total, 1)}" value="${operation.progress_current}"></progress>${operation.error ? `<code>${escapeHtml(operation.error)}</code>` : ""}</div>` : ""}
             </section>
@@ -2322,7 +2333,7 @@ function renderSettingsDialog() {
         <form id="reset-confirm-form">
           <span class="eyebrow danger-text">Destructive action</span>
           <h2 id="reset-confirm-title">Reset Unibase?</h2>
-          <p>Provider source files are untouched. Unibase is fully cleared and automatically rebuilt from every enabled source.</p>
+          <p>Rebuilds usage from enabled sources. Provider files are untouched. When a local archive is enabled, saved historical estimates and tariffs are retained.</p>
           <label>Type <strong>RESET UNIBASE</strong><input id="reset-confirm-input" autocomplete="off" value="${escapeHtml(resetConfirmation)}"></label>
           <div class="settings-actions"><button class="reset-cancel" type="button">Cancel</button><button class="danger" id="reset-confirm-submit" type="submit" ${resetConfirmation === "RESET UNIBASE" ? "" : "disabled"}>Reset</button></div>
         </form>
@@ -3060,6 +3071,10 @@ function render(data) {
   currentData = data;
   const provider = data.provider || "all";
   const providerLabel = data.provider_label || providerOptions.find((option) => option.value === provider)?.label || "All";
+  const providerBreakdown = data.provider_breakdown ?? {};
+  const showCliProxyOverlapNote = provider === "all"
+    && providerBreakdown.cliproxy?.events > 0
+    && Object.entries(providerBreakdown).some(([key, breakdown]) => key !== "cliproxy" && breakdown?.events > 0);
   const totals = data.totals;
   const cacheShare = totals.total_with_cached_tokens > 0
     ? (totals.cached_input_tokens / totals.total_with_cached_tokens) * 100
@@ -3206,9 +3221,10 @@ function render(data) {
         value: money(totals.cost_usd),
         iconName: "coin",
         tone: "amber",
-        note: escapeHtml(`${data.pricing?.historical_pricing?.enabled ? "Historical rates · " : ""}${data.pricing?.source || "pricing unavailable"}`),
+        note: escapeHtml(data.pricing?.note ?? `${data.pricing?.historical_pricing?.enabled ? "Historical rates · " : ""}${data.pricing?.source || "pricing unavailable"}`),
         hero: true
       })}
+      ${showCliProxyOverlapNote ? `<p class="metric-note metric-overlap-note">If your client routes requests through CLIProxy, All counts both records. Select a provider to view one side.</p>` : ""}
     </div>
 
     <section class="metric-group metric-token-group" aria-labelledby="token-usage-title" ${exportCardAttributes("token-usage", "Token usage")}>
@@ -3457,6 +3473,11 @@ function render(data) {
     settingsDialog.querySelector("#settings-merge-models")?.addEventListener("change", (event) => {
       settingsApplied = false;
       settingsDraft.merge_models_across_providers = event.target.checked;
+      syncDirtyControls();
+    });
+    settingsDialog.querySelector("#settings-exclude-cliproxy")?.addEventListener("change", (event) => {
+      settingsApplied = false;
+      settingsDraft.exclude_cliproxy_from_all = event.target.checked;
       syncDirtyControls();
     });
     settingsDialog.querySelector("#settings-historical-pricing")?.addEventListener("change", (event) => {

@@ -30,8 +30,25 @@ class UnibaseFoundationTests(unittest.TestCase):
     def test_current_schema_defaults_to_merged_models(self):
         self.assertEqual(json.loads(self.db.settings()["non_working_weekdays"]), [5, 6])
         self.assertEqual(self.db.settings()["merge_models_across_providers"], 1)
+        self.assertEqual(self.db.settings()["exclude_cliproxy_from_all"], 0)
         with self.db.connect(readonly=True) as conn:
             self.assertIn("color_slot", {row[1] for row in conn.execute("pragma table_info(known_models)")})
+
+    def test_v17_cliproxy_exclusion_migration_is_idempotent(self):
+        with self.db.connect() as conn:
+            conn.execute("alter table app_settings drop column exclude_cliproxy_from_all")
+            conn.execute("update app_settings set revision = 5, generation = 8")
+            conn.execute("pragma user_version = 17")
+        upgraded = unibase.Unibase(self.db_path)
+        self.assertEqual(upgraded.settings()["exclude_cliproxy_from_all"], 0)
+        with upgraded.connect() as conn:
+            self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 18)
+            conn.execute("update app_settings set exclude_cliproxy_from_all = 1")
+            conn.execute("pragma user_version = 17")
+        reopened = unibase.Unibase(self.db_path)
+        self.assertEqual(reopened.settings()["exclude_cliproxy_from_all"], 1)
+        self.assertEqual(reopened.settings()["revision"], 5)
+        self.assertEqual(reopened.settings()["generation"], 8)
 
     def create_v15_database(self, path):
         with sqlite3.connect(path, factory=unibase.ClosingConnection) as conn:
@@ -447,7 +464,7 @@ class UnibaseFoundationTests(unittest.TestCase):
             reopened = unibase.Unibase(self.db_path)
             self.assertEqual(reopened.settings()["historical_pricing"], 1)
             with reopened.connect(readonly=True) as conn:
-                self.assertEqual(conn.execute("pragma user_version").fetchone()[0], 17)
+                    self.assertEqual(conn.execute("pragma user_version").fetchone()[0], unibase.SCHEMA_VERSION)
 
     def test_version_five_database_adds_failed_request_columns(self):
         with self.db.connect() as conn:

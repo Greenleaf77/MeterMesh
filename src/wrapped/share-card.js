@@ -112,7 +112,8 @@ export function drawShareCard(canvas, data) {
   metric("PEAK DAY", formatStoryDate(data.peak_day), margin, 1407);
   metric("LONGEST STREAK", `${formatCount(data.longest_streak_days)} days`, 565, 1407);
   metric("ACTIVE DAYS", formatCount(data.active_days), margin, 1573);
-  metric("EST. API VALUE", formatMoney(data.total_cost_usd), 565, 1573);
+  const costAvailable = data.cost_available !== false && data.priced_requests !== 0;
+  metric("EST. API VALUE", costAvailable ? formatMoney(data.total_cost_usd) : "N/A", 565, 1573);
   line(1707);
   ctx.fillStyle = "#dbffa5";
   fitText(ctx, `MeterMesh ${data.year} Wrapped`, margin, 1804, 900, 51);

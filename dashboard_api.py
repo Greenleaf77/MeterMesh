@@ -95,6 +95,7 @@ from unibase import (
     Unibase,
     load_non_working_weekdays,
     normalize_non_working_weekdays,
+    parse_iso_timestamp,
     register_default_sources,
     resolve_unibase_path,
     sanitize_error,
@@ -111,6 +112,7 @@ from zcode_usage import import_zcode_source, resolve_zcode_db
 
 DEFAULT_DB = Path.home() / ".codex" / "state_5.sqlite"
 PROVIDERS = {"all", *SOURCE_PROVIDERS}
+PROVIDERS_WITHOUT_CLIPROXY = tuple(provider for provider in SOURCE_PROVIDERS if provider != "cliproxy")
 RANGES = {"all", "30d", "7d", "1d", "custom"}
 CHART_RANGES = {"all", "1y", "6m", "90d", "30d", "21d", "14d", "7d", "3d", "1d", "custom"}
 REQUEST_GROUPS = {"none", "1m", "15m", "30m", "1h", "6h", "12h", "24h"}
@@ -1270,8 +1272,13 @@ def _event_tariff_lookup(pricing: dict, seed: dict | None, monthly_cache: dict[s
     def resolve(model: str, utc_day: str | None) -> tuple[TokenRates, str] | None:
         if utc_day is not None:
             return historical_tariff_for_event(model, utc_day, pricing, seed=seed, monthly_cache=monthly_cache)
-        rates = model_token_rates_with_1h_cache(model, pricing)
-        return (rates, "current catalog") if rates is not None else None
+        entry = _model_price_entry(model, pricing)
+        if entry is not None:
+            model_price, bundled = entry
+            return _token_rates_from_price(model_price), "bundled fallback" if bundled else pricing["source"]
+        if is_free_model(model):
+            return (0.0, 0.0, 0.0, 0.0, 0.0), "free model rule"
+        return None
 
     return resolve
 
@@ -2115,7 +2122,7 @@ def event_from_active_row(
     row: dict, timezone: ZoneInfo, all_scope: bool, pricing: dict, *,
     historical_enabled: bool = True, resolve_tariff=None,
 ) -> tuple[dict, str | None]:
-    timestamp = dt.datetime.fromisoformat(str(row["timestamp_utc"]).replace("Z", "+00:00"))
+    timestamp = parse_iso_timestamp(str(row["timestamp_utc"]))
     local = timestamp.astimezone(timezone)
     provider = str(row["provider"])
     model = str(row["model"])
@@ -2150,8 +2157,8 @@ def event_from_active_row(
             "cumulative_fallback": "Cumulative fallback",
             "claude_metadata": "Claude metadata",
             "claude_message_dedup": "Claude metadata",
-            "opencode_recorded": "Recorded by OpenCode",
-            "zcode_recorded": "Recorded by ZCode",
+            "opencode_recorded": f"Recorded by {PROVIDER_LABELS['opencode']}",
+            "zcode_recorded": f"Recorded by {PROVIDER_LABELS['zcode']}",
             "cliproxy_keeper": "Recorded by CLIProxy",
             "antigravity_transcript": "Antigravity transcript",
         }.get(row["semantics"], str(row["semantics"])),
@@ -2163,7 +2170,10 @@ def event_from_active_row(
     )
     if stored and row["cost_usd"] is not None:
         event["cost_usd"] = float(row["cost_usd"])
-        event["cost_title"] = "Recorded by provider" if row["cost_kind"] == "recorded" else "Historical estimate"
+        event["cost_title"] = (
+            f"Recorded by {PROVIDER_LABELS.get(provider, provider)}"
+            if row["cost_kind"] == "recorded" else "Historical estimate"
+        )
     else:
         if resolve_tariff is None:
             resolve_tariff = _event_tariff_lookup(pricing, load_pricing_history_seed(), {})
@@ -2247,6 +2257,8 @@ def _usage_where(
     end_ts: int | None,
     ignore_auto_review: bool,
     disabled_models: tuple[str, ...] | None = None,
+    *,
+    exclude_cliproxy_from_all: bool = False,
 ) -> tuple[str, list[object]]:
     clauses = []
     params: list[object] = []
@@ -2256,6 +2268,11 @@ def _usage_where(
     if provider != "all":
         clauses.append("provider = ?")
         params.append(provider)
+    elif exclude_cliproxy_from_all:
+        # Equality terms let SQLite use the provider/time covering index.
+        placeholders = ", ".join("?" for _ in PROVIDERS_WITHOUT_CLIPROXY)
+        clauses.append(f"provider in ({placeholders})")
+        params.extend(PROVIDERS_WITHOUT_CLIPROXY)
     if start_ts is not None:
         clauses.append("occurred_at >= ?")
         params.append(start_ts)
@@ -2340,8 +2357,12 @@ def _usage_time_bounds(
     cte_params: tuple[object, ...] = (),
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
 ) -> tuple[int | None, int | None]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, start_ts, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     starts, ends = [], []
     for _, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
         if prefix:
@@ -2386,9 +2407,13 @@ def _usage_group_rows(
     historical_enabled: bool = True,
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
     merge_hosts: bool = True,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, start_ts, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     rows = []
     for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
         stored_cost = _stored_event_cost_sql(historical_enabled or host not in (None, "local"), federated=bool(prefix))
@@ -2488,8 +2513,12 @@ def _usage_session_rows(
     cte_params: tuple[object, ...] = (),
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, start_ts, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     cursor = conn.cursor()
     cursor.row_factory = None
     rows = []
@@ -2562,8 +2591,12 @@ def _chart_group_rows(
     cte_params: tuple[object, ...] = (),
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
 ) -> list[dict]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, start_ts, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     rows = []
     for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
         host_column = "host" if prefix else "? as host"
@@ -2625,16 +2658,25 @@ def _activity_timestamps(
     cte_params: tuple[object, ...] = (),
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
 ) -> list[int]:
     query_start = start_ts - ACTIVITY_IDLE_TIMEOUT_SECONDS if start_ts is not None else None
-    where, params = _usage_where(provider, query_start, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, query_start, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     cursor = conn.cursor()
     cursor.row_factory = None
     timestamps = []
+    # When excluding CLIProxy from All, SQLite scans active_events_provider_time
+    # per provider; omit ORDER BY so SQLite avoids a temp B-tree and let Timsort
+    # merge the <= 5 already-ordered provider runs in C.
+    skip_sql_order = provider == "all" and exclude_cliproxy_from_all
+    order_clause = "" if skip_sql_order else " order by occurred_at"
     for _, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
-        sql = f"{prefix}select occurred_at from {table}{where} order by occurred_at"
+        sql = f"{prefix}select occurred_at from {table}{where}{order_clause}"
         timestamps.extend(timestamp for timestamp, in cursor.execute(sql, (*prefix_params, *params)))
-    if sources is not None and len(sources) > 1:
+    if skip_sql_order or (sources is not None and len(sources) > 1):
         timestamps.sort()
     return timestamps
 
@@ -2651,8 +2693,12 @@ def _repriced_models(
     historical_enabled: bool = True,
     sources: _UsageSources | None = None,
     disabled_models: tuple[str, ...] | None = None,
+    exclude_cliproxy_from_all: bool = False,
 ) -> list[tuple[str, str | None]]:
-    where, params = _usage_where(provider, start_ts, end_ts, ignore_auto_review, disabled_models)
+    where, params = _usage_where(
+        provider, start_ts, end_ts, ignore_auto_review, disabled_models,
+        exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     models: dict[tuple[str, str | None], None] = {}
     for host, table, prefix, prefix_params in _usage_tables(sources, cte_sql, cte_params):
         stored_cost = _stored_event_cost_sql(historical_enabled or host not in (None, "local"), federated=bool(prefix))
@@ -2676,13 +2722,15 @@ def _price_usage_group(row: dict, resolve_tariff, all_scope: bool) -> dict:
     stored_estimated_cost = float(row["stored_estimated_cost"] or 0.0)
     repriced_cost = 0.0
     missing_model = None
+    repricing_source = None
     if repriced_events:
         tariff = resolve_tariff(model, row["pricing_day"])
         if tariff is None:
             missing_model = model
         else:
+            rates, repricing_source = tariff
             repriced_cost = token_cost_from_rates(
-                tariff[0], int(row["repriced_input_tokens"] or 0), int(row["repriced_cache_read_tokens"] or 0),
+                rates, int(row["repriced_input_tokens"] or 0), int(row["repriced_cache_read_tokens"] or 0),
                 int(row["repriced_cache_write_tokens"] or 0), int(row["repriced_output_tokens"] or 0),
                 int(row["repriced_cache_write_1h_tokens"] or 0),
             )
@@ -2706,6 +2754,7 @@ def _price_usage_group(row: dict, resolve_tariff, all_scope: bool) -> dict:
         "estimated_cost": estimated_cost,
         "unavailable_cost_events": repriced_events if missing_model else 0,
         "missing_model": missing_model,
+        "repricing_source": repricing_source,
     }
 
 
@@ -3131,6 +3180,7 @@ def load_unibase_usage(
             "cte_params": ctx.cte_params,
             "sources": ctx.attached_sources or None,
             "disabled_models": disabled_models,
+            "exclude_cliproxy_from_all": bool(settings.get("exclude_cliproxy_from_all", 0)),
         }
         actual_start_ts, actual_end_ts = _usage_time_bounds(
             conn, provider, envelope_start_ts, envelope_end_ts, bool(ignore_auto_review),
@@ -3149,8 +3199,18 @@ def load_unibase_usage(
         )
         raw_groups = _usage_group_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
-            historical_enabled=mode[0], merge_hosts=not reuse_chart_groups, **query_options,
+            historical_enabled=mode[0], merge_hosts=False, **query_options,
         )
+        saved_estimate_hosts = {
+            row["host"] for row in raw_groups if row["stored_estimated_cost"] is not None
+        }
+        diagnostic_proxy_groups = []
+        if include_diagnostics and provider == "all" and query_options["exclude_cliproxy_from_all"]:
+            _register_local_day(conn, timezone)
+            diagnostic_proxy_groups = _usage_group_rows(
+                conn, "cliproxy", usage_start_ts, usage_end_ts, bool(ignore_auto_review),
+                "mm_local_day(occurred_at)", historical_enabled=mode[0], **query_options,
+            )
         session_rows = _usage_session_rows(
             conn, provider, usage_start_ts, usage_end_ts, bool(ignore_auto_review), local_day_sql,
             **query_options,
@@ -3167,7 +3227,6 @@ def load_unibase_usage(
                 by_host=True,
             )
             raw_chart_rows = _merge_chart_group_rows(per_host_chart_rows)
-            raw_groups = _merge_usage_group_rows(raw_groups)
         elif not same_chart_range:
             raw_chart_rows = _chart_group_rows(
                 conn, provider, chart_start_ts, chart_end_ts, bool(ignore_auto_review), local_day_sql,
@@ -3183,13 +3242,41 @@ def load_unibase_usage(
         )
         conn.commit()
         resolved_host = ctx.host
+        includes_remote = bool(ctx.attached_remotes)
         public_hosts = ctx.public_hosts()
         remote_versions = [list(item) for item in ctx.version_fingerprint]
         host_coverage = ctx.remote_coverage
         scoped_remote_issues = _scoped_remote_issues(ctx)
         diagnostics_ctx = ctx
     merge_models = provider == "all" and bool(settings["merge_models_across_providers"])
+    raw_groups = _merge_usage_group_rows(raw_groups)
     groups = [_price_usage_group(row, resolve_tariff, provider == "all" and not merge_models) for row in raw_groups]
+    repricing_sources = {row["repricing_source"] for row in groups} - {None}
+    local_saved = "local" in saved_estimate_hosts
+    remote_saved = bool(saved_estimate_hosts - {"local"})
+    historical_repricing = any(source.startswith("LiteLLM historical") for source in repricing_sources)
+    bundled_repricing = "bundled fallback" in repricing_sources
+    live_sources = sorted(
+        source for source in repricing_sources
+        if source not in {"free model rule", "bundled fallback"} and not source.startswith("LiteLLM historical")
+    )
+    pricing_note = pricing["source"]
+    if not includes_remote:
+        if mode[0]:
+            pricing_note = f"Historical rates · {pricing_note}"
+    else:
+        pricing_labels = []
+        if local_saved or historical_repricing:
+            pricing_labels.append("Historical rates")
+        if remote_saved:
+            pricing_labels.append("Remote saved estimates")
+        if live_sources:
+            pricing_labels.extend(("Live catalog", ", ".join(live_sources)))
+        if bundled_repricing:
+            pricing_labels.append("Bundled fallback")
+        elif not pricing_labels and "free model rule" in repricing_sources:
+            pricing_labels.append("Free model rates")
+        pricing_note = " · ".join(pricing_labels) or "No catalog estimates"
     print(
         f"[MeterMesh timing] usage SQL aggregates: {(time.perf_counter() - sql_started_at) * 1000:.0f} ms; "
         f"groups={len(groups)}; sessions={len(session_rows)}; provider={provider}; host={resolved_host}",
@@ -3359,6 +3446,12 @@ def load_unibase_usage(
             "source": pricing["source"], "url": pricing["url"], "loaded_at": pricing["loaded_at"],
             "error": pricing["error"], "missing_models": sorted(missing_models),
             "historical_pricing": history_status,
+            "note": pricing_note,
+            "local_saved_estimates": local_saved,
+            "remote_saved_estimates": remote_saved,
+            "historical_repricing": historical_repricing,
+            "live_repricing": bool(live_sources),
+            "bundled_repricing": bundled_repricing,
         },
         "favorite_model": favorite_model,
         "current_streak": current_streak(days, today=today),
@@ -3370,7 +3463,7 @@ def load_unibase_usage(
         result["diagnostics"] = _diagnostics_from_unibase(
             unibase,
             provider,
-            groups,
+            groups + [_price_usage_group(row, resolve_tariff, False) for row in diagnostic_proxy_groups],
             ctx=diagnostics_ctx,
             sync_dirs=sync_dirs,
             peers_file=peers_file,
@@ -3416,7 +3509,7 @@ def _request_item(
         "host": row_host,
         "host_label": host_label,
         "timestamp": event["timestamp"],
-        "local_timestamp": dt.datetime.fromisoformat(str(event["timestamp"]).replace("Z", "+00:00")).astimezone(timezone).isoformat(),
+        "local_timestamp": parse_iso_timestamp(str(event["timestamp"])).astimezone(timezone).isoformat(),
         "model": event["model"],
         "input": event["input_tokens"],
         "output": event["output_tokens"],
@@ -3428,11 +3521,12 @@ def _request_item(
         "total_with_cache": event["total_with_cached_tokens"],
         "event_label": event["event_label"],
         "classification": event["classification"],
+        "failed": bool(row["failed"]),
         "cost": event["cost_usd"] if event["cost_kind"] != "unavailable" else None,
         "cost_kind": event["cost_kind"],
         "cost_title": event["cost_title"],
         "cost_label": {
-            "recorded": "Recorded by OpenCode",
+            "recorded": event["cost_title"],
             "estimated": "Estimated",
             "unavailable": "Unavailable",
         }[event["cost_kind"]],
@@ -3441,10 +3535,24 @@ def _request_item(
     }
 
 
+@lru_cache(maxsize=1024)
+def _request_day_boundary(day: dt.date, timezone: ZoneInfo, *, end: bool = False) -> int:
+    midnight = dt.datetime.combine(day, dt.time.min, timezone)
+    first = int(midnight.timestamp())
+    second = int(midnight.replace(fold=1).timestamp())
+    if first > second:
+        # A gap skips midnight. The first real instant may be partway into the gap.
+        return _utc_offset_segments(timezone, second, first + 1)[1][0]
+    if end and first < second and dt.datetime.fromtimestamp(second - 1, timezone).date() < day:
+        # Some fallbacks reenter the previous date after reaching midnight once.
+        return second
+    return first
+
+
 def _bucket_start(timestamp: str, group: str, timezone: ZoneInfo) -> dt.datetime:
-    local = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone)
+    local = parse_iso_timestamp(timestamp).astimezone(timezone)
     if group == "24h":
-        return local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return dt.datetime.fromtimestamp(_request_day_boundary(local.date(), timezone), timezone)
     minutes = {"1m": 1, "15m": 15, "30m": 30, "1h": 60, "6h": 360, "12h": 720}[group]
     minute_of_day = local.hour * 60 + local.minute
     floored = minute_of_day - minute_of_day % minutes
@@ -3452,7 +3560,10 @@ def _bucket_start(timestamp: str, group: str, timezone: ZoneInfo) -> dt.datetime
 
 
 def _bucket_end(bucket_start: str, group: str, timezone: ZoneInfo) -> dt.datetime:
-    start = dt.datetime.fromisoformat(bucket_start).astimezone(timezone)
+    start = parse_iso_timestamp(bucket_start).astimezone(timezone)
+    if group == "24h":
+        next_day = start.date() + dt.timedelta(days=1)
+        return dt.datetime.fromtimestamp(_request_day_boundary(next_day, timezone, end=True), timezone)
     start_key = start.isoformat()
     start_utc = start.astimezone(dt.timezone.utc)
     for minute in range(1, 26 * 60 + 1):
@@ -3524,6 +3635,7 @@ def load_requests(
         conn.execute("begin")
         settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
         historical_enabled, _ = _historical_pricing_setting(settings)
+        exclude_cliproxy = provider == "all" and bool(settings.get("exclude_cliproxy_from_all", 0))
         filters = resolve_range(
             range_name,
             start_day,
@@ -3531,24 +3643,24 @@ def load_requests(
             bool(ignore_auto_review),
             today=dt.datetime.now(timezone).date(),
         )
-        start_ts, end_ts = _local_range_timestamps(filters, timezone)
+        first_day = parse_iso_day(filters["start_day"]) if filters["start_day"] else None
+        last_day = parse_iso_day(filters["end_day"]) if filters["end_day"] else None
+        next_day = last_day + dt.timedelta(days=1) if last_day else None
+        start_ts = _request_day_boundary(first_day, timezone) if first_day else None
+        end_ts = _request_day_boundary(next_day, timezone, end=True) if next_day else None
         snapshot_generation = int(settings["generation"])
-        clauses = []
-        params: list[object] = []
-        if provider != "all":
-            clauses.append("provider = ?")
-            params.append(provider)
-        if start_ts is not None:
-            clauses.append("occurred_at >= ?")
-            params.append(start_ts)
-        if end_ts is not None:
-            clauses.append("occurred_at < ?")
-            params.append(end_ts)
-        if ignore_auto_review:
-            clauses.append("not (provider = 'codex' and model = ?)")
-            params.append(AUTO_REVIEW_MODEL)
-        clauses.append("model not in (select model from main.disabled_models)")
-        base_where = " where " + " and ".join(clauses) if clauses else ""
+        base_where, params = _usage_where(
+            provider, start_ts, end_ts, bool(ignore_auto_review), exclude_cliproxy_from_all=exclude_cliproxy,
+        )
+        # At a fold that crosses midnight, adjacent dates have overlapping UTC envelopes.
+        if first_day and start_ts != _request_day_boundary(first_day, timezone, end=True):
+            _register_local_day(conn, timezone)
+            base_where += " and mm_local_day(occurred_at) >= ?"
+            params.append(first_day.isoformat())
+        if next_day and end_ts != _request_day_boundary(next_day, timezone):
+            _register_local_day(conn, timezone)
+            base_where += " and mm_local_day(occurred_at) < ?"
+            params.append(next_day.isoformat())
 
         included_hosts = (["local"] if ctx.includes_local else []) + [r.host_id for r in ctx.attached_remotes]
         host_labels = {
@@ -3566,6 +3678,8 @@ def load_requests(
             getattr(timezone, "key", "UTC"),
             group,
         ]
+        if exclude_cliproxy:
+            normalized_filter_sig.append("exclude_cliproxy")
 
         if snapshot:
             min_sqlite_int64 = -(1 << 63)
@@ -3617,7 +3731,7 @@ def load_requests(
                         not isinstance(raw_bounds, dict)
                         or not isinstance(raw_versions, list)
                         or not isinstance(raw_filters, list)
-                        or len(raw_filters) != len(normalized_filter_sig)
+                        or len(raw_filters) not in (7, 8)
                     ):
                         raise ValueError("Invalid snapshot bounds")
                     if (
@@ -3686,9 +3800,8 @@ def load_requests(
         for host_key in sorted(host_bounds):
             bound_terms.append("(host = ? and canonical_event_id <= ?)")
             bound_params.extend([host_key, host_bounds[host_key]])
-        snapshot_clauses = [*clauses, "(" + " or ".join(bound_terms) + ")" if bound_terms else "1 = 0"]
         snapshot_params = [*params, *bound_params]
-        snapshot_where = " where " + " and ".join(snapshot_clauses)
+        snapshot_where = base_where + (" and (" + " or ".join(bound_terms) + ")" if bound_terms else " and 1 = 0")
 
         # Hash every bounded row in stable (host, canonical_event_id) order across
         # all displayed and pricing fields so row swaps, model renames, timestamp
@@ -3848,6 +3961,7 @@ def load_requests(
     result = {
         "provider": provider,
         "host": resolved_host,
+        "host_coverage": ctx.remote_coverage,
         "group": group,
         "timezone": getattr(timezone, "key", "UTC"),
         "page": page,
@@ -4015,6 +4129,7 @@ def settings_payload(
     return {
         "revision": settings["revision"],
         "merge_models_across_providers": bool(settings["merge_models_across_providers"]),
+        "exclude_cliproxy_from_all": bool(settings.get("exclude_cliproxy_from_all", 0)),
         "historical_pricing": history_status,
         "non_working_weekdays": load_non_working_weekdays(settings["non_working_weekdays"]),
         "sources": groups,
@@ -5837,12 +5952,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "sources",
                 "models",
             }
-            if set(payload) - {"historical_pricing"} != required:
+            if set(payload) - {"historical_pricing", "exclude_cliproxy_from_all"} != required:
                 raise ValueError("Unexpected settings fields")
             if (
                 not isinstance(payload["revision"], int)
                 or not isinstance(payload["merge_models_across_providers"], bool)
                 or ("historical_pricing" in payload and not isinstance(payload["historical_pricing"], bool))
+                or ("exclude_cliproxy_from_all" in payload and not isinstance(payload["exclude_cliproxy_from_all"], bool))
                 or not isinstance(payload["non_working_weekdays"], list)
                 or not isinstance(payload["sources"], list)
                 or not isinstance(payload["models"], list)
@@ -5864,11 +5980,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 payload["models"],
                 payload["non_working_weekdays"],
                 historical_pricing=payload.get("historical_pricing"),
+                exclude_cliproxy_from_all=payload.get("exclude_cliproxy_from_all"),
             )
             maintenance_required = bool(applied.pop("_maintenance_required"))
             if applied["_historical_pricing_changed"] and _historical_pricing_setting(applied)[0]:
                 schedule_historical_pricing_sync(self.unibase_path)
-            _clear_usage_response_cache()
+            _invalidate_federated_response_caches()
             if maintenance_required:
                 schedule_enabled_sources_refresh(
                     self.unibase_path,

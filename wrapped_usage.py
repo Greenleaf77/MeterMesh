@@ -184,6 +184,7 @@ class Session:
 @dataclass(slots=True)
 class DailyModel:
     requests: int = 0
+    priced_requests: int = 0
     input: int = 0
     cache_read: int = 0
     cache_write: int = 0
@@ -405,10 +406,12 @@ def _scan(rows, timezone: ZoneInfo, start: int, end: int, resolve_tariff) -> tup
         group.reasoning += reasoning
         if cost is not None:
             group.cost += cost
+            group.priced_requests += 1
         else:
             tariff = resolve_tariff(model, pricing_day)
             if tariff is not None:
                 group.cost += token_cost_from_rates(tariff[0], fresh, read, write, output, clamped_write_1h)
+                group.priced_requests += 1
 
         if tokens > heaviest_tokens:
             heaviest_tokens = tokens
@@ -572,7 +575,13 @@ def _aggregate(
             "total_with_cached_tokens": session.tokens,
         }
     words = round(year_totals.output * 0.75)
-    cost = year_totals.cost
+    cost = float(year_totals.cost)
+    priced_requests = sum(group.priced_requests for group in groups.values())
+    cost_coverage = {
+        "cost_available": priced_requests > 0,
+        "priced_requests": priced_requests,
+        "unpriced_requests": requests - priced_requests,
+    }
     pricing_source = pricing["source"]
     provider_label = PROVIDER_LABELS[provider]
 
@@ -630,13 +639,15 @@ def _aggregate(
             "top_reasoning_model": reasoning,
         },
         "value": {
-            "total_cost_usd": cost, "avg_cost_per_active_day": cost / len(days) if days else 0,
-            "avg_cost_per_session": cost / session_count if session_count else 0,
+            **cost_coverage,
+            "total_cost_usd": cost, "avg_cost_per_active_day": cost / len(days) if days else 0.0,
+            "avg_cost_per_session": cost / session_count if session_count else 0.0,
             "most_expensive_model": expensive["model"] if expensive else None,
             "most_expensive_model_cost_usd": expensive["cost_usd"] if expensive else 0, "pricing_source": pricing_source,
         },
         "records": {"peak_day": peak, "longest_session": longest_session, "heaviest_request": heaviest},
         "summary": {
+            **cost_coverage,
             "year": year, "provider_label": provider_label, "total_requests": requests, "total_sessions": session_count,
             "active_days": len(days), "active_hours": active_hours, "total_with_cached_tokens": tokens,
             "top_models": [
@@ -678,6 +689,7 @@ def load_wrapped_usage(
         conn.execute("begin")
         settings = dict(conn.execute("select * from main.app_settings where id = 1").fetchone())
         historical_enabled, _ = _historical_pricing_setting(settings)
+        exclude_cliproxy = bool(settings.get("exclude_cliproxy_from_all", 0))
         seed = load_pricing_history_seed() if historical_enabled else None
         monthly_cache = load_monthly_pricing(database.path, seed)
         key = (
@@ -686,7 +698,7 @@ def load_wrapped_usage(
             timezone.key,
             anchor_day.isoformat(), pricing["loaded_at"], pricing["source"], pricing["error"],
             pricing.get("catalog_version"),
-            historical_enabled,
+            historical_enabled, exclude_cliproxy,
             tuple(sorted((month, catalog["catalog_version"]) for month, catalog in monthly_cache.items())),
         )
         cacheable = pricing.get("catalog_version") is not None
@@ -698,6 +710,7 @@ def load_wrapped_usage(
 
         where, params = _usage_where(
             provider, start - ACTIVITY_IDLE_TIMEOUT_SECONDS, end, bool(settings["ignore_codex_auto_review"]),
+            exclude_cliproxy_from_all=exclude_cliproxy,
         )
         if settings["ignore_failed_requests"]:
             where += " and failed = 0"

@@ -1,11 +1,14 @@
 import datetime as dt
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import dashboard_api
+import host_snapshots
+import local_archives
 import unibase
 
 
@@ -27,8 +30,9 @@ class RequestsApiTests(unittest.TestCase):
             "error": None,
         }
 
-    def add_event(self, index, timestamp, provider="codex", model="gpt-5.5"):
-        parsed = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    def add_event(self, index, timestamp, provider="codex", model="gpt-5.5", *, failed=False, recorded=False):
+        parsed = unibase.parse_iso_timestamp(timestamp)
+        recorded = recorded or provider == "opencode"
         self.db.add_event(f"{provider}-live", None, {
             "provider": provider,
             "event_key": f"private-event-{index}",
@@ -48,8 +52,9 @@ class RequestsApiTests(unittest.TestCase):
             "cache_write_tokens": 3,
             "output_tokens": 4,
             "reasoning_tokens": 1,
-            "cost_usd": 0.01 if provider == "opencode" else None,
-            "cost_kind": "recorded" if provider == "opencode" else "unavailable",
+            "cost_usd": 0.01 if recorded else None,
+            "cost_kind": "recorded" if recorded else "unavailable",
+            "failed": failed,
         }, 1)
 
     def load(self, **kwargs):
@@ -178,6 +183,102 @@ class RequestsApiTests(unittest.TestCase):
                 snapshot=payload["snapshot"], bucket_start=item["bucket_start"],
             )
             self.assertEqual([child["input"] for child in expanded["items"][0]["children"]], [expected])
+
+    def test_24h_window_starts_at_first_real_time_after_havana_midnight_gap(self):
+        day = "2026-03-08"
+        for index, timestamp in enumerate((
+            "2026-03-08T04:59:59Z", "2026-03-08T05:00:00Z",
+            "2026-03-09T03:59:59Z", "2026-03-09T04:00:00Z",
+        )):
+            self.add_event(index, timestamp)
+        self.db.rebuild_active_events()
+        filters = dict(group="24h", timezone_name="America/Havana", range_name="custom", start_day=day, end_day=day)
+        payload = self.load(**filters)
+        self.assertEqual(len(payload["items"]), 1)
+        bucket = payload["items"][0]
+        self.assertEqual(bucket["bucket_start"], "2026-03-08T01:00:00-04:00")
+        self.assertEqual(bucket["bucket_end"], "2026-03-09T00:00:00-04:00")
+        self.assertEqual(bucket["count"], 2)
+
+    def test_24h_window_includes_both_midnights_during_st_johns_fold(self):
+        for index, timestamp in enumerate((
+            "2010-11-07T02:30:00Z", "2010-11-07T02:31:00Z",
+            "2010-11-07T03:30:00Z", "2010-11-08T03:29:59Z", "2010-11-08T03:30:00Z",
+        )):
+            self.add_event(index, timestamp)
+        self.db.rebuild_active_events()
+
+        for day, start, end, count in (
+            ("2010-11-06", "2010-11-06T00:00:00-02:30", "2010-11-07T00:00:00-03:30", 1),
+            ("2010-11-07", "2010-11-07T00:00:00-02:30", "2010-11-08T00:00:00-03:30", 3),
+        ):
+            with self.subTest(day=day):
+                filters = dict(group="24h", timezone_name="America/St_Johns", range_name="custom",
+                               start_day=day, end_day=day)
+                payload = self.load(**filters)
+                self.assertEqual(len(payload["items"]), 1)
+                bucket = payload["items"][0]
+                self.assertEqual((bucket["bucket_start"], bucket["bucket_end"], bucket["count"]), (start, end, count))
+                branch = self.load(snapshot=payload["snapshot"], bucket_start=start, **filters)["items"][0]
+                self.assertEqual(len(branch["children"]), count)
+                for child in branch["children"]:
+                    self.assertEqual(child["local_timestamp"][:10], day)
+                    self.assertLessEqual(unibase.parse_iso_timestamp(start), unibase.parse_iso_timestamp(child["timestamp"]))
+                    self.assertLess(unibase.parse_iso_timestamp(child["timestamp"]), unibase.parse_iso_timestamp(end))
+
+    def test_request_status_and_provider_recorded_cost_titles(self):
+        self.add_event(1, "2026-07-16T12:00:00Z", provider="opencode")
+        self.add_event(2, "2026-07-16T12:01:00Z", provider="zcode", recorded=True)
+        self.add_event(3, "2026-07-16T12:02:00.123456789Z", provider="cliproxy", failed=True)
+        self.db.rebuild_active_events()
+        payload = self.load()
+        self.assertIsNone(payload["host_coverage"])
+        proxy, zcode, opencode = payload["items"]
+        self.assertIs(proxy["failed"], True)
+        self.assertEqual(proxy["timestamp"], "2026-07-16T12:02:00.123456789Z")
+        self.assertEqual(proxy["local_timestamp"], "2026-07-16T12:02:00.123456+00:00")
+        for item, label in ((zcode, "ZCode"), (opencode, "OpenCode")):
+            self.assertIs(item["failed"], False)
+            self.assertEqual(item["cost_label"], f"Recorded by {label}")
+            self.assertEqual(item["cost_title"], item["cost_label"])
+
+    def test_nanosecond_timestamp_paths_with_python_310_parser(self):
+        timestamp = "2026-07-16T12:02:00.123456789Z"
+        self.add_event(1, timestamp, provider="cliproxy")
+        self.db.rebuild_active_events()
+        datetime = dt.datetime
+
+        class Python310Datetime(datetime):
+            @classmethod
+            def fromisoformat(cls, value):
+                fraction = re.search(r"\.(\d+)", value)
+                if value.endswith("Z") or fraction and len(fraction[1]) not in (3, 6):
+                    raise ValueError("Unsupported ISO timestamp on Python 3.10")
+                return datetime.fromisoformat(value)
+
+        expected = datetime(2026, 7, 16, 12, 2, 0, 123456, tzinfo=dt.timezone.utc)
+        with patch.object(unibase.dt, "datetime", Python310Datetime):
+            self.assertEqual(unibase.parse_iso_timestamp(timestamp), expected)
+            self.assertEqual(unibase.parse_iso_timestamp("2026-07-16T12:02:00.1Z").microsecond, 100000)
+            self.assertEqual(unibase.parse_iso_timestamp("2026-07-16T12:02:00.123456789123Z"), expected)
+            self.assertEqual(local_archives._timestamp(timestamp), expected)
+            self.assertLess(local_archives._time_key(timestamp), local_archives._time_key(timestamp.replace("789Z", "790Z")))
+            self.assertEqual(host_snapshots._parse_iso_timestamp(timestamp), (timestamp, expected))
+            for bad in (
+                "2026-07-16T12:02:00+02:99",
+                "2026-07-16T12:02:00+24:00",
+                "2026-07-16T12:02:00+02:99:00.000001",
+            ):
+                with self.assertRaises(ValueError):
+                    unibase.parse_iso_timestamp(bad)
+                with self.assertRaises(host_snapshots.SnapshotValidationError):
+                    host_snapshots._parse_iso_timestamp(bad)
+            payload = self.load(group="1m")
+            bucket, = payload["items"]
+            expanded = self.load(group="1m", snapshot=payload["snapshot"], bucket_start=bucket["bucket_start"])
+            event, = expanded["items"][0]["children"]
+            self.assertEqual(event["timestamp"], timestamp)
+            self.assertEqual(event["local_timestamp"], expected.isoformat())
 
     def test_all_provider_fields_and_privacy(self):
         self.add_event(1, "2026-07-16T12:00:00Z", provider="codex")

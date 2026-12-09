@@ -2,7 +2,7 @@
   "name": "metermesh",
   "description": "Local multi-provider usage dashboard backed by the privacy-preserving Unibase index.",
   "private": false,
-  "version": "2.8.1",
+  "version": "2.8.2",
   "license": "MIT",
   "contributors": [
     {
@@ -36,7 +36,7 @@
     "check": "node scripts/python-command.mjs dashboard_api.py --check"
   },
   "engines": {
-    "node": ">=20",
+    "node": "^20.19.0 || >=22.12.0",
     "python": ">=3.10"
   },
   "devDependencies": {

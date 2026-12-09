@@ -70,8 +70,11 @@ def active_event(event_id, timestamp, provider="codex", model="known", *,
 
 
 def reference_usage_groups(conn, provider, start, end, ignore, _day_sql, *,
-                           cte_sql, cte_params, historical_enabled, **_options):
-    where, params = api._usage_where(provider, start, end, ignore)
+                           cte_sql, cte_params, historical_enabled, merge_hosts=True,
+                           exclude_cliproxy_from_all=False, **_options):
+    where, params = api._usage_where(
+        provider, start, end, ignore, exclude_cliproxy_from_all=exclude_cliproxy_from_all,
+    )
     accept_estimates = "1" if historical_enabled else "host != 'local'"
     pricing_day = (
         "case when host = 'local' and effective_cost is null then substr(timestamp_utc, 1, 10) end"
@@ -109,7 +112,8 @@ def reference_usage_groups(conn, provider, start, end, ignore, _day_sql, *,
         group by host, day, pricing_day, provider, model, native_provider_id
         order by first_occurred_at, first_event_id
     """
-    return api._merge_usage_group_rows([dict(row) for row in conn.execute(sql, (*cte_params, *params))])
+    rows = [dict(row) for row in conn.execute(sql, (*cte_params, *params))]
+    return api._merge_usage_group_rows(rows) if merge_hosts else rows
 
 
 @contextmanager
@@ -317,11 +321,16 @@ class UsageQueryParityTests(unittest.TestCase):
         ) as ctx:
             self.assertEqual(ctx.attached_sources, (("local", "main"), ("a-peer", "r0")))
             self.assertEqual(ctx.cte_params, ("local", "a-peer"))
-            for provider, index in (("all", "active_events_time"), ("codex", "active_events_provider_time")):
+            for provider, exclude_proxy, index in (
+                ("all", False, "active_events_time"),
+                ("codex", False, "active_events_provider_time"),
+                ("all", True, "active_events_provider_time"),
+            ):
                 for bounds in ((None, None), (timestamp, timestamp + 2)):
                     statements = []
                     ctx.conn.set_trace_callback(statements.append)
-                    options = dict(sources=ctx.attached_sources, disabled_models=())
+                    options = dict(sources=ctx.attached_sources, disabled_models=(),
+                                   exclude_cliproxy_from_all=exclude_proxy)
                     self.assertEqual(
                         api._usage_time_bounds(ctx.conn, provider, *bounds, False, **options), (timestamp, timestamp + 2),
                     )

@@ -400,6 +400,96 @@ class SettingsApiTests(unittest.TestCase):
         remembered = next(item for group in after["models"].values() for item in group)
         self.assertEqual(remembered, {"model": "remembered-model", "enabled": False})
 
+    def test_cliproxy_exclusion_updates_all_without_maintenance(self):
+        self.db.register_source(unibase.DiscoveredSource(
+            "cliproxy-live", "cliproxy", "live", self.cliproxy_db_path.parent, "live", "Live CLIProxy",
+            True, 1000, None, None, "ready",
+        ))
+        for provider, model, timestamp in (
+            ("codex", "local-model", "2026-07-16T12:00:00Z"),
+            ("cliproxy", "proxy-model", "2026-07-16T13:00:00Z"),
+            ("cliproxy", "proxy-chart-only", "2026-07-17T12:00:00Z"),
+        ):
+            self.db.add_event(f"{provider}-live", None, {
+                "provider": provider, "event_key": model, "stream_key": model, "model": model,
+                "timestamp_utc": timestamp, "occurred_at": int(unibase.parse_iso_timestamp(timestamp).timestamp()),
+                "semantics": "exact", "classification": "usage_update", "input_tokens": 10,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "output_tokens": 5, "reasoning_tokens": 0,
+                "cost_usd": None, "cost_kind": "unavailable", "failed": provider == "cliproxy",
+            }, 1)
+        self.db.rebuild_active_events()
+        status, settings = self.request("/api/settings")
+        self.assertEqual(status, 200)
+        self.assertIs(settings["exclude_cliproxy_from_all"], False)
+        body = {
+            "revision": settings["revision"], "merge_models_across_providers": True,
+            "non_working_weekdays": settings["non_working_weekdays"],
+            "sources": [
+                {"source_id": source["source_id"], "enabled": source["enabled"]}
+                for group in settings["sources"].values() for source in group
+            ],
+            "models": [],
+        }
+        usage_url = (
+            "/api/usage?range=custom&start=2026-07-16&end=2026-07-16&chart_range=custom"
+            "&chart_start=2026-07-16&chart_end=2026-07-17&include_diagnostics=1"
+        )
+        pricing = {"source": "test", "url": "", "loaded_at": "now", "catalog_version": "proxy-test",
+                   "models": {}, "fallback": {}, "error": None}
+        with (
+            patch.object(dashboard_api, "load_pricing", return_value=pricing),
+            patch.object(wrapped_usage, "load_pricing", return_value=pricing),
+            patch.object(dashboard_api, "schedule_enabled_sources_refresh") as refresh,
+            patch.object(dashboard_api, "load_unibase_usage", wraps=dashboard_api.load_unibase_usage) as load,
+        ):
+            _, before = self.request(usage_url)
+            _, requests_before = self.request("/api/requests")
+            _, wrapped_before = self.request("/api/wrapped?year=2026")
+            self.assertEqual(self.request(usage_url)[0], 200)
+            load.assert_called_once()
+            self.assertEqual(before["provider_breakdown"]["cliproxy"]["events"], 1)
+            self.assertEqual(before["activity"]["total_seconds"], 1800)
+            self.assertIn("proxy-chart-only", before["pricing"]["missing_models"])
+            self.assertEqual(requests_before["total_top_level_rows"], 3)
+            self.assertEqual(wrapped_before["summary"]["total_requests"], 3)
+            self.assertTrue(wrapped_usage.RESPONSE_CACHE)
+
+            self.assertEqual(self.request("/api/settings", "POST", {**body, "exclude_cliproxy_from_all": 1})[0], 400)
+            status, applied = self.request("/api/settings", "POST", {**body, "exclude_cliproxy_from_all": True})
+            self.assertEqual(status, 200)
+            self.assertIs(applied["exclude_cliproxy_from_all"], True)
+            self.assertEqual(applied["revision"], settings["revision"] + 1)
+            self.assertEqual(dashboard_api.USAGE_RESPONSE_CACHE, {})
+            self.assertEqual(wrapped_usage.RESPONSE_CACHE, {})
+            refresh.assert_not_called()
+
+            _, after = self.request(usage_url)
+            self.assertEqual(load.call_count, 2)
+            self.assertEqual(after["generation"], before["generation"])
+            self.assertEqual(after["totals"]["sessions"], 1)
+            self.assertEqual(after["provider_breakdown"]["cliproxy"]["events"], 0)
+            self.assertEqual(after["diagnostics"]["provider_breakdown"]["cliproxy"]["events"], 1)
+            self.assertEqual(after["activity"]["total_seconds"], 600)
+            self.assertEqual([row["model"] for row in after["chart"]["models"]], ["local-model"])
+            self.assertNotIn("proxy-chart-only", after["pricing"]["missing_models"])
+            self.assertIn("cliproxy", after["available_providers"])
+            self.assertEqual(self.request("/api/requests")[1]["total_top_level_rows"], 1)
+            self.assertEqual(self.request("/api/requests?snapshot=" + requests_before["snapshot"])[0], 409)
+            self.assertEqual(self.request("/api/wrapped?year=2026")[1]["summary"]["total_requests"], 1)
+
+            _, proxy_usage = self.request(usage_url + "&provider=cliproxy")
+            self.assertEqual(proxy_usage["provider_breakdown"]["cliproxy"]["events"], 1)
+            self.assertEqual(proxy_usage["diagnostics"]["provider_breakdown"]["cliproxy"]["events"], 1)
+            _, proxy_requests = self.request("/api/requests?provider=cliproxy")
+            self.assertEqual(proxy_requests["total_top_level_rows"], 2)
+            self.assertTrue(all(row["failed"] is True for row in proxy_requests["items"]))
+            _, proxy_wrapped = self.request("/api/wrapped?year=2026&provider=cliproxy")
+            self.assertEqual(proxy_wrapped["summary"]["total_requests"], 2)
+
+            status, unchanged = self.request("/api/settings", "POST", {**body, "revision": applied["revision"]})
+            self.assertEqual(status, 200)
+            self.assertIs(unchanged["exclude_cliproxy_from_all"], True)
+
     def test_manual_refresh_runs_incremental_source_scan(self):
         with patch.object(dashboard_api, "schedule_enabled_sources_refresh", return_value=True) as schedule:
             status, _ = self.request("/api/sources/refresh", "POST", {})

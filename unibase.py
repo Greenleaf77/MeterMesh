@@ -18,7 +18,7 @@ from typing import Iterable, Iterator
 from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 DEFAULT_UNIBASE_DB = Path.home() / ".metermesh" / "unibase.sqlite3"
 PROVIDERS = ("codex", "claude", "opencode", "antigravity", "zcode", "cliproxy")
 CLIPROXY_SESSION_IDLE_GAP_SECONDS = 600
@@ -27,6 +27,22 @@ SOURCE_PRIORITIES = {"live": 1000, "normalized_backup": 500, "legacy_backup": 40
 SNAPSHOT_FORMAT = "metermesh-provider-snapshot"
 MAX_SAFE_ERROR_LENGTH = 240
 DEFAULT_NON_WORKING_WEEKDAYS = [5, 6]
+ISO_SECOND_FRACTION = re.compile(r"(?<=\d{2}:\d{2}:\d{2})\.(\d+)")
+ISO_UTC_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$")
+
+
+def parse_iso_timestamp(value: str) -> dt.datetime:
+    """Parse an ISO timestamp on Python 3.10, retaining full precision in the input string."""
+    text = ISO_SECOND_FRACTION.sub(lambda match: "." + match[1][:6].ljust(6, "0"), value, count=1)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    offset = ISO_UTC_OFFSET.search(text)
+    if offset is not None:
+        hours, minutes, seconds = int(offset[2]), int(offset[3]), int(offset[4] or 0)
+        if hours > 23 or minutes > 59 or seconds > 59:
+            raise ValueError(f"Invalid UTC offset in ISO timestamp: {value!r}")
+    parsed = dt.datetime.fromisoformat(text)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
 
 
 def fnv1a32_utf8(value: str) -> int:
@@ -264,6 +280,7 @@ create table app_settings (
     id integer primary key check (id = 1),
     revision integer not null default 1,
     merge_models_across_providers integer not null default 1,
+    exclude_cliproxy_from_all integer not null default 0,
     historical_pricing integer not null default 1,
     ignore_codex_auto_review integer not null default 0,
     experimental_codex_deduplication integer not null default 0,
@@ -818,6 +835,17 @@ class Unibase:
                     conn.commit()
                     self._migrate_archive_schema(conn)
 
+                if version in (16, 17):
+                    if not conn.in_transaction:
+                        conn.execute("begin immediate")
+                    if conn.execute("pragma user_version").fetchone()[0] == 17:
+                        columns = {row[1] for row in conn.execute("pragma table_info(app_settings)")}
+                        if "exclude_cliproxy_from_all" not in columns:
+                            conn.execute(
+                                "alter table app_settings add column exclude_cliproxy_from_all integer not null default 0"
+                            )
+                        conn.execute("pragma user_version = 18")
+
     def _migrate_archive_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute("pragma foreign_keys = off")
         try:
@@ -934,6 +962,7 @@ class Unibase:
         models: list[dict],
         non_working_weekdays: list[int] | None = None,
         historical_pricing: bool | None = None,
+        exclude_cliproxy_from_all: bool | None = None,
     ) -> dict:
         with OPERATION_LOCKS.acquire("maintenance"):
             if self.active_operation():
@@ -945,6 +974,10 @@ class Unibase:
                     raise RevisionConflict("Settings changed since this draft was opened")
                 current_history = bool(current["historical_pricing"])
                 requested_history = current_history if historical_pricing is None else historical_pricing
+                requested_exclusion = (
+                    bool(current["exclude_cliproxy_from_all"])
+                    if exclude_cliproxy_from_all is None else exclude_cliproxy_from_all
+                )
                 current_weekdays = load_non_working_weekdays(current["non_working_weekdays"])
                 requested_weekdays = (
                     current_weekdays
@@ -1000,6 +1033,7 @@ class Unibase:
                     """
                     update app_settings set revision = revision + 1, generation = generation + ?,
                         historical_pricing = ?, merge_models_across_providers = ?, non_working_weekdays = ?,
+                        exclude_cliproxy_from_all = ?,
                         ignore_codex_auto_review = 0, experimental_codex_deduplication = 1,
                         ignore_failed_requests = 0, legacy_preference_migrated = 1, updated_at = ?
                     where id = 1
@@ -1007,7 +1041,7 @@ class Unibase:
                     (
                         int(requested_history != current_history), int(requested_history),
                         int(merge_models_across_providers), json.dumps(requested_weekdays, separators=(",", ":")),
-                        utc_now(),
+                        int(requested_exclusion), utc_now(),
                     ),
                 )
             if maintenance_required:

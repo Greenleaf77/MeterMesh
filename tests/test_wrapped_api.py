@@ -317,6 +317,26 @@ class WrappedTests(unittest.TestCase):
         self.assertEqual(payload["models"]["most_expensive_model"], {"model": "f", "cost_usd": 20})
         self.assertEqual(payload["value"]["avg_cost_per_session"], 20)
 
+    def test_value_distinguishes_unpriced_requests_from_genuinely_free_requests(self):
+        self.event("2026-01-02T00:00:00+00:00", model="missing-wrapped-test-model", input_tokens=10)
+        unavailable = self.wrapped()
+        for section in ("value", "summary"):
+            self.assertIs(unavailable[section]["cost_available"], False)
+            self.assertEqual(unavailable[section]["priced_requests"], 0)
+            self.assertEqual(unavailable[section]["unpriced_requests"], 1)
+            self.assertEqual(unavailable[section]["total_cost_usd"], 0.0)
+        self.assertEqual(unavailable["value"]["avg_cost_per_active_day"], 0.0)
+        self.assertEqual(unavailable["value"]["avg_cost_per_session"], 0.0)
+
+        self.event("2026-01-03T00:00:00+00:00", model="openrouter/free", input_tokens=10)
+        self.event("2026-01-04T00:00:00+00:00", model="recorded", provider="zcode", input_tokens=10, cost=0.0)
+        mixed = self.wrapped()
+        for section in ("value", "summary"):
+            self.assertIs(mixed[section]["cost_available"], True)
+            self.assertEqual(mixed[section]["priced_requests"], 2)
+            self.assertEqual(mixed[section]["unpriced_requests"], 1)
+            self.assertEqual(mixed[section]["total_cost_usd"], 0.0)
+
     def test_book_cache_write_premiums_reasoning_and_cost(self):
         self.pricing["models"]["a"] = {
             "input_cost_per_token": 0.01, "cache_read_input_token_cost": 0.002,
@@ -636,12 +656,12 @@ class WrappedTests(unittest.TestCase):
         usage_where = wrapped_usage._usage_where
         pricing = {**self.pricing, "catalog_version": 1}
 
-        def commit_between_reads(*args):
+        def commit_between_reads(*args, **kwargs):
             # Settings have been read, but the reader has not executed its event SELECT.
             with self.db.connect() as conn:
                 conn.execute("insert into disabled_models values ('disable-me', '2026-01-01')")
                 conn.execute("update app_settings set revision = revision + 1")
-            return usage_where(*args)
+            return usage_where(*args, **kwargs)
 
         with patch.object(wrapped_usage, "_usage_where", side_effect=commit_between_reads):
             in_flight = wrapped_usage.load_wrapped_usage(self.path, pricing=pricing)

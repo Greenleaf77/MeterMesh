@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.8.2 - 2026-12-09
+
+- Added **Exclude CLIProxy from All** (`exclude_cliproxy_from_all`, off by default) in Unibase schema v18 (`unibase.py`), Settings → General → Preferences, Usage, Requests, and Wrapped so users who route a local client through CLIProxy on the same machine can prevent double-counting in **All** while keeping the dedicated **CLIProxy** tab and **Data Health** intact; added a quiet conditional caveat below the **All** hero KPIs when CLIProxy is included alongside another active provider, and eliminated SQLite `TEMP B-TREE` sorting in `_activity_timestamps` when CLIProxy is excluded.
+- Fixed Python 3.10 compatibility for 9-digit nanosecond CLIProxy timestamps across Requests, Local Archives, and Host Snapshots via a shared `parse_iso_timestamp()` helper in `unibase.py` with strict UTC offset range validation (preserving the raw nanosecond `timestamp_utc` string).
+- Fixed Requests `24h` grouping bounds across midnight-skipping/folding DST transitions (`America/Havana`, `America/St_Johns`), added explicit UTC offset disambiguation in `formatRequestWindow` on offset-crossing windows, surfaced `host_coverage` and CLIProxy `failed` status in `/api/requests` and the Requests table, and replaced the hardcoded `"Recorded by OpenCode"` label with the event's actual provider (`"Recorded by ZCode"` for ZCode).
+- Improved cost reporting accuracy without changing Wrapped or PNG card layouts: Wrapped share cards now render `N/A` instead of `$0` in the existing `EST. API VALUE` slot when zero events are priced (with `priced_requests`/`unpriced_requests` metadata in `wrapped_usage.py`), and the remote-host **API estimate** caption accurately distinguishes `Historical rates`, `Remote saved estimates`, `Live catalog`, and `Bundled fallback`.
+- Switched `host_snapshots.APP_VERSION` to read from `package.json` (falling back to `unknown`) and copied `package.json` into the runtime stage of `Dockerfile` so exported host snapshots always record the live release version.
+- Updated `LOCAL_ARCHIVES.md`, `README.md`, Settings Reset copy, and `package.json` `engines.node` (`^20.19.0 || >=22.12.0`): corrected OpenCode cleanup order (quit OpenCode → import/Resync → create & verify archive → clean DB), replaced outdated `Full reindex` references with actual `Resync`/`Reset Unibase` staging rebuild and local-archive estimate retention semantics, separated offline snapshots from optional HTTP peer pull in `README.md`, and documented all live POST API routes.
+
 ## 2.8.1 - 2026-12-08
 
 - Optimized cold `/api/usage` aggregation queries in `dashboard_api.py` and `host_snapshots.py` with zero schema changes and bit-for-bit JSON parity (#27):

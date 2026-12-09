@@ -35,13 +35,19 @@ from typing import Iterator
 from unibase import (
     ClosingConnection,
     PROVIDERS,
+    parse_iso_timestamp,
     safe_display_label,
     sanitize_error,
     utc_now,
 )
 from usage_history import parse_historical_pricing_override
 
-APP_VERSION = "2.7.0"
+try:
+    APP_VERSION = json.loads(Path(__file__).with_name("package.json").read_text(encoding="utf-8"))["version"]
+    if not isinstance(APP_VERSION, str) or not APP_VERSION:
+        raise ValueError("Invalid package version")
+except (OSError, ValueError, KeyError, TypeError):
+    APP_VERSION = "unknown"
 SNAPSHOT_FORMAT_VERSION = 1
 SNAPSHOT_SUFFIX = ".mm.sqlite"
 MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024
@@ -601,17 +607,13 @@ def _parse_iso_timestamp(value: object, *, allow_none: bool = False) -> tuple[st
     match = ISO_TS_RE.match(text)
     if not match:
         raise SnapshotValidationError("Invalid ISO-8601 timestamp")
-    base, frac, tz_part = match.groups()
+    _, frac, _ = match.groups()
     if frac is not None and len(frac) > 9:
         raise SnapshotValidationError("Invalid fractional timestamp precision")
-    normalized_frac = f".{frac[:6].ljust(6, '0')}" if frac is not None else ""
-    normalized_tz = "+00:00" if tz_part == "Z" else (tz_part or "")
     try:
-        parsed = dt.datetime.fromisoformat(f"{base}{normalized_frac}{normalized_tz}")
+        parsed = parse_iso_timestamp(text)
     except ValueError as exc:
         raise SnapshotValidationError("Invalid ISO-8601 timestamp") from exc
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return text, parsed
 
 

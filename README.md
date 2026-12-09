@@ -14,7 +14,7 @@ MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, 
 - Provider-aware Data Health with index integrity, coverage, and source freshness.
 - Privacy-safe Requests with numbered pagination and grouping from 1 minute to 24 hours.
 - Save individual dashboard cards or Wrapped slides as PNG, or download the current dashboard view or full Wrapped story as a ZIP of PNGs or a PDF.
-- Settings for source and model filtering, non-working weekdays, All-scope aggregation, reset, and Full reindex.
+- Settings for source and model filtering, non-working weekdays, All-scope aggregation, Resync, and Reset Unibase.
 - Retained provenance: disabling one duplicate backup does not remove an event still supported by another source.
 - Recorded OpenCode costs remain distinct from pricing estimates and unavailable costs.
 
@@ -36,7 +36,9 @@ MeterMesh never resets or migrates `~/.codex/state_5.sqlite` or OpenCode's `open
 
 Turn the preference off to recalculate local estimates from the current catalog. Turn it back on to reuse the saved estimates. The backend environment variable `METERMESH_FREEZE_ESTIMATES` overrides the preference when set to `1` (on) or `0` (off), including in Docker.
 
-Reset Unibase clears the saved estimates and tariffs. Full reindex also clears them in the staging database and can estimate again using the available rates. When Historical API rates is enabled on the exporting host, host snapshots v1 carry the saved amount as an estimated cost, which viewers honor even if their local preference is off. The tariff evidence stays in the originating Unibase.
+**Reset Unibase** clears saved estimates and tariffs when no local archives are enabled. If Historical API rates is enabled, the rebuild can freeze eligible estimates again using available rates. While at least one local archive is enabled, Reset retains saved estimates and tariffs, including estimates frozen after archiving, and reapplies enabled archives' frozen costs and tariffs to matching events.
+
+When Historical API rates is enabled on the exporting host, host snapshots v1 carry the saved amount as an estimated cost, which viewers honor even if their local preference is off. The tariff evidence stays in the originating Unibase.
 
 Raw provider logs remain the source of truth for live sources. When an import reconciles a deleted live log, its requests disappear from the dashboard even if they have saved estimates.
 
@@ -141,7 +143,9 @@ are skipped; a missing previously indexed source remains an error.
 
 MeterMesh infers proxy activity sessions from request timing: a gap of more than 10 minutes starts a new session. Historical API rates treat models ending in `:free` and `openrouter/free` as free. In current catalog mode, an explicit rate can override the free-model default.
 
-If a locally indexed Codex or Claude Code client routes requests through CLIProxy and both sources are enabled, **All** counts the local and proxy records separately. Use the individual provider scopes to view either side.
+If a locally indexed Codex, Claude Code, OpenCode, or ZCode client routes requests through CLIProxy, **All** counts the local and proxy records separately by default. Enable **Exclude CLIProxy from All** in **Settings → General → Preferences** to keep CLIProxy out of **All** totals, Requests, and Wrapped. The dedicated **CLIProxy** tab and Data Health remain available.
+
+CLIProxy imports records with non-zero token usage and preserves the `failed` status. Attempts with zero tokens are skipped.
 
 ## Privacy
 
@@ -155,7 +159,7 @@ Requests and Settings APIs omit raw provider IDs and absolute source paths. Sour
 
 ## Run
 
-Requirements: Node.js 20+ and Python 3.10+.
+Requires Node.js `^20.19.0 || >=22.12.0` and Python 3.10+.
 
 Reading compressed Codex histories (`.jsonl.zst`) also requires the `zstd` command
 on `PATH` (for example, `brew install zstd` on macOS or `apt install zstd` on
@@ -312,7 +316,7 @@ docker compose build                               # rebuild image
 docker compose up -d                               # recreate container
 ```
 
-Unibase and the source bind mounts survive the rebuild. MeterMesh migrates existing Unibase indexes to schema v15 automatically. Use **Full reindex** in Settings if you need to rebuild the index from its sources.
+Unibase and the source bind mounts survive the rebuild. MeterMesh migrates existing Unibase indexes automatically. Use **Reset** in Settings if you need a clean rebuild of the index.
 
 - Run `docker compose build --pull` periodically to refresh the pinned base images against security patches, independent of MeterMesh releases.
 
@@ -329,8 +333,9 @@ It uses its own compose project name and tears itself down afterwards, so it wil
 ## Settings And Maintenance
 
 - **Apply** persists source, model, non-working weekday, and All-scope aggregation preferences with optimistic revision checking.
-- **Reset Unibase** requires `RESET UNIBASE`, preserves settings and source registry, and blocks automatic indexing until Full reindex.
-- **Full reindex** builds a staging Unibase from live sources and enabled backups, runs invariants and `PRAGMA integrity_check`, then atomically swaps the database.
+- **Exclude CLIProxy from All** applies immediately to Usage, Requests, and Wrapped without Resync or Reset.
+- **Resync** reloads enabled sources and local archives and deduplicates usage without clearing the existing index.
+- **Reset Unibase** requires `RESET UNIBASE` and preserves settings and the source registry. It rebuilds usage in a staging database by restoring enabled local archives and fully scanning enabled sources. After `PRAGMA integrity_check` passes, SQLite's `backup()` atomically replaces the live index. If the rebuild fails before the swap, the previous index stays intact. A successful rebuild with nothing to import finishes in `ready` with 0 events.
 - Usage, Requests, and Data Health continue reading the previous committed database while staging is built.
 
 ## Local Archive Snapshots
@@ -345,7 +350,7 @@ See **[LOCAL_ARCHIVES.md](LOCAL_ARCHIVES.md)** for the full step-by-step workflo
 
 ## Multi-Host Snapshots
 
-MeterMesh can combine usage across multiple machines without modifying the local Unibase schema or adding SSH/peer networking to the dashboard process.
+Offline inbox snapshots let MeterMesh combine usage across multiple machines without network access from the dashboard process. When `peers.json` is configured, the dashboard can also run an opt-in background peer pull scheduler over HTTPS or explicitly allowed loopback HTTP.
 
 Each machine indexes its own providers locally and exports a standalone, read-only SQLite snapshot (`*.mm.sqlite`) containing only `host_meta` and committed `active_events` (no prompts, credentials, or raw file paths):
 
@@ -433,6 +438,9 @@ GET  /api/requests
 GET  /api/wrapped
 GET  /api/settings
 POST /api/settings
+POST /api/sources/refresh
+POST /api/pricing/refresh
+POST /api/pricing/historical/sync
 GET  /api/archives
 POST /api/archives/create
 POST /api/archives/verify

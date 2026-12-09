@@ -248,6 +248,45 @@ test("dashboard renders one named PNG control per card, including the active cha
   assertCard(tables.innerHTML, "data-health", "Data Health");
 });
 
+test("the All overlap note appears once below the two hero export cards only when both sides have events", () => {
+  const { app, context } = dashboardHarness();
+  const mixed = { claude: { events: 3 }, cliproxy: { events: 2 } };
+  const note = "If your client routes requests through CLIProxy, All counts both records. Select a provider to view one side.";
+  for (const scenario of [
+    { name: "All with both providers", provider: "all", breakdown: mixed, expected: [note] },
+    { name: "All without CLIProxy events", provider: "all", breakdown: { ...mixed, cliproxy: { events: 0 } }, expected: [] },
+    { name: "All with only CLIProxy events", provider: "all", breakdown: { ...mixed, claude: { events: 0 } }, expected: [] },
+    { name: "All without a breakdown", provider: "all", breakdown: undefined, expected: [] },
+    { name: "All with a null provider entry", provider: "all", breakdown: { cliproxy: { events: 2 }, codex: null }, expected: [] },
+    { name: "Claude scope", provider: "claude", breakdown: mixed, expected: [] },
+    { name: "CLIProxy scope", provider: "cliproxy", breakdown: mixed, expected: [] }
+  ]) {
+    context.data = { ...dashboardData, provider: scenario.provider, provider_breakdown: scenario.breakdown };
+    vm.runInContext("render(data)", context);
+    const notes = [...app.innerHTML.matchAll(/<p class="metric-note metric-overlap-note">([^<]+)<\/p>/g)];
+    assert.deepEqual(notes.map(([, copy]) => copy), scenario.expected, scenario.name);
+    if (notes.length) {
+      const apiEstimate = app.innerHTML.indexOf('data-export-card="api-estimate"');
+      assert.ok(apiEstimate >= 0);
+      assert.ok(notes[0].index > app.innerHTML.indexOf("</article>", apiEstimate));
+      assert.ok(notes[0].index < app.innerHTML.indexOf('data-export-card="token-usage"'));
+    } else {
+      assert.equal(app.innerHTML.includes("metric-overlap-note"), false, scenario.name);
+    }
+  }
+});
+
+test("the API estimate uses the effective pricing note from the backend", () => {
+  const { app, context } = dashboardHarness();
+  context.data = {
+    ...dashboardData,
+    pricing: { source: "fixture", historical_pricing: { enabled: true }, note: "Remote saved estimates" },
+  };
+  vm.runInContext("render(data)", context);
+  assert.match(app.innerHTML, /data-export-card="api-estimate"[\s\S]*?Remote saved estimates/);
+  assert.doesNotMatch(app.innerHTML, /Historical rates · fixture/);
+});
+
 test("dashboard Export closes on Escape and outside clicks with the expected focus behavior", () => {
   const { app, browser, context, dispatch, elements } = dashboardHarness();
   context.data = dashboardData;

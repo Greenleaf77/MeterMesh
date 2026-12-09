@@ -14,6 +14,24 @@ test("Unibase operation progress wraps within the settings section", () => {
   assert.match(styles, /\.operation-progress code\s*\{[^}]*overflow-wrap:\s*anywhere/s);
 });
 
+test("Reset describes the usage rebuild and conditional retention of estimates and tariffs", () => {
+  const renderer = source.slice(source.indexOf("function renderSourceGroup("), source.indexOf("async function openSettings("));
+  const html = vm.runInNewContext(`${renderer}renderSettingsDialog()`, {
+    providerOptions, settingsOpen: true, settingsActiveTab: "general",
+    settingsData: { sources: {}, unibase: { counts: {} } },
+    settingsDraft: { sources: [], non_working_weekdays: [] },
+    settingsLoading: false, settingsError: null, settingsApplyPending: false, settingsApplied: false,
+    historicalRatesSyncPending: false, settingsIsDirty: () => false,
+    resetConfirmOpen: true, resetConfirmation: "", weekdayOptions: [], escapeHtml: String, full: String
+  });
+  const maintenance = html.match(/id="reset-unibase"[^>]*>Reset<\/button><small>([^<]+)<\/small>/)?.[1];
+  const confirmation = html.match(/id="reset-confirm-title">Reset Unibase\?<\/h2>\s*<p>([^<]+)<\/p>/)?.[1];
+  assert.deepEqual([maintenance, confirmation], [
+    "Replace usage data with a clean rebuild from enabled sources.",
+    "Rebuilds usage from enabled sources. Provider files are untouched. When a local archive is enabled, saved historical estimates and tariffs are retained."
+  ]);
+});
+
 test("operation polling preserves stable Settings controls and respects closure", () => {
   assert.match(source, /id="settings-close"/);
   assert.match(source, /id="settings-cancel"/);
@@ -50,6 +68,28 @@ test("General exposes All-provider model merging", () => {
   assert.match(source, /Merge matching models in "All" mode/);
   assert.match(source, /Combines the same model name across Codex, Claude, OpenCode, Antigravity, ZCode, and CLIProxy/);
   assert.match(source, /merge_models_across_providers/);
+});
+
+test("Exclude CLIProxy from All is opt-in and passes through the Settings draft", () => {
+  const renderer = source.slice(source.indexOf("function settingsIsDirty("), source.indexOf("async function openSettings("));
+  const context = vm.createContext({
+    providerOptions, settingsOpen: true, settingsActiveTab: "general",
+    settingsData: { sources: {}, models: {}, non_working_weekdays: [], unibase: { counts: {} } },
+    settingsLoading: false, settingsError: null, settingsApplyPending: false, settingsApplied: false,
+    historicalRatesSyncPending: false, resetConfirmOpen: false, weekdayOptions: [], escapeHtml: String, full: String
+  });
+  vm.runInContext(`${renderer}let settingsDraft = settingsDraftFromData(settingsData);`, context);
+  const html = () => vm.runInContext("renderSettingsDialog()", context);
+  assert.match(html(), /settings-merge-models[\s\S]*?id="settings-exclude-cliproxy" type="checkbox"\s*>/);
+  assert.match(html(), /Exclude CLIProxy from All/);
+  assert.equal(vm.runInContext("settingsIsDirty()", context), false);
+  const binding = source.match(/settingsDialog\.querySelector\("#settings-exclude-cliproxy"\)\?\.addEventListener\("change", (\(event\) => \{[\s\S]*?\})\);/)?.[1];
+  assert.ok(binding);
+  context.syncDirtyControls = () => {};
+  vm.runInContext(`(${binding})({ target: { checked: true } })`, context);
+  assert.match(html(), /id="settings-exclude-cliproxy" type="checkbox" checked/);
+  assert.equal(vm.runInContext("settingsIsDirty()", context), true);
+  assert.match(source, /JSON\.stringify\(\{ revision: settingsData\.revision, \.\.\.settingsDraft \}\)/);
 });
 
 test("General exposes configurable non-working weekdays", () => {

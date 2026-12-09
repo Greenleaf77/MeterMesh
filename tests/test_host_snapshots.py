@@ -65,9 +65,10 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         cache_write_1h_tokens: int = 0,
         cost_usd: float | None = None,
         cost_kind: str = "unavailable",
+        failed: bool = False,
     ) -> None:
         source_id = self._register_live(db, provider)
-        parsed = dt.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        parsed = unibase.parse_iso_timestamp(timestamp)
         db.add_event(source_id, None, {
             "provider": provider,
             "event_key": event_key,
@@ -86,6 +87,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             "reasoning_tokens": 0,
             "cost_usd": cost_usd,
             "cost_kind": cost_kind,
+            "failed": failed,
         }, 1)
 
     def test_v1_snapshot_estimates_are_used_with_freezing_disabled(self):
@@ -130,10 +132,60 @@ class HostSnapshotsFederationTests(unittest.TestCase):
         self.assertAlmostEqual(usage["cost"]["estimated"], 6.3)
         self.assertEqual(usage["cost"]["recorded"], 0)
         self.assertEqual(usage["pricing"]["missing_models"], [])
+        self.assertEqual(usage["pricing"]["note"], "Remote saved estimates · Live catalog · LiteLLM cached")
+        self.assertIs(usage["pricing"]["remote_saved_estimates"], True)
+        self.assertIs(usage["pricing"]["live_repricing"], True)
         self.assertAlmostEqual(wrapped["value"]["total_cost_usd"], 6.3)
         self.assertEqual({(row["cost"], row["cost_kind"]) for row in requests["items"]}, {
             (4.25, "estimated"), (0.75, "estimated"),
         })
+
+    def test_version_matches_package_manifest_and_container_copies_it(self):
+        repo = Path(host_snapshots.__file__).parent
+        package = json.loads((repo / "package.json").read_text())
+        self.assertEqual(host_snapshots.APP_VERSION, package["version"])
+        runtime = (repo / "Dockerfile").read_text().split("AS runtime", 1)[1]
+        self.assertIn("COPY package.json ./", runtime)
+
+    def test_remote_pricing_note_reflects_cost_sources_with_local_history_enabled(self):
+        timestamp = "2026-07-16T12:00:00Z"
+        self._add_event(self.local_db, "codex", "local", "session", timestamp, cost_usd=1, cost_kind="estimated")
+        self._add_event(self.remote_db, "claude", "saved", "session", timestamp, cost_usd=0, cost_kind="estimated")
+        self._add_event(self.remote_db, "codex", "catalog", "session", timestamp)
+        self.local_db.rebuild_active_events()
+        self.remote_db.rebuild_active_events()
+        snapshot = self.local_db_path.parent / "inbox" / "peer.mm.sqlite"
+        with patch.dict(os.environ, {"METERMESH_FREEZE_ESTIMATES": "1"}):
+            host_snapshots.export_host_snapshot(self.remote_db_path, snapshot, host_id="peer-pricing")
+            host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
+            for host, provider, expected in (
+                ("local", "all", "Historical rates · LiteLLM cached"),
+                ("peer-pricing", "claude", "Remote saved estimates"),
+                ("peer-pricing", "codex", "Live catalog · LiteLLM cached"),
+                ("peer-pricing", "all", "Remote saved estimates · Live catalog · LiteLLM cached"),
+                ("all", "all", "Historical rates · Remote saved estimates · Live catalog · LiteLLM cached"),
+            ):
+                with self.subTest(host=host, provider=provider):
+                    result = dashboard_api.load_unibase_usage(
+                        self.local_db_path, host=host, provider=provider, pricing=self.pricing,
+                        local_host_id="local-box",
+                    )["pricing"]
+                    self.assertTrue(result["historical_pricing"]["enabled"])
+                    self.assertEqual(result["note"], expected)
+
+            bundled_only_pricing = {
+                **self.pricing,
+                "source": "LiteLLM cached",
+                "models": {},
+                "fallback": dashboard_api.FALLBACK_PRICING,
+            }
+            bundled_result = dashboard_api.load_unibase_usage(
+                self.local_db_path, host="peer-pricing", provider="codex", pricing=bundled_only_pricing,
+                local_host_id="local-box",
+            )["pricing"]
+            self.assertEqual(bundled_result["note"], "Bundled fallback")
+            self.assertIs(bundled_result["live_repricing"], False)
+            self.assertIs(bundled_result["bundled_repricing"], True)
 
     def test_sender_disabling_historical_pricing_omits_frozen_estimates_from_export(self):
         day = "2026-07-16T12:00:00Z"
@@ -487,7 +539,7 @@ class HostSnapshotsFederationTests(unittest.TestCase):
     def test_attach_cap_enforced_with_warning(self):
         self._add_event(self.local_db, "codex", "l1", "s1", "2026-07-16T12:00:00Z")
         self.local_db.rebuild_active_events()
-        self._add_event(self.remote_db, "codex", "r1", "s1", "2026-07-16T12:00:00Z")
+        self._add_event(self.remote_db, "cliproxy", "r1", "s1", "2026-07-16T12:00:00Z", failed=True)
         self.remote_db.rebuild_active_events()
         inbox = self.local_db_path.parent / "inbox"
         for i in range(3):
@@ -501,6 +553,38 @@ class HostSnapshotsFederationTests(unittest.TestCase):
             self.assertEqual(len(ctx.attached_remotes), 2)
             self.assertEqual(ctx.remote_coverage, {"attached": 2, "total": 3, "omitted": 1, "partial": True})
             self.assertTrue(any(i["kind"] == "attach_limit_reached" for i in ctx.remote_issues))
+        with patch.object(
+            dashboard_api, "open_federated_connection",
+            side_effect=lambda *args, **kwargs: host_snapshots.open_federated_connection(*args, **kwargs, max_attached=2),
+        ), patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+            payload = dashboard_api.load_requests(self.local_db_path, host="all", local_host_id="local-box")
+        self.assertEqual(payload["host_coverage"], {"attached": 2, "total": 3, "omitted": 1, "partial": True})
+        self.assertEqual([item["failed"] for item in payload["items"] if item["provider"] == "cliproxy"], [True, True])
+
+    def test_proxy_filter_applies_to_remote_events_and_defaults_off_on_v17(self):
+        self._add_event(self.remote_db, "cliproxy", "r1", "s1", "2026-07-16T12:00:00Z")
+        self.remote_db.rebuild_active_events()
+        snapshot = self.local_db_path.parent / "inbox" / "peer.mm.sqlite"
+        host_snapshots.export_host_snapshot(self.remote_db_path, snapshot, host_id="peer-proxy")
+        host_snapshots.sync_inbox_snapshots(self.local_db_path, local_host_id="local-box")
+        with self.local_db.connect() as conn:
+            conn.execute("alter table app_settings drop column exclude_cliproxy_from_all")
+            conn.execute("pragma user_version = 17")
+
+        def counts(provider="all"):
+            kwargs = {"host": "peer-proxy", "local_host_id": "local-box", "provider": provider}
+            with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
+                usage = dashboard_api.load_unibase_usage(self.local_db_path, **kwargs)
+                requests = dashboard_api.load_requests(self.local_db_path, **kwargs)
+            wrapped = wrapped_usage.load_wrapped_usage(self.local_db_path, year=2026, pricing=self.pricing, **kwargs)
+            return (usage["provider_breakdown"]["cliproxy"]["events"], requests["total_top_level_rows"],
+                    wrapped["summary"]["total_requests"])
+
+        self.assertEqual(counts(), (1, 1, 1))
+        with unibase.Unibase(self.local_db_path).connect() as conn:
+            conn.execute("update app_settings set exclude_cliproxy_from_all = 1")
+        self.assertEqual(counts(), (0, 0, 0))
+        self.assertEqual(counts(provider="cliproxy"), (1, 1, 1))
 
     def test_http_endpoints_and_cache_invalidation_with_forget_route(self):
         from http.server import ThreadingHTTPServer
