@@ -6,17 +6,21 @@ import datetime as dt
 import contextlib
 import hashlib
 import json
+import os
 import re
 import subprocess
 from collections.abc import Iterable
+from dataclasses import dataclass
 from itertools import chain, islice
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
 
 
 KEY_SCHEMA_VERSION = 1
-PARSER_VERSION = 4
+# Windows v4 could checkpoint both aliases and miss the state model.
+PARSER_VERSION = 5 if os.name == "nt" else 4
+PENDING_STATE_MODEL = "pending-state-model"
 METADATA_LINES = 80
 DEDUP_USAGE_FIELDS = (
     "input_tokens",
@@ -33,6 +37,18 @@ def logical_rollout_path(path: Path) -> Path:
     return path.with_suffix("") if path.name.endswith(".jsonl.zst") else path
 
 
+def _path_key(path: PurePath) -> PurePath:
+    """Compare resolved Windows aliases without changing paths used for I/O."""
+    if isinstance(path, PureWindowsPath) and path.is_absolute():
+        drive = path.drive
+        if drive.startswith("\\\\?\\"):
+            if re.fullmatch(r"[A-Za-z]:", drive[4:]):
+                return PureWindowsPath(str(path)[4:])
+            if drive[4:8].upper() == "UNC\\":
+                return PureWindowsPath("\\\\" + str(path)[8:])
+    return path
+
+
 def available_rollout_path(path: Path) -> Path:
     logical = logical_rollout_path(path)
     return logical if logical.is_file() else Path(str(logical) + ".zst")
@@ -44,14 +60,15 @@ def open_rollout_text(path: Path, *, validate: bool = True):
         with path.open(encoding="utf-8", errors="replace") as handle:
             yield handle
         return
-    try:
-        process = subprocess.Popen(
-            ["zstd", "-d", "-c", "-q", "--", str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
-        )
-    except FileNotFoundError as exc:
-        raise RuntimeError("Reading compressed Codex rollouts requires the zstd command; install Zstandard") from exc
+    with path.open("rb") as compressed:
+        try:
+            process = subprocess.Popen(
+                ["zstd", "-d", "-c", "-q"], stdin=compressed,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, encoding="utf-8", errors="replace",
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError("Reading compressed Codex rollouts requires the zstd command; install Zstandard") from exc
     try:
         with process.stdout as handle:
             yield handle
@@ -220,7 +237,7 @@ def _rollout_metadata_from_lines(path: Path, content_hash: str, lines: Iterable[
     return stable_id("codex", "stream", session_id), str(model or "(unknown)")
 
 
-def _validated_state_rollout(value: object) -> tuple[Path, Path, str] | None:
+def _validated_state_rollout(value: object) -> tuple[Path, Path] | None:
     if not isinstance(value, str) or not value:
         return None
     path = Path(value)
@@ -235,13 +252,36 @@ def _validated_state_rollout(value: object) -> tuple[Path, Path, str] | None:
     try:
         sessions_root = Path(*path.parts[: session_indexes[-1] + 1]).resolve()
         resolved = path.resolve()
-        relative = resolved.relative_to(sessions_root).as_posix()
+        if not ROLLOUT_FILENAME.fullmatch(resolved.name):
+            return None
+        _path_key(resolved).relative_to(_path_key(sessions_root))
     except (OSError, RuntimeError, ValueError):
         return None
-    return resolved, sessions_root, relative
+    return resolved, sessions_root
 
 
-def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
+@dataclass(frozen=True)
+class _StateRollout:
+    path: Path
+    sessions_root: Path
+    model: str
+
+    def external_key(self) -> str:
+        root = _path_key(self.sessions_root)
+        relative = _path_key(self.path).relative_to(root).as_posix()
+        root_key = stable_id("codex", "rollout-root", str(root))
+        file_key = stable_id("codex", "source-file", relative)
+        return f"external:{root_key}:{file_key}"
+
+    def confined(self, physical: Path) -> bool:
+        # A compressed sibling may itself be a link outside the validated root.
+        try:
+            return _path_key(physical.resolve()).is_relative_to(_path_key(self.sessions_root))
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+
+def _state_rollouts(state_path: Path) -> tuple[dict[PurePath, _StateRollout], bool]:
     if not state_path.is_file():
         return {}, False
     try:
@@ -256,21 +296,29 @@ def _state_rollouts(state_path: Path) -> tuple[dict[Path, str], bool]:
     except Exception:
         return {}, False
 
-    rollouts: dict[Path, str] = {}
+    rollouts: dict[PurePath, _StateRollout] = {}
     complete = True
     for row in rows:
         validated = _validated_state_rollout(row["rollout_path"])
         if validated is None:
             complete = False
             continue
-        path, _, _ = validated
+        path, sessions_root = validated
         path = logical_rollout_path(path)
-        rollouts[path] = str(row["model"] or "(unknown)")
+        key = _path_key(path)
+        # Keep an extended spelling when both are present, even beyond MAX_PATH.
+        previous = rollouts.get(key)
+        if previous and previous.path != key:
+            path, sessions_root = previous.path, previous.sessions_root
+        model = str(row["model"] or "(unknown)")
+        if previous and model == "(unknown)":
+            model = previous.model
+        rollouts[key] = _StateRollout(path, sessions_root, model)
     return rollouts, complete
 
 
 def rollout_id_hash(path: Path) -> str:
-    identity = str(logical_rollout_path(path.resolve()))
+    identity = str(_path_key(logical_rollout_path(path.resolve())))
     return hashlib.sha256(f"codex:rollout:{identity}".encode()).hexdigest()
 
 
@@ -313,13 +361,13 @@ def import_codex_source(
     state_rollouts, state_inventory_complete = _state_rollouts(
         state_path or root / "state_5.sqlite"
     )
-    backup_models = {path.name: model for path, model in state_rollouts.items()} if not is_live else {}
+    backup_models = {key.name: entry.model for key, entry in state_rollouts.items()} if not is_live else {}
 
     inventory: list[tuple[Path, str]] = []
     default_paths = set()
     for path in default_files:
         resolved = logical_rollout_path(path.resolve())
-        default_paths.add(resolved)
+        default_paths.add(_path_key(resolved))
         relative = logical_rollout_path(path).relative_to(root).as_posix()
         inventory.append((path, f'file:{stable_id("codex", "source-file", relative)}'))
     retired_rollouts: dict[str, set[str]] = {}
@@ -342,23 +390,17 @@ def import_codex_source(
     for path in (sorted(state_rollouts) if is_live else []):
         if path in default_paths:
             continue
-        validated = _validated_state_rollout(str(path))
-        if validated is None:
-            state_inventory_complete = False
-            continue
-        resolved, sessions_root, relative = validated
-        root_key = stable_id("codex", "rollout-root", str(sessions_root))
-        file_key = stable_id("codex", "source-file", relative)
-        external_key = f"external:{root_key}:{file_key}"
+        entry = state_rollouts[path]
+        resolved = entry.path
         physical = available_rollout_path(resolved)
         if not physical.is_file():
             if physical.exists() or physical.is_symlink() or not retired_rollouts.get(rollout_id_hash(resolved)):
                 state_inventory_complete = False
             continue
-        if _validated_state_rollout(str(physical)) is None:
+        if not entry.confined(physical):
             state_inventory_complete = False
             continue
-        inventory.append((physical, external_key))
+        inventory.append((physical, entry.external_key()))
 
     if require_state_inventory and not state_inventory_complete:
         raise RuntimeError("Codex state inventory is unavailable or incomplete")
@@ -385,10 +427,19 @@ def import_codex_source(
             rhash = rollout_id_hash(logical) if is_live and retired_watch else ""
             watch_digests = retired_watch.get(rhash) if rhash else None
             content_hash: str | None = None
+            entry = state_rollouts.get(_path_key(logical))
+            missing_model = is_live and parser_version == 5 and (not entry or entry.model == "(unknown)")
+            previous_version = previous["parser_version"] if previous else None
+            # Keep unchanged v4 data until state can supply its fallback. New
+            # or changed files still import now and retry once a model appears.
+            defer_upgrade = missing_model and not state_inventory_complete and previous_version == 4
+            retry_model = previous and previous["change_cursor"] == PENDING_STATE_MODEL and not missing_model
+            reusable = (
+                previous and not force_full_scan and not retry_model
+                and (previous_version == parser_version or defer_upgrade)
+            )
             if (
-                previous
-                and not force_full_scan
-                and int(previous.get("parser_version") or 0) == parser_version
+                reusable
                 and int(previous["size"]) == stat.st_size
                 and int(previous["mtime_ns"]) == stat.st_mtime_ns
             ):
@@ -404,9 +455,7 @@ def import_codex_source(
             if watch_digests is not None and content_hash not in watch_digests:
                 revoked_retired_rollouts[rhash] = content_hash
             unchanged = bool(
-                previous
-                and not force_full_scan
-                and int(previous.get("parser_version") or 0) == parser_version
+                reusable
                 and previous.get("content_hash") == content_hash
                 and int(previous["size"]) == stat.st_size
             )
@@ -414,7 +463,7 @@ def import_codex_source(
                 unibase.upsert_source_file(
                     source_id, file_key, "codex_rollout", size=stat.st_size, mtime_ns=stat.st_mtime_ns,
                     complete_offset=stat.st_size, content_hash=content_hash, scan_generation=scan_generation,
-                    parser_version=parser_version,
+                    parser_version=previous_version, change_cursor=previous["change_cursor"],
                 )
                 continue
             unibase.register_content_blob(content_hash, stat.st_size, "codex", parser_version)
@@ -423,7 +472,7 @@ def import_codex_source(
                 scan_generation=scan_generation, parser_version=parser_version,
             )
             parsed_events, diagnostics = read_rollout_events(
-                path, content_hash, state_rollouts.get(logical, backup_models.get(logical.name)),
+                path, content_hash, entry.model if entry else backup_models.get(logical.name),
             )
             processed_lines += int(diagnostics["processed_lines"])
             malformed_lines += int(diagnostics["malformed_lines"])
@@ -446,7 +495,7 @@ def import_codex_source(
             unibase.upsert_source_file(
                 source_id, file_key, "codex_rollout", size=stat.st_size, mtime_ns=stat.st_mtime_ns,
                 complete_offset=stat.st_size, content_hash=content_hash, scan_generation=scan_generation,
-                parser_version=parser_version,
+                parser_version=parser_version, change_cursor=PENDING_STATE_MODEL if missing_model else None,
             )
             parsed_files += 1
         if revoked_retired_rollouts:

@@ -1,3 +1,5 @@
+import hashlib
+import os
 import json
 import shutil
 import sqlite3
@@ -5,10 +7,11 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import codex_usage
 import dashboard_api
+import local_archives
 import unibase
 
 
@@ -164,6 +167,149 @@ class CodexUsageAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "decompress"):
             dashboard_api.import_registered_source(self.unibase, self.unibase.sources("codex")[0])
         self.assertEqual(self.unibase.active_event_rows("codex"), original)
+
+    def test_missing_compressed_file_is_not_a_missing_zstd_command(self):
+        with patch.object(codex_usage.subprocess, "Popen") as launch:
+            with self.assertRaises(FileNotFoundError):
+                with codex_usage.open_rollout_text(self.root / "rollout-gone.jsonl.zst"):
+                    self.fail("missing file opened")
+            launch.assert_not_called()
+
+    def test_zstd_reads_binary_stdin_without_filename(self):
+        path = self.root / "rollout-test.jsonl.zst"
+        path.write_bytes(b"compressed")
+        with patch.object(codex_usage.subprocess, "Popen") as launch:
+            launch.return_value.wait.return_value = 0
+            with codex_usage.open_rollout_text(path):
+                args, kwargs = launch.call_args
+                self.assertEqual(args[0], ["zstd", "-d", "-c", "-q"])
+                self.assertEqual(kwargs["stdin"].name, str(path))
+                self.assertEqual(kwargs["stdin"].mode, "rb")
+            self.assertTrue(kwargs["stdin"].closed)
+
+    def test_windows_alias_keys_and_ordinary_hashes(self):
+        for ordinary, extended in [
+            (r"C:\home", r"\\?\C:\home"),
+            (r"\\server\share\home", r"\\?\UNC\server\share\home"),
+        ]:
+            with self.subTest(root=ordinary):
+                root = PureWindowsPath(ordinary) / "sessions"
+                alias = PureWindowsPath(extended) / "sessions"
+                path = root / "rollout-a.jsonl"
+                other = alias / path.name
+                self.assertEqual(codex_usage._path_key(other), path)
+                expected = hashlib.sha256(f"codex:rollout:{path}".encode()).hexdigest()
+                with patch.object(Path, "resolve", return_value=other.with_suffix(".jsonl.zst")):
+                    self.assertEqual(codex_usage.rollout_id_hash(self.root), expected)
+                key = codex_usage._StateRollout(other, alias, "model").external_key()
+                self.assertEqual(key, codex_usage._StateRollout(path, root, "model").external_key())
+                for distinct in (root.parent / "archived_sessions", root.parent / "work" / "sessions"):
+                    self.assertNotEqual(key, codex_usage._StateRollout(distinct / path.name, distinct, "model").external_key())
+        device = PureWindowsPath(r"\\?\Volume{abcd}\sessions\rollout-a.jsonl")
+        self.assertEqual(codex_usage._path_key(device), device)
+
+    def test_v4_upgrade_repairs_fallback_and_reconciles_stale_alias(self):
+        path = self.codex_root / "sessions" / "rollout-a.jsonl"
+        write_rows(path, [session_meta("a", None), token("2026-07-16T12:00:00Z", usage(7))])
+        with patch.object(codex_usage, "PARSER_VERSION", 4):
+            self.import_source()
+        self.unibase.upsert_source_file("codex-live", "external:old:alias", "codex_rollout",
+                                        size=1, mtime_ns=1, parser_version=4)
+        state_path = "\\\\?\\" + str(path) if os.name == "nt" else str(path)
+        write_state(self.codex_root / "state_5.sqlite", [("a", state_path, "gpt-state")])
+        self.assertEqual(codex_usage.PARSER_VERSION, 5 if os.name == "nt" else 4)
+        with patch.object(codex_usage, "PARSER_VERSION", 5):
+            result = self.import_source()
+            self.assertEqual((result["files"], result["scanned_files"]), (1, 1))
+            self.assertEqual(self.unibase.active_event_rows("codex")[0]["model"], "gpt-state")
+            self.assertEqual(len(self.unibase.source_file_keys("codex-live")), 1)
+            self.assertEqual(self.import_source()["scanned_files"], 0)
+
+    def test_aliases_keep_known_state_model_in_either_order(self):
+        path = PureWindowsPath(r"C:\home\sessions\rollout-a.jsonl")
+        alias = PureWindowsPath(r"\\?\C:\home\sessions\rollout-a.jsonl")
+        for index, missing in enumerate((None, "", "(unknown)")):
+            for reverse in (False, True):
+                state = self.root / f"state-{index}-{reverse}.sqlite"
+                rows = [("a", str(alias), "gpt-known"), ("b", str(path), missing)]
+                write_state(state, rows[::-1] if reverse else rows)
+                with patch.object(codex_usage, "_validated_state_rollout",
+                                  side_effect=lambda value: (PureWindowsPath(value), PureWindowsPath(value).parent)):
+                    entries, complete = codex_usage._state_rollouts(state)
+                self.assertTrue(complete)
+                self.assertEqual(list(entries), [path])
+                self.assertEqual(entries[path].model, "gpt-known")
+                self.assertEqual(entries[path].path, alias)
+
+    def test_v5_retries_missing_state_for_unchanged_changed_and_new_files(self):
+        state = self.codex_root / "state_5.sqlite"
+        paths = [self.codex_root / "sessions" / f"rollout-{n}.jsonl" for n in range(3)]
+        for n, path in enumerate(paths[:2]):
+            write_rows(path, [token("2026-07-16T12:00:00Z", usage(n + 1))])
+        write_state(state, [("a", str(paths[0]), "gpt-original")])
+        with patch.object(codex_usage, "PARSER_VERSION", 4):
+            self.import_source()
+        state.rename(state.with_suffix(".offline"))
+        write_rows(paths[1], [token("2026-07-16T12:00:00Z", usage(22))])
+        write_rows(paths[2], [token("2026-07-16T12:00:00Z", usage(3))])
+
+        def models():
+            return {r["input_tokens"]: r["model"] for r in self.unibase.active_event_rows("codex")}
+
+        with patch.object(codex_usage, "PARSER_VERSION", 5):
+            self.assertEqual(self.import_source()["scanned_files"], 2)
+            self.assertEqual(models(), {1: "gpt-original", 22: "(unknown)", 3: "(unknown)"})
+            with patch.object(codex_usage, "_file_hash", side_effect=AssertionError):
+                self.assertEqual(self.import_source()["scanned_files"], 0)
+            # A missing unrelated rollout must not block recovery for valid entries.
+            missing = self.root / "work" / "sessions" / "rollout-missing.jsonl"
+            write_state(state, [(str(n), str(path), f"gpt-{n}") for n, path in enumerate([*paths, missing])])
+            self.assertEqual(self.import_source()["scanned_files"], 3)
+            self.assertEqual(models(), {1: "gpt-0", 22: "gpt-1", 3: "gpt-2"})
+            with patch.object(codex_usage, "_file_hash", side_effect=AssertionError):
+                self.assertEqual(self.import_source()["scanned_files"], 0)
+            self.assertEqual(codex_usage.import_codex_source(
+                self.unibase, self.unibase.sources("codex")[0], force_full_scan=True,
+            )["scanned_files"], 3)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("zstd"), "Windows and zstd CLI required")
+    def test_windows_extended_compressed_inventory_and_long_external_path(self):
+        path = self.codex_root / "sessions" / "rollout-a.jsonl"
+        alias = Path("\\\\?\\" + str(path))
+        long_path = Path("\\\\?\\" + str(self.root)) / "archived_sessions" / ("a" * 150) / ("b" * 120) / path.name
+        for index, target in enumerate((path, long_path)):
+            compressed = target.with_suffix(".jsonl.zst")
+            compressed.parent.mkdir(parents=True, exist_ok=True)
+            row = token("2026-07-16T12:00:00Z", usage(7 + index))
+            with compressed.open("wb") as output:
+                subprocess.run(["zstd", "-q", "-c"], input=json.dumps(row).encode(), stdout=output, check=True)
+        write_state(self.codex_root / "state_5.sqlite", [
+            ("a", str(alias), "gpt-a"), ("b", str(long_path), "gpt-b"),
+            ("c", str(long_path)[4:], "gpt-b"),
+        ])
+        self.assertEqual(self.import_source()["files"], 2)
+        self.assertEqual({r["model"] for r in self.unibase.active_event_rows("codex")}, {"gpt-a", "gpt-b"})
+        raw = list(local_archives._raw_files(self.unibase.sources("codex")[0], None))
+        self.assertEqual({k for k, _, _ in raw}, self.unibase.source_file_keys("codex-live"))
+        self.assertEqual([model for _, _, model in raw], ["gpt-a", "gpt-b"])
+        self.assertEqual(raw[1][1], long_path.with_suffix(".jsonl.zst"))
+        self.assertEqual(self.import_source()["scanned_files"], 0)
+
+    def test_compressed_sibling_cannot_escape_state_root(self):
+        path = self.root / "work" / "sessions" / "rollout-a.jsonl"
+        path.parent.mkdir(parents=True)
+        outside = self.root / "other" / "sessions" / "rollout-a.jsonl.zst"
+        outside.parent.mkdir(parents=True)
+        outside.write_bytes(b"outside")
+        try:
+            path.with_suffix(".jsonl.zst").symlink_to(outside)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        write_state(self.codex_root / "state_5.sqlite", [("a", str(path), "gpt-state")])
+        source = self.unibase.sources("codex")[0]
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            codex_usage.import_codex_source(self.unibase, source, require_state_inventory=True)
+        self.assertEqual(list(local_archives._raw_files(source, None)), [])
 
     def test_missing_zstd_reports_actionable_error(self):
         path = self.codex_root / "sessions" / "rollout-test.jsonl.zst"

@@ -872,21 +872,17 @@ def _raw_files(source: dict, codex_state_db: Path | None):
         state, _ = codex_usage._state_rollouts(codex_state_db or root / "state_5.sqlite")
         discovered = set()
         for path in codex_usage.codex_usage_files(root):
-            logical = codex_usage.logical_rollout_path(path.resolve())
+            logical = codex_usage._path_key(codex_usage.logical_rollout_path(path.resolve()))
             discovered.add(logical)
             relative = codex_usage.logical_rollout_path(path).relative_to(root).as_posix()
-            yield f'file:{stable_id("codex", "source-file", relative)}', path, state.get(logical)
-        for logical, model in state.items():
+            entry = state.get(logical)
+            yield f'file:{stable_id("codex", "source-file", relative)}', path, entry.model if entry else None
+        for logical, entry in state.items():
             if logical in discovered:
                 continue
-            validated = codex_usage._validated_state_rollout(str(logical))
-            if validated:
-                path, sessions_root, relative = validated
-                physical = codex_usage.available_rollout_path(path)
-                if physical.is_file():
-                    root_key = stable_id("codex", "rollout-root", str(sessions_root))
-                    file_key = stable_id("codex", "source-file", relative)
-                    yield f"external:{root_key}:{file_key}", physical, model
+            physical = codex_usage.available_rollout_path(entry.path)
+            if physical.is_file() and entry.confined(physical):
+                yield entry.external_key(), physical, entry.model
     elif provider == "claude":
         projects = claude_usage.claude_source_projects(source)
         for path in claude_usage.claude_usage_files(projects, projects_directory=True):

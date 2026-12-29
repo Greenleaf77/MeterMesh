@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.8.3 - 2026-12-29
+
+- Fixed Windows Codex imports of compressed rollouts and duplicate extended paths. The next Windows scan refreshes cached model assignments automatically (#29).
+
 ## 2.8.2 - 2026-12-09
 
 - Added **Exclude CLIProxy from All** (`exclude_cliproxy_from_all`, off by default) in Unibase schema v18 (`unibase.py`), Settings → General → Preferences, Usage, Requests, and Wrapped so users who route a local client through CLIProxy on the same machine can prevent double-counting in **All** while keeping the dedicated **CLIProxy** tab and **Data Health** intact; added a quiet conditional caveat below the **All** hero KPIs when CLIProxy is included alongside another active provider, and eliminated SQLite `TEMP B-TREE` sorting in `_activity_timestamps` when CLIProxy is excluded.
