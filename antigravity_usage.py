@@ -15,9 +15,11 @@ from typing import BinaryIO
 from unibase import (
     ANTIGRAVITY_TRANSCRIPT_GLOB,
     OPERATION_LOCKS,
+    FileProgress,
     Unibase,
     default_antigravity_data_dir,
     sanitize_error,
+    track_source_files,
     stable_id,
 )
 
@@ -203,6 +205,7 @@ def import_antigravity_source(
     *,
     force_full_scan: bool = False,
     non_destructive: bool = False,
+    on_progress: FileProgress | None = None,
     extra_roots: Iterable[Path] | None = None,
 ) -> dict[str, int]:
     source_id = str(source["source_id"])
@@ -223,7 +226,7 @@ def import_antigravity_source(
                 dirty_event_keys: set[tuple[str, str]] = set()
                 scanned_files = 0
                 processed_records = 0
-                for path, file_key, conversation_id in files:
+                for path, file_key, conversation_id in track_source_files(files, on_progress):
                     seen_paths.add(file_key)
                     previous = checkpoints.get(file_key)
                     stat = path.stat()

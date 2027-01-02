@@ -201,6 +201,68 @@ h2 {
   gap: 6px;
 }
 
+.source-sync-progress {
+  flex: 1 0 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--green) 7%, var(--surface-1));
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.source-sync-progress strong {
+  color: var(--green);
+  font-size: 13px;
+}
+
+.sync-count:empty,
+.sync-elapsed:empty {
+  display: none;
+}
+
+.source-sync-progress progress {
+  flex: 1;
+  min-width: 0;
+  height: 6px;
+  overflow: hidden;
+  border: none;
+  border-radius: 6px;
+  appearance: none;
+  background: var(--line-strong);
+  color: var(--green);
+}
+
+.source-sync-progress progress::-webkit-progress-bar { background: transparent; }
+.source-sync-progress progress::-webkit-progress-value { background: var(--green); border-radius: 6px; }
+.source-sync-progress progress::-moz-progress-bar { background: var(--green); border-radius: 6px; }
+
+.source-sync-progress progress:indeterminate {
+  background: linear-gradient(90deg, transparent, var(--green), transparent) no-repeat var(--line-strong);
+  background-size: 45% 100%;
+  animation: sync-scan 1.6s ease-in-out infinite alternate;
+}
+
+@keyframes sync-scan {
+  from { background-position: 0% 0; }
+  to { background-position: 100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-sync-progress progress:indeterminate { animation: none; background-position: center; }
+}
+
+@media (max-width: 640px) {
+  .source-sync-progress { flex-wrap: wrap; }
+  .source-sync-progress progress { order: 1; flex-basis: 100%; }
+  .sync-count { order: 2; }
+  .sync-elapsed { margin-left: auto; }
+}
+
 .source-refresh-trigger {
   display: inline-grid;
   width: 25px;

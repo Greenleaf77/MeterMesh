@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.4 - 2027-01-02
+
+- The dashboard now shows the current source and elapsed time during a refresh. File sources show how many files have been checked, including unchanged files. Database sources show the current step.
+- Fixed extra zero-token days at the start of the daily heatmap. The grid now leaves dates before the selected range blank and still shows days with no usage inside the range.
+- Restart MeterMesh after updating to enable the new progress counters. No Unibase reset is needed.
+
 ## 2.8.3 - 2026-12-29
 
 - Fixed Windows Codex imports of compressed rollouts and duplicate extended paths. The next Windows scan refreshes cached model assignments automatically (#29).

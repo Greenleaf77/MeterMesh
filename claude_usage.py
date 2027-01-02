@@ -8,7 +8,15 @@ import json
 import sqlite3
 from pathlib import Path
 
-from unibase import ClosingConnection, Unibase, event_payload_hash, sanitize_error, stable_id
+from unibase import (
+    ClosingConnection,
+    FileProgress,
+    Unibase,
+    event_payload_hash,
+    sanitize_error,
+    stable_id,
+    track_source_files,
+)
 
 
 DEFAULT_CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
@@ -277,6 +285,7 @@ def import_claude_source(
     *,
     force_full_scan: bool = False,
     non_destructive: bool = False,
+    on_progress: FileProgress | None = None,
 ) -> dict[str, int]:
     source_id = str(source["source_id"])
     root = Path(source["root_path"])
@@ -308,7 +317,7 @@ def import_claude_source(
                 "files": len(files), "scanned_files": 0, "processed_records": 0, "new_events": 0,
                 "events": unibase.active_event_count("claude"),
             }
-        for file_key, path in paths_by_key.items():
+        for file_key, path in track_source_files(paths_by_key.items(), on_progress):
             stat = path.stat()
             previous = checkpoints.get(file_key)
             parser_changed = previous is not None and int(previous["parser_version"]) != PARSER_VERSION

@@ -216,7 +216,7 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
     let activeTableView = "usage", requestGroup = "none", requestPage = 1, requestPageSize = 25;
     let customRangePending = false, customRangeOpen = false, chartCustomRangePending = false, chartCustomRangeOpen = false;
     let customStartDate = "", customEndDate = "", chartStartDate = "", chartEndDate = "";
-    let currentData = null, sourceSyncPollTimer = null, usageController = null, pendingSourceSyncConflict = null;
+    let currentData = null, sourceSyncPollTimer = null, usageController = null, pendingSourceSyncConflict = null, manualRefreshPending = false;
     let settingsError = null, settingsData = null;
     const usageCache = new Map(), diagnosticsCache = new Map(), diagnosticsErrors = new Map(), expandedModels = new Set();
     function abortDashboardExport() {}
@@ -238,6 +238,7 @@ test("Cold startup preserves bookmarked ?host=<peer> while inbox_scan_pending an
       productionFunction("buildQuery"),
       productionFunction("syncUrl"),
       productionFunction("invalidateDashboardCaches"),
+      productionFunction("applySourceSyncStatus"),
       productionFunction("scheduleSourceSyncPoll"),
       productionFunction("refresh")
     ].join("\n"),
@@ -371,7 +372,7 @@ test("Data Health renders HTTP peer transport state, uncached peers, and forgott
 
 test("Header sync status and polling track active peer_sync state and Restore binds inside bindTableView", async () => {
   assert.match(mainSource, /const peerSyncRunning = data\.peer_sync\?\.state === "running"/);
-  assert.match(mainSource, /syncing sources & remote peers/);
+  assert.match(mainSource, /syncing remote peers/);
   assert.match(mainSource, /const peerSyncActive = data\.peer_sync\?\.state === "running"/);
   assert.match(mainSource, /const delay = \(syncing \|\| inboxScanPending \|\| peerSyncPending \|\| peerSyncActive\) \? 1000/);
   assert.match(mainSource, /\/api\/hosts\/unforget/);

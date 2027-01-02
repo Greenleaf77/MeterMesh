@@ -25,6 +25,7 @@ function dashboard({
   usage = [committedUsage],
   cachedUsage,
   provider = "all",
+  refreshAccepted,
   refreshConflict,
   settings
 } = {}) {
@@ -48,7 +49,7 @@ function dashboard({
       querySelector: () => null,
       querySelectorAll: () => []
     },
-     app, data, view, status, usage: [...usage], cachedUsage, provider, refreshConflict, settings,
+     app, data, view, status, usage: [...usage], cachedUsage, provider, refreshAccepted, refreshConflict, settings,
      ...providerState,
     rangeOptions: [],
     percentageFormatter: new Intl.NumberFormat("en"),
@@ -116,6 +117,7 @@ function dashboard({
         return { ok: true, json: async () => next };
       }
       if (url === "/api/sources/refresh") {
+        if (refreshAccepted) return { ok: true, status: 202, json: async () => refreshAccepted };
         return { ok: false, status: 409, json: async () => refreshConflict };
       }
       if (url.startsWith("/api/unibase/status")) {
@@ -140,7 +142,8 @@ function dashboard({
     }
   ` + [
     "invalidateRequests", "invalidateDashboardCaches", "ensureRequests", "renderCurrentData", "openSettings",
-     "refreshSourceChanges", "scheduleSourceSyncPoll", "dailySeries", "tokenSeries", "render", "load", "refresh",
+     "syncProgressView", "updateSyncProgress", "refreshSourceChanges", "applySourceSyncStatus", "scheduleSourceSyncPoll",
+     "dailySeries", "tokenSeries", "render", "load", "refresh",
      "buildQuery", "syncUrl", "selectProvider", "selectHost", "normalizeHost", "resetUsageTablePages",
      "abortDashboardExport", "exportCardAttributes", "exportPngButton"
   ]
@@ -172,6 +175,115 @@ async function poll(generation, syncState, options) {
   await board.runTimer();
   return board.result();
 }
+
+const fileSync = {
+  state: "running",
+  progress: { phase: "checking", provider: "codex", files_checked: 25, files_total: 100, elapsed_seconds: 92 }
+};
+const dbSync = {
+  state: "running",
+  progress: { phase: "reading_database", provider: "opencode", elapsed_seconds: 99 }
+};
+
+test("progress ticks update only the strip and clear file counts for database sources", async () => {
+  const board = dashboard({
+    data: { ...committedUsage, sync: { state: "running" } },
+    status: { generation: 2, source_sync: fileSync }
+  });
+  board.run(`
+    const parts = {
+      "[role=status]": {}, ".sync-count": {}, ".sync-elapsed": {},
+      progress: { removeAttribute(key) { delete this[key]; } }
+    };
+    document.querySelector = selector => selector === "#source-sync-progress"
+      ? { querySelector: key => parts[key] } : null;
+    render(currentData);
+  `);
+  assert.match(board.app.innerHTML, /Showing saved data from/);
+  assert.match(board.app.innerHTML, /id="source-sync-progress"/);
+  assert.equal(board.run('parts["[role=status]"].textContent'), "Checking local sources…");
+  await board.runTimer();
+  assert.equal(board.run('parts["[role=status]"].textContent'), "Updating Codex");
+  assert.equal(board.run('parts[".sync-elapsed"].textContent'), "1m 32s elapsed");
+  assert.equal(board.run('parts[".sync-count"].textContent'), "25 of 100 files checked");
+  assert.equal(board.run("parts.progress.value"), 0.25);
+  board.run(`status.source_sync = ${JSON.stringify(dbSync)}`);
+  await board.runTimer();
+  assert.equal(board.run('parts["[role=status]"].textContent'), "Reading OpenCode database…");
+  assert.equal(board.run('parts[".sync-count"].textContent'), "");
+  assert.equal(board.run("parts.progress.value"), undefined);
+  assert.deepEqual(board.result().renderedUsage, [15]);
+  assert.equal(board.result().requestPage, 2);
+  assert.equal(board.result().usageFetched, 0);
+  board.run('status.source_sync = { state: "idle" }');
+  await board.runTimer();
+  assert.doesNotMatch(board.app.innerHTML, /id="source-sync-progress"/);
+});
+
+test("manual sync shows accepted progress and loads sources as they finish with one poll loop", async () => {
+  const board = dashboard({
+    view: "usage", refreshAccepted: fileSync,
+    status: { generation: 2, source_sync: dbSync },
+    usage: [{ ...committedUsage, sync: dbSync }, committedUsage]
+  });
+  const refreshing = board.run("refreshSourceChanges()");
+  await new Promise(setImmediate);
+  assert.deepEqual(board.result().currentData.sync, fileSync);
+  assert.match(board.app.innerHTML, /Usage will appear as each source finishes/);
+  assert.equal(board.nextDelay(), 500);
+  await board.runTimer();
+  await new Promise(setImmediate);
+  assert.deepEqual(board.result().currentData.sync, dbSync);
+  assert.equal(board.result().usageFetched, 1);
+  board.run('status.source_sync = { state: "idle" }');
+  await board.runTimer();
+  await refreshing;
+  assert.equal(board.result().statusFetched, 2);
+  assert.doesNotMatch(board.app.innerHTML, /id="source-sync-progress"/);
+  assert.equal(board.nextDelay(), 30000);
+});
+
+test("manual sync publishes completed remote changes while local files are still being checked", async () => {
+  const remote = { peer_sync: { state: "idle" }, remote_versions: [["vps", "v2"]], inbox_scan_pending: false };
+  const board = dashboard({
+    view: "usage",
+    data: { ...committedUsage, inbox_scan_pending: true, remote_versions: [["vps", "v1"]] },
+    refreshAccepted: { ...fileSync, peer_sync: { state: "running" } },
+    status: { generation: 2, source_sync: fileSync, ...remote },
+    usage: [{ ...committedUsage, ...remote, sync: fileSync }, { ...committedUsage, ...remote }]
+  });
+  const refreshing = board.run("refreshSourceChanges()");
+  await new Promise(setImmediate);
+  assert.match(board.app.innerHTML, /syncing remote peers/);
+  await board.runTimer();
+  await new Promise(setImmediate);
+  assert.equal(board.result().currentData.peer_sync.state, "idle");
+  assert.deepEqual(board.result().currentData.remote_versions, remote.remote_versions);
+  assert.equal(board.result().currentData.inbox_scan_pending, false);
+  assert.equal(board.result().currentData.sync.state, "running");
+  assert.doesNotMatch(board.app.innerHTML, /syncing remote peers/);
+  board.run('status.source_sync = { state: "idle" }');
+  await board.runTimer();
+  await refreshing;
+});
+
+test("changing the cache display keeps the latest progress from the status poll", async () => {
+  const board = dashboard({
+    data: { ...committedUsage, sync: fileSync }, view: "usage",
+    status: { generation: 2, source_sync: dbSync }
+  });
+  board.run(productionFunction("bindTableView") + `
+    let toggleCache;
+    const resolveCacheMode = value => value;
+    document.querySelectorAll = selector => selector === "[data-cache-mode]"
+      ? [{ dataset: { cacheMode: "without" }, addEventListener(_, click) { toggleCache = click; } }] : [];
+    render(currentData);
+  `);
+  await board.runTimer();
+  assert.deepEqual(board.result().currentData.sync, dbSync);
+  board.run("toggleCache()");
+  assert.deepEqual(board.result().currentData.sync, dbSync);
+});
 
 test("completed source sync replaces old Requests snapshot with current events", async () => {
   const result = await poll(2, "idle");

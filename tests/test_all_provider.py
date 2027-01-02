@@ -70,6 +70,15 @@ class AllProviderTests(unittest.TestCase):
         with patch.object(dashboard_api, "load_pricing", return_value=self.pricing):
             return dashboard_api.load_unibase_usage(self.path, "all", chart_range="all", provider=provider)
 
+    def test_fallback_heatmap_keeps_week_alignment_without_inventing_dates(self):
+        data = self.load()
+        data.update(range="custom", range_start="2026-12-04", range_end="2026-12-07", daily=[])
+        html = dashboard_api.render_dashboard(data)
+        self.assertIn('<div aria-hidden="true"></div>' * 4, html)
+        self.assertNotIn('title="2026-12-03:', html)
+        self.assertIn('title="2026-12-04: 0 tokens', html)
+        self.assertEqual(html.count('class="heat-cell level-0"'), 4)
+
     def test_all_equals_provider_sum_without_cross_provider_collisions(self):
         all_data = self.load("all")
         scopes = [self.load(provider) for provider in ("codex", "claude", "opencode")]

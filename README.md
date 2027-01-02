@@ -7,6 +7,7 @@ MeterMesh is a local, privacy-conscious usage dashboard for Codex, Claude Code, 
 ## Highlights
 
 - The header selector shows **All** and connected providers. **Settings → General → Sources** lists all six supported providers, including those marked **Not installed**.
+- During a refresh the header shows the current source and total elapsed time. File counts include unchanged files checked for updates. Database sources show the current step. Saved usage stays visible as each source finishes.
 - Usage charts and provider-qualified model totals, with matching model names merged by default in the All scope.
 - Dynamic chart colors that assign the strongest base colors to the current leading models before tonal variants.
 - Independent visualization ranges with daily, weekly, and monthly token buckets.

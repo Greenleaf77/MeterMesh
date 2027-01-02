@@ -171,6 +171,7 @@ SOURCE_REFRESH_STARTED_AT: str | None = None
 SOURCE_REFRESH_COMPLETED_AT: str | None = None
 SOURCE_REFRESH_REASON: str | None = None
 SOURCE_REFRESH_ERROR: str | None = None
+SOURCE_REFRESH_PROGRESS: SourceRefreshProgress | None = None
 SOURCE_REFRESH_SCHEDULER_POLL_SECONDS = 30.0
 SOURCE_REFRESH_SCHEDULER_COOLDOWN_SECONDS = 60.0
 FALLBACK_PRICING = {
@@ -4149,6 +4150,38 @@ def settings_payload(
     }
 
 
+@dataclass
+class SourceRefreshProgress:
+    """In-memory status for one scheduled refresh, independent of the import transaction."""
+
+    started: float = field(default_factory=time.monotonic)
+    phase: str = "preparing"
+    provider: str | None = None
+    checked: int | None = None
+    total: int | None = None
+
+    def set_phase(self, phase: str, provider: str | None = None) -> None:
+        with SOURCE_REFRESH_STATE_LOCK:
+            self.phase = phase
+            self.provider = provider if provider in SOURCE_PROVIDERS else None
+            self.checked = self.total = None
+
+    def check_files(self, checked: int, total: int) -> None:
+        with SOURCE_REFRESH_STATE_LOCK:
+            self.phase = "checking" if checked < total else "finalizing"
+            self.checked, self.total = checked, total
+
+    def snapshot(self) -> dict:
+        # Called under SOURCE_REFRESH_STATE_LOCK. Never include paths or source labels.
+        return {
+            "phase": self.phase,
+            "provider": self.provider,
+            "files_checked": self.checked,
+            "files_total": self.total,
+            "elapsed_seconds": int(time.monotonic() - self.started),
+        }
+
+
 def import_registered_source(
     database: Unibase,
     source: dict,
@@ -4158,6 +4191,7 @@ def import_registered_source(
     force_full_scan: bool = False,
     non_destructive: bool = False,
     *,
+    progress: SourceRefreshProgress | None = None,
     host_id: str | None = None,
     zcode_live_db: Path | None = None,
     cliproxy_live_db: Path | None = None,
@@ -4170,6 +4204,9 @@ def import_registered_source(
                 if source["kind"] == "local_archive":
                     sync_archives(database, host_id=host_id, force=True)
                     return
+                if progress:
+                    phase = "scanning" if source["provider"] in {"codex", "claude", "antigravity"} else "reading_database"
+                    progress.set_phase(phase, source["provider"])
                 if source["provider"] == "codex":
                     state_path = codex_state_db if source["kind"] == "live" else None
                     import_codex_source(
@@ -4177,6 +4214,7 @@ def import_registered_source(
                         source,
                         state_path=state_path,
                         require_state_inventory=require_codex_state_inventory and source["kind"] == "live",
+                        on_progress=progress.check_files if progress else None,
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
@@ -4184,6 +4222,7 @@ def import_registered_source(
                     import_claude_source(
                         database,
                         source,
+                        on_progress=progress.check_files if progress else None,
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
@@ -4191,6 +4230,7 @@ def import_registered_source(
                     import_antigravity_source(
                         database,
                         source,
+                        on_progress=progress.check_files if progress else None,
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
@@ -4219,6 +4259,8 @@ def import_registered_source(
                         force_full_scan=force_full_scan,
                         non_destructive=non_destructive,
                     )
+                if progress:
+                    progress.set_phase("finalizing", source["provider"])
                 _freeze_unpriced_history(database)
         except Exception as exc:
             database.mark_source_error(str(source["source_id"]), exc)
@@ -4356,6 +4398,7 @@ def refresh_enabled_sources(
     host_name: str | None = None,
     nonblocking_lock: bool = False,
     excluded_inbox_host_ids_fn=None,
+    progress: SourceRefreshProgress | None = None,
 ) -> None:
     if sync_dirs is not None:
         with suppress(Exception):
@@ -4378,6 +4421,8 @@ def refresh_enabled_sources(
                 if database.active_operation():
                     raise OperationConflict("A Unibase operation is already running")
                 sync_archives(database, host_id=host_id, force=force_full_scan)
+                if progress:
+                    progress.set_phase("discovering")
                 discovery_started_at = time.perf_counter()
                 register_default_sources(
                     database,
@@ -4425,6 +4470,7 @@ def refresh_enabled_sources(
                             opencode_live_db,
                             codex_state_db,
                             force_full_scan=source_force_full_scan,
+                            progress=progress,
                             zcode_live_db=zcode_live_db,
                             cliproxy_live_db=cliproxy_live_db,
                         )
@@ -4443,6 +4489,8 @@ def refresh_enabled_sources(
                         flush=True,
                     )
     finally:
+        if progress:
+            progress.set_phase("finalizing")
         _clear_usage_response_cache()
     print(
         f"[MeterMesh timing] source refresh total: {(time.perf_counter() - started_at) * 1000:.0f} ms",
@@ -4476,6 +4524,7 @@ def source_refresh_status() -> dict[str, object]:
         return {
             "state": "running" if SOURCE_REFRESH_RUNNING else "idle",
             "reason": SOURCE_REFRESH_REASON,
+            "progress": SOURCE_REFRESH_PROGRESS.snapshot() if SOURCE_REFRESH_PROGRESS else None,
             "started_at": SOURCE_REFRESH_STARTED_AT,
             "completed_at": SOURCE_REFRESH_COMPLETED_AT,
             "error": SOURCE_REFRESH_ERROR,
@@ -4529,7 +4578,7 @@ def schedule_enabled_sources_refresh(
     excluded_inbox_host_ids_fn=None,
 ) -> bool:
     global SOURCE_REFRESH_ERROR, SOURCE_REFRESH_REASON
-    global SOURCE_REFRESH_RUNNING, SOURCE_REFRESH_STARTED_AT
+    global SOURCE_REFRESH_RUNNING, SOURCE_REFRESH_STARTED_AT, SOURCE_REFRESH_PROGRESS
 
     if sync_dirs is not None or reason == "startup":
         with suppress(Exception):
@@ -4553,18 +4602,20 @@ def schedule_enabled_sources_refresh(
                 print(f"[MeterMesh timing] source refresh not scheduled: cooldown; reason={reason}", flush=True)
                 return False
         SOURCE_REFRESH_RUNNING = True
+        SOURCE_REFRESH_PROGRESS = progress = SourceRefreshProgress()
         SOURCE_REFRESH_STARTED_AT = dt.datetime.now(dt.timezone.utc).isoformat()
         SOURCE_REFRESH_REASON = reason
         SOURCE_REFRESH_ERROR = None
 
     def worker() -> None:
         global SOURCE_REFRESH_COMPLETED_AT, SOURCE_REFRESH_COMPLETED_MONOTONIC, SOURCE_REFRESH_ERROR
-        global SOURCE_REFRESH_RUNNING
+        global SOURCE_REFRESH_RUNNING, SOURCE_REFRESH_PROGRESS
         try:
             print(f"[MeterMesh timing] source refresh started; reason={reason}", flush=True)
             refresh_enabled_sources(
                 unibase_path,
                 opencode_live_db,
+                progress=progress,
                 codex_root=codex_root,
                 codex_state_db=codex_state_db,
                 claude_root=claude_root,
@@ -4584,6 +4635,7 @@ def schedule_enabled_sources_refresh(
         finally:
             with SOURCE_REFRESH_STATE_LOCK:
                 SOURCE_REFRESH_RUNNING = False
+                SOURCE_REFRESH_PROGRESS = None
                 SOURCE_REFRESH_COMPLETED_MONOTONIC = time.monotonic()
                 SOURCE_REFRESH_COMPLETED_AT = dt.datetime.now(dt.timezone.utc).isoformat()
             if PRICING_DISK_CACHE_PATH == unibase_path.with_name("pricing-cache.json"):
@@ -4594,6 +4646,7 @@ def schedule_enabled_sources_refresh(
     except Exception as exc:
         with SOURCE_REFRESH_STATE_LOCK:
             SOURCE_REFRESH_RUNNING = False
+            SOURCE_REFRESH_PROGRESS = None
             SOURCE_REFRESH_ERROR = sanitize_error(exc)
         raise
     return True
@@ -4810,8 +4863,6 @@ def heatmap_days(
         first = selected_start or (dt.date.fromisoformat(daily[0]["day"]) if daily else dt.date.today())
         last = selected_end or first
 
-    # Align to Monday for a stable contribution-grid shape.
-    first -= dt.timedelta(days=first.weekday())
     max_tokens = max((row["total_tokens"] for row in daily), default=0)
     cells = []
     cursor = first
@@ -4840,7 +4891,8 @@ def render_dashboard(data: dict) -> str:
     totals = data["totals"]
     daily_desc = list(reversed(data["daily"]))
     heat_cells = heatmap_days(data["daily"], data["range"], data.get("range_start"), data.get("range_end"))
-    heat_columns = max(1, (len(heat_cells) + 6) // 7)
+    leading_slots = dt.date.fromisoformat(heat_cells[0]["day"]).weekday() if heat_cells else 0
+    heat_columns = max(1, (leading_slots + len(heat_cells) + 6) // 7)
     favorite_model = str(data["favorite_model"])
     favorite_model = f"{favorite_model[:20]}..." if len(favorite_model) > 20 else favorite_model
 
@@ -4894,7 +4946,7 @@ def render_dashboard(data: dict) -> str:
         for row in data["models"]
     ) or '<tr><td colspan="9" class="empty">No models in this range.</td></tr>'
 
-    heatmap = "\n".join(
+    heatmap = '<div aria-hidden="true"></div>' * leading_slots + "\n".join(
         f"""
         <div class="heat-cell level-{cell["level"]}" title="{html.escape(cell["day"])}: {fmt_int(cell["tokens"])} tokens, {fmt_int(cell["sessions"])} sessions"></div>
         """

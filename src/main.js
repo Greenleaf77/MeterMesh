@@ -656,10 +656,8 @@ function heatmapCells(daily, rangeName, rangeStart, rangeEnd, accountingMode) {
     last = parseDay(rangeEnd) || first;
   }
 
-  const day = first.getDay() || 7;
-  first.setDate(first.getDate() - day + 1);
-
-  const cells = [];
+  // Align to Monday without treating dates before the range as zero-usage days.
+  const cells = Array((first.getDay() + 6) % 7).fill(null);
   for (const cursor = new Date(first); cursor <= last; cursor.setDate(cursor.getDate() + 1)) {
     const key = localDayKey(cursor);
     const row = byDay.get(key) || { sessions: 0, total_tokens: 0, total_with_cached_tokens: 0 };
@@ -751,7 +749,9 @@ function renderHeatmap(heat, months, heatColumns, accountingMode) {
     <div class="heat-wrap">
       <div class="heatmap-shell">
         <div class="heatmap" style="grid-template-columns: repeat(${heatColumns}, 16px)">
-          ${heat.map((cell) => `<div class="heat-cell level-${cell.level}" aria-label="${cell.day}: ${full(cell.tokens)} tokens ${accountingLabel}" data-tooltip-date="${cell.day}" data-tooltip-tokens="${full(cell.tokens)} tokens ${accountingLabel}"></div>`).join("")}
+          ${heat.map((cell) => cell
+            ? `<div class="heat-cell level-${cell.level}" aria-label="${cell.day}: ${full(cell.tokens)} tokens ${accountingLabel}" data-tooltip-date="${cell.day}" data-tooltip-tokens="${full(cell.tokens)} tokens ${accountingLabel}"></div>`
+            : '<div aria-hidden="true"></div>').join("")}
         </div>
         <div class="month-labels" style="grid-template-columns: repeat(${heatColumns}, 16px)">
           ${months.map((month) => `<span style="grid-column: ${month.column}">${escapeHtml(month.label)}</span>`).join("")}
@@ -765,7 +765,7 @@ function heatmapScrollPosition() {
   const wrap = document.querySelector(".heat-wrap");
   if (!wrap) return null;
   return {
-    firstDay: wrap.querySelector(".heat-cell:first-child")?.dataset.tooltipDate,
+    firstDay: wrap.querySelector(".heat-cell")?.dataset.tooltipDate,
     lastDay: wrap.querySelector(".heat-cell:last-child")?.dataset.tooltipDate,
     rightOffset: Math.max(0, wrap.scrollWidth - wrap.clientWidth - wrap.scrollLeft),
   };
@@ -929,6 +929,7 @@ function monthLabels(cells) {
   const labels = [];
   let previousMonth = "";
   cells.forEach((cell, index) => {
+    if (!cell) return;
     const date = new Date(`${cell.day}T00:00:00`);
     const monthKey = `${date.getFullYear()}-${date.getMonth()}`;
     if (monthKey === previousMonth) return;
@@ -1678,7 +1679,7 @@ function bindTableView(data) {
         && (activeChartRange !== "custom"
           || (data.chart.range_start === chartStartDate && data.chart.range_end === chartEndDate));
       syncUrl();
-      if (canReuseChart) render(data);
+      if (canReuseChart) renderCurrentData();
       else refresh();
     });
   });
@@ -1698,7 +1699,7 @@ function bindTableView(data) {
         normalizeChartCustomRange();
         chartCustomRangePending = data.chart?.range !== "custom";
         chartCustomRangeOpen = true;
-        render(data);
+        renderCurrentData();
         return;
       }
       chartCustomRangePending = false;
@@ -1731,7 +1732,7 @@ function bindTableView(data) {
       }
       document.documentElement.classList.toggle("custom-range-modal-open", customRangeOpen);
       chartRangeDialog.close();
-      render(data);
+      renderCurrentData();
     };
 
     chartRangeDialog.showModal();
@@ -1776,7 +1777,7 @@ function bindTableView(data) {
     button.addEventListener("click", () => {
       cacheMode = resolveCacheMode(button.dataset.cacheMode);
       syncUrl();
-      render(data);
+      renderCurrentData();
     });
   });
 
@@ -2573,6 +2574,42 @@ function invalidateDashboardCaches({ preserveRequests = false } = {}) {
   if (!preserveRequests) invalidateRequests();
 }
 
+function syncProgressView(sync) {
+  const { provider, phase, files_checked: checked, files_total: total, elapsed_seconds: seconds } = sync?.progress || {};
+  const names = { codex: "Codex", claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode", zcode: "ZCode", cliproxy: "CLIProxy" };
+  const name = Object.hasOwn(names, provider) ? names[provider] : "";
+  const measured = phase === "checking" && Number.isInteger(total) && total > 0
+    && Number.isInteger(checked) && checked >= 0 && checked <= total;
+  let label = "Checking local sources…";
+  if (phase === "discovering") label = "Finding local sources…";
+  if (name) label = `Updating ${name}`;
+  if (name && phase === "scanning") label = `Finding ${name} files…`;
+  if (name && phase === "reading_database") label = `Reading ${name} database…`;
+  if (phase === "finalizing") label = name ? `Saving ${name} updates…` : "Finishing update…";
+  const elapsed = Number.isInteger(seconds) && seconds >= 0
+    ? `${seconds >= 60 ? Math.floor(seconds / 60) + "m " : ""}${seconds % 60}s elapsed` : "";
+  return {
+    label, elapsed,
+    count: measured ? `${full(checked)} of ${full(total)} ${total === 1 ? "file" : "files"} checked` : "",
+    fraction: measured ? checked / total : null
+  };
+}
+
+function updateSyncProgress(sync) {
+  if (!currentData || sync?.state !== "running") return;
+  currentData = { ...currentData, sync };
+  const strip = document.querySelector("#source-sync-progress");
+  if (!strip) return;
+  const view = syncProgressView(sync);
+  const title = strip.querySelector("[role=status]");
+  if (title.textContent !== view.label) title.textContent = view.label;
+  strip.querySelector(".sync-count").textContent = view.count;
+  strip.querySelector(".sync-elapsed").textContent = view.elapsed;
+  const bar = strip.querySelector("progress");
+  if (view.fraction === null) bar.removeAttribute("value");
+  else bar.value = view.fraction;
+}
+
 async function refreshSourceChanges() {
   if (manualRefreshPending) return;
   manualRefreshPending = true;
@@ -2610,19 +2647,28 @@ async function refreshSourceChanges() {
     }
     if (!response.ok) throw new Error(`Source refresh returned HTTP ${response.status}`);
     try {
-      const accepted = await response.json();
-      if (currentData && accepted?.peer_sync) {
-        render({ ...currentData, peer_sync: accepted.peer_sync });
+      const { peer_sync, ...accepted } = await response.json();
+      if (currentData) {
+        render({ ...currentData, sync: accepted, peer_sync: peer_sync ?? currentData.peer_sync });
       }
     } catch {
       // Ignore empty or non-JSON 202 bodies.
     }
     while (true) {
       await new Promise((resolve) => window.setTimeout(resolve, 500));
-      const statusResponse = await fetch(`/api/unibase/status?provider=${encodeURIComponent(activeProvider)}`, { cache: "no-store" });
+      const provider = activeProvider, host = activeHost;
+      const params = new URLSearchParams({ provider });
+      if (host !== "all") params.set("host", host);
+      const statusResponse = await fetch(`/api/unibase/status?${params}`, { cache: "no-store" });
       if (!statusResponse.ok) throw new Error(`Sync status returned HTTP ${statusResponse.status}`);
       const status = await statusResponse.json();
-      if (status.source_sync?.state === "running") continue;
+      if (status.source_sync?.state === "running") {
+        if (currentData && !usageController && provider === activeProvider && host === activeHost) {
+          await applySourceSyncStatus(status);
+        }
+        continue;
+      }
+      if (currentData) currentData = { ...currentData, sync: status.source_sync };
       if (status.source_sync?.error) throw new Error(status.source_sync.error);
       break;
     }
@@ -2634,8 +2680,111 @@ async function refreshSourceChanges() {
   }
 }
 
+async function applySourceSyncStatus(payload) {
+  const generationChanged = Number(payload.generation) !== Number(currentData.generation);
+  const currentRemoteVersions = JSON.stringify(currentData.remote_versions || []);
+  const nextRemoteVersions = Object.hasOwn(payload, "remote_versions")
+    ? JSON.stringify(payload.remote_versions || [])
+    : currentRemoteVersions;
+  const currentHostsSig = JSON.stringify((currentData.hosts || []).map((item) => [item.host_id, item.version || ""]));
+  const nextHostsSig = Array.isArray(payload.hosts)
+    ? JSON.stringify(payload.hosts.map((item) => [item.host_id, item.version || ""]))
+    : currentHostsSig;
+  const currentRemoteIssues = JSON.stringify(currentData.remote_issues || []);
+  const nextRemoteIssues = Object.hasOwn(payload, "remote_issues")
+    ? JSON.stringify(payload.remote_issues || [])
+    : currentRemoteIssues;
+  const remoteIssuesChanged = nextRemoteIssues !== currentRemoteIssues;
+  const inboxScanFinished = Boolean(currentData.inbox_scan_pending) && payload.inbox_scan_pending === false;
+  const peerSyncPendingFinished = Boolean(currentData.peer_sync_pending) && payload.peer_sync_pending === false;
+  const remoteScopeChanged = Boolean(payload.host && currentData.host && payload.host !== currentData.host);
+  const nextSync = payload.source_sync || currentData.sync;
+  const nextPeerSync = payload.peer_sync ?? currentData.peer_sync;
+  const prevPeerRunning = currentData.peer_sync?.state === "running";
+  const peerSyncRunning = nextPeerSync?.state === "running";
+  const peerSyncJustFinished = prevPeerRunning && !peerSyncRunning;
+  const peerHealthSig = (peerSync) => JSON.stringify(
+    (peerSync?.peers || []).map((p) => [p.host_id, p.status || "", p.last_success_at || "", p.last_error_code || ""])
+  );
+  const peerHealthChanged = Array.isArray(payload.peer_sync?.peers)
+    && peerHealthSig(payload.peer_sync) !== peerHealthSig(currentData.peer_sync);
+  const peerSyncChanged = nextPeerSync?.state !== currentData.peer_sync?.state
+    || JSON.stringify(nextPeerSync?.active_hosts || []) !== JSON.stringify(currentData.peer_sync?.active_hosts || [])
+    || Boolean(payload.peer_sync_pending) !== Boolean(currentData.peer_sync_pending)
+    || peerHealthChanged;
+  const remoteChanged = nextRemoteVersions !== currentRemoteVersions
+    || nextHostsSig !== currentHostsSig
+    || remoteScopeChanged
+    || inboxScanFinished
+    || peerSyncPendingFinished
+    || (peerSyncJustFinished && activeHost !== "all" && currentData.host !== activeHost)
+    || (peerSyncJustFinished && activeHost !== "local" && shouldFallbackUnavailableProvider(activeProvider, currentData.available_providers));
+  const syncRunning = nextSync?.state === "running";
+  const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
+  const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
+  const operation = isWrappedSyncing(null, { operationState: payload.operation?.state }) ? payload.operation : null;
+  const operationChanged = operation?.state !== currentData.operation?.state
+    || operation?.operation_id !== currentData.operation?.operation_id;
+  const syncStateChanged = nextSync?.state !== currentData.sync?.state;
+  // A progress tick must not recreate the charts, dialogs or Requests table.
+  if (syncRunning && !syncStateChanged) updateSyncProgress(nextSync);
+  const reloadDashboard = syncRunning
+    ? (generationChanged || remoteChanged) && activeTableView !== "requests"
+    : generationChanged || remoteChanged || (syncJustFinished && !currentData.fresh_at);
+  if (reloadDashboard) {
+    // Publish newly active work now, but keep any waiting state until fresh usage arrives.
+    if ((syncRunning && syncStateChanged) || (operation && operationChanged) || peerSyncChanged) {
+      render({
+        ...currentData,
+        sync: syncRunning ? nextSync : currentData.sync,
+        peer_sync: nextPeerSync,
+        operation: operation ?? currentData.operation
+      });
+    }
+    invalidateDashboardCaches({ preserveRequests: syncRunning });
+    await refresh({ background: true });
+    return;
+  }
+  if (!syncRunning && (syncJustFinished || completedAtChanged)) {
+    usageCache.clear();
+    if (activeTableView !== "requests" && !currentData.fresh_at) {
+      await refresh({ background: true });
+      return;
+    }
+  }
+  const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
+  const nextPeerSyncPending = Object.hasOwn(payload, "peer_sync_pending")
+    ? Boolean(payload.peer_sync_pending)
+    : currentData.peer_sync_pending;
+  if (remoteIssuesChanged || peerSyncJustFinished || peerHealthChanged) {
+    cancelDiagnosticsRequest();
+    diagnosticsCache.clear();
+    diagnosticsErrors.clear();
+    usageCache.clear();
+    currentData = {
+      ...currentData,
+      remote_issues: Object.hasOwn(payload, "remote_issues") ? (payload.remote_issues || []) : currentData.remote_issues,
+      peer_sync: nextPeerSync,
+      peer_sync_pending: nextPeerSyncPending
+    };
+    if (activeTableView === "diagnostics") {
+      render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, peer_sync_pending: nextPeerSyncPending, operation, fresh_at: freshAt });
+      return;
+    }
+  }
+  if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || peerSyncChanged || freshAt !== currentData.fresh_at) {
+    pendingSourceSyncConflict = null;
+    render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, peer_sync_pending: nextPeerSyncPending, operation, fresh_at: freshAt });
+  }
+}
+
 function scheduleSourceSyncPoll(data) {
   if (sourceSyncPollTimer) window.clearTimeout(sourceSyncPollTimer);
+  // A manual refresh already polls status until it completes.
+  if (manualRefreshPending) {
+    sourceSyncPollTimer = null;
+    return;
+  }
   const syncing = isWrappedSyncing(data, { syncStatusPending: pendingSourceSyncConflict !== null });
   const inboxScanPending = Boolean(data.inbox_scan_pending);
   const peerSyncPending = Boolean(data.peer_sync_pending);
@@ -2651,99 +2800,7 @@ function scheduleSourceSyncPoll(data) {
       if (!response.ok) throw new Error(`Sync status returned HTTP ${response.status}`);
       const payload = await response.json();
       if (!currentData || sourceSyncPollTimer !== timer || provider !== activeProvider || host !== activeHost || usageController) return;
-      const generationChanged = Number(payload.generation) !== Number(currentData.generation);
-      const currentRemoteVersions = JSON.stringify(currentData.remote_versions || []);
-      const nextRemoteVersions = Object.hasOwn(payload, "remote_versions")
-        ? JSON.stringify(payload.remote_versions || [])
-        : currentRemoteVersions;
-      const currentHostsSig = JSON.stringify((currentData.hosts || []).map((item) => [item.host_id, item.version || ""]));
-      const nextHostsSig = Array.isArray(payload.hosts)
-        ? JSON.stringify(payload.hosts.map((item) => [item.host_id, item.version || ""]))
-        : currentHostsSig;
-      const currentRemoteIssues = JSON.stringify(currentData.remote_issues || []);
-      const nextRemoteIssues = Object.hasOwn(payload, "remote_issues")
-        ? JSON.stringify(payload.remote_issues || [])
-        : currentRemoteIssues;
-      const remoteIssuesChanged = nextRemoteIssues !== currentRemoteIssues;
-      const inboxScanFinished = Boolean(currentData.inbox_scan_pending) && payload.inbox_scan_pending === false;
-      const peerSyncPendingFinished = Boolean(currentData.peer_sync_pending) && payload.peer_sync_pending === false;
-      const remoteScopeChanged = Boolean(payload.host && currentData.host && payload.host !== currentData.host);
-      const nextSync = payload.source_sync || currentData.sync;
-      const nextPeerSync = payload.peer_sync ?? currentData.peer_sync;
-      const prevPeerRunning = currentData.peer_sync?.state === "running";
-      const peerSyncRunning = nextPeerSync?.state === "running";
-      const peerSyncJustFinished = prevPeerRunning && !peerSyncRunning;
-      const peerHealthSig = (peerSync) => JSON.stringify(
-        (peerSync?.peers || []).map((p) => [p.host_id, p.status || "", p.last_success_at || "", p.last_error_code || ""])
-      );
-      const peerHealthChanged = Array.isArray(payload.peer_sync?.peers)
-        && peerHealthSig(payload.peer_sync) !== peerHealthSig(currentData.peer_sync);
-      const peerSyncChanged = nextPeerSync?.state !== currentData.peer_sync?.state
-        || JSON.stringify(nextPeerSync?.active_hosts || []) !== JSON.stringify(currentData.peer_sync?.active_hosts || [])
-        || Boolean(payload.peer_sync_pending) !== Boolean(currentData.peer_sync_pending)
-        || peerHealthChanged;
-      const remoteChanged = nextRemoteVersions !== currentRemoteVersions
-        || nextHostsSig !== currentHostsSig
-        || remoteScopeChanged
-        || inboxScanFinished
-        || peerSyncPendingFinished
-        || (peerSyncJustFinished && activeHost !== "all" && currentData.host !== activeHost)
-        || (peerSyncJustFinished && activeHost !== "local" && shouldFallbackUnavailableProvider(activeProvider, currentData.available_providers));
-      const syncRunning = nextSync?.state === "running";
-      const syncJustFinished = currentData.sync?.state === "running" && !syncRunning;
-      const completedAtChanged = Boolean(nextSync?.completed_at && nextSync.completed_at !== currentData.sync?.completed_at);
-      const operation = isWrappedSyncing(null, { operationState: payload.operation?.state }) ? payload.operation : null;
-      const operationChanged = operation?.state !== currentData.operation?.state
-        || operation?.operation_id !== currentData.operation?.operation_id;
-      const syncStateChanged = nextSync?.state !== currentData.sync?.state;
-      const reloadDashboard = syncRunning
-        ? (generationChanged || remoteChanged) && activeTableView !== "requests"
-        : generationChanged || remoteChanged || (syncJustFinished && !currentData.fresh_at);
-      if (reloadDashboard) {
-        // Publish newly active work now, but keep any waiting state until fresh usage arrives.
-        if ((syncRunning && syncStateChanged) || (operation && operationChanged) || peerSyncChanged) {
-          render({
-            ...currentData,
-            sync: syncRunning ? nextSync : currentData.sync,
-            peer_sync: nextPeerSync,
-            operation: operation ?? currentData.operation
-          });
-        }
-        invalidateDashboardCaches({ preserveRequests: syncRunning });
-        await refresh({ background: true });
-        return;
-      }
-      if (!syncRunning && (syncJustFinished || completedAtChanged)) {
-        usageCache.clear();
-        if (activeTableView !== "requests" && !currentData.fresh_at) {
-          await refresh({ background: true });
-          return;
-        }
-      }
-      const freshAt = Object.hasOwn(payload, "fresh_at") ? payload.fresh_at : currentData.fresh_at;
-      const nextPeerSyncPending = Object.hasOwn(payload, "peer_sync_pending")
-        ? Boolean(payload.peer_sync_pending)
-        : currentData.peer_sync_pending;
-      if (remoteIssuesChanged || peerSyncJustFinished || peerHealthChanged) {
-        cancelDiagnosticsRequest();
-        diagnosticsCache.clear();
-        diagnosticsErrors.clear();
-        usageCache.clear();
-        currentData = {
-          ...currentData,
-          remote_issues: Object.hasOwn(payload, "remote_issues") ? (payload.remote_issues || []) : currentData.remote_issues,
-          peer_sync: nextPeerSync,
-          peer_sync_pending: nextPeerSyncPending
-        };
-        if (activeTableView === "diagnostics") {
-          render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, peer_sync_pending: nextPeerSyncPending, operation, fresh_at: freshAt });
-          return;
-        }
-      }
-      if (pendingSourceSyncConflict || syncStateChanged || completedAtChanged || operationChanged || peerSyncChanged || freshAt !== currentData.fresh_at) {
-        pendingSourceSyncConflict = null;
-        render({ ...currentData, sync: nextSync, peer_sync: nextPeerSync, peer_sync_pending: nextPeerSyncPending, operation, fresh_at: freshAt });
-      }
+      await applySourceSyncStatus(payload);
     } catch (error) {
       console.warn("[MeterMesh timing] sync status poll failed", error);
     } finally {
@@ -3089,18 +3146,20 @@ function render(data) {
     manualRefreshPending,
     syncStatusPending: pendingSourceSyncConflict !== null
   });
-  const syncNote = syncRunning && peerSyncRunning
-    ? " · syncing sources & remote peers"
-    : syncRunning
-      ? " · syncing sources"
-      : peerSyncRunning
-        ? (activePeerCount > 0
-          ? ` · syncing ${full(activePeerCount)} remote ${activePeerCount === 1 ? "peer" : "peers"}`
-          : " · syncing remote peers")
-        : "";
-  const freshnessLabel = data.fresh_at
+  const syncNote = peerSyncRunning
+    ? (activePeerCount > 0
+      ? ` · syncing ${full(activePeerCount)} remote ${activePeerCount === 1 ? "peer" : "peers"}`
+      : " · syncing remote peers")
+    : "";
+  let freshnessLabel = data.fresh_at
     ? `Unibase current as of ${formatTimestamp(data.fresh_at)}`
     : "Unibase not fully synced";
+  if (syncRunning) {
+    if (data.host && !["all", "local"].includes(data.host)) freshnessLabel = "Local sources are updating in the background";
+    else if (data.fresh_at) freshnessLabel = `Showing saved data from ${formatTimestamp(data.fresh_at)}`;
+    else if (totals.sessions || totals.total_with_cached_tokens) freshnessLabel = "Showing saved data while updating";
+    else freshnessLabel = "Usage will appear as each source finishes";
+  }
   const rangeSummary = customRangePending ? "Choose custom range" : describeRange(data);
   document.documentElement.dataset.provider = activeProvider;
   document.documentElement.classList.toggle("custom-range-modal-open", customRangeOpen || chartCustomRangeOpen);
@@ -3180,6 +3239,14 @@ function render(data) {
           </div>
         </div>
       `}
+      ${syncRunning ? `
+        <div class="source-sync-progress" id="source-sync-progress">
+          <strong role="status">Checking local sources…</strong>
+          <progress aria-label="Current source progress"></progress>
+          <span class="sync-count"></span>
+          <span class="sync-elapsed"></span>
+        </div>
+      ` : ""}
     </header>
 
     ${customRangeOpen ? `
@@ -3283,6 +3350,7 @@ function render(data) {
     <div id="table-view-container">${renderTableView(data)}</div>
   `;
 
+  if (syncRunning) updateSyncProgress(data.sync);
   restoreHeatmapScroll(heatmapPosition);
   bindTableView(data);
   if (activeTableView === "diagnostics") ensureDiagnostics(data);
@@ -3338,7 +3406,7 @@ function render(data) {
         normalizeCustomRange();
         customRangePending = data.range !== "custom";
         customRangeOpen = true;
-        render(data);
+        renderCurrentData();
         return;
       }
       customRangePending = false;
@@ -3372,7 +3440,7 @@ function render(data) {
         customRangePending = false;
       }
       customRangeDialog.close();
-      render(data);
+      renderCurrentData();
     };
 
     customRangeDialog.showModal();
@@ -3567,7 +3635,7 @@ function render(data) {
     settingsDialog.querySelector("#reset-unibase")?.addEventListener("click", () => {
       resetConfirmOpen = true;
       resetConfirmation = "";
-      render(data);
+      renderCurrentData();
     });
     settingsDialog.querySelector("#resync-unibase")?.addEventListener("click", async () => {
       settingsError = null;
@@ -3615,7 +3683,7 @@ function render(data) {
     const cancelReset = () => {
       resetConfirmOpen = false;
       resetConfirmation = "";
-      render(data);
+      renderCurrentData();
     };
     resetDialog.addEventListener("cancel", (event) => {
       event.preventDefault();

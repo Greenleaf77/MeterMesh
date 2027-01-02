@@ -13,7 +13,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator
+from typing import Callable, Collection, Iterable, Iterator, TypeVar
 
 from usage_history import SCHEMA as USAGE_HISTORY_SCHEMA
 
@@ -29,6 +29,22 @@ MAX_SAFE_ERROR_LENGTH = 240
 DEFAULT_NON_WORKING_WEEKDAYS = [5, 6]
 ISO_SECOND_FRACTION = re.compile(r"(?<=\d{2}:\d{2}:\d{2})\.(\d+)")
 ISO_UTC_OFFSET = re.compile(r"([+-])(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$")
+
+
+FileProgress = Callable[[int, int], None]
+_File = TypeVar("_File")
+
+
+def track_source_files(files: Collection[_File], on_progress: FileProgress | None) -> Iterator[_File]:
+    """Report completed checks, including unchanged files, without publishing file names."""
+    if on_progress is None:
+        yield from files
+        return
+    total = len(files)
+    on_progress(0, total)
+    for checked, item in enumerate(files, 1):
+        yield item
+        on_progress(checked, total)
 
 
 def parse_iso_timestamp(value: str) -> dt.datetime:

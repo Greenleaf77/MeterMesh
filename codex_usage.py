@@ -14,7 +14,14 @@ from dataclasses import dataclass
 from itertools import chain, islice
 from pathlib import Path, PurePath, PureWindowsPath
 
-from unibase import Unibase, open_source_sqlite_readonly, sanitize_error, stable_id
+from unibase import (
+    FileProgress,
+    Unibase,
+    open_source_sqlite_readonly,
+    sanitize_error,
+    stable_id,
+    track_source_files,
+)
 
 
 KEY_SCHEMA_VERSION = 1
@@ -349,6 +356,7 @@ def import_codex_source(
     require_state_inventory: bool = False,
     force_full_scan: bool = False,
     non_destructive: bool = False,
+    on_progress: FileProgress | None = None,
 ) -> dict[str, object]:
     source_id = str(source["source_id"])
     root = Path(source["root_path"])
@@ -419,7 +427,7 @@ def import_codex_source(
     revoked_retired_rollouts: dict[str, str] = {}
     try:
         checkpoints = unibase.file_checkpoints(source_id)
-        for path, file_key in inventory:
+        for path, file_key in track_source_files(inventory, on_progress):
             seen_paths.append(file_key)
             stat = path.stat()
             previous = checkpoints.get(file_key)

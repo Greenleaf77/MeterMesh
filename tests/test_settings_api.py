@@ -501,6 +501,65 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(schedule.call_args.kwargs["zcode_live_db"], self.zcode_db_path)
         self.assertEqual(schedule.call_args.kwargs["cliproxy_live_db"], self.cliproxy_db_path)
 
+    def test_live_file_progress_visible_before_commit_and_cleared_afterwards(self):
+        for name in ("private-a", "private-b"):
+            (self.codex_root / "sessions" / f"rollout-{name}.jsonl").write_text("{}\n")
+        # The second scan should count unchanged files too.
+        live = next(s for s in self.db.sources("codex") if s["kind"] == "live")
+        dashboard_api.import_codex_source(self.db, live)
+        paused, resume = threading.Event(), threading.Event()
+        original = dashboard_api.SourceRefreshProgress.check_files
+        checks = []
+
+        def observe(progress, checked, total):
+            original(progress, checked, total)
+            checks.append((checked, total, progress.phase))
+            if checked == 1:
+                paused.set()
+                resume.wait(5)
+
+        with (
+            patch.object(dashboard_api, "register_default_sources"),
+            patch.object(dashboard_api.SourceRefreshProgress, "check_files", observe),
+        ):
+            try:
+                code, accepted = self.request("/api/sources/refresh", "POST", {})
+                self.assertEqual(code, 202)
+                self.assertIsNotNone(accepted["progress"])
+                self.assertTrue(paused.wait(3))
+                code, status = self.request("/api/unibase/status?provider=all")
+                self.assertEqual(code, 200)
+                progress = status["source_sync"]["progress"]
+                self.assertGreaterEqual(progress.pop("elapsed_seconds"), 0)
+                self.assertEqual(progress, dict(phase="checking", provider="codex", files_checked=1, files_total=2))
+                snapshot = dashboard_api.source_refresh_status()["progress"]
+                snapshot["files_checked"] = 999
+                self.assertEqual(dashboard_api.source_refresh_status()["progress"]["files_checked"], 1)
+            finally:
+                resume.set()
+                dashboard_api.wait_for_source_refresh()
+        self.assertEqual(checks, [(0, 2, "checking"), (1, 2, "checking"), (2, 2, "finalizing")])
+        idle = dashboard_api.source_refresh_status()
+        self.assertIsNone(idle["progress"])
+        self.assertIsNone(idle["error"])
+
+    def test_database_refresh_clears_previous_counts_and_does_not_expose_paths(self):
+        progress = dashboard_api.SourceRefreshProgress()
+        for provider in ("opencode", "zcode", "cliproxy"):
+            progress.check_files(10, 15)
+            states = []
+            with patch.object(dashboard_api, f"import_{provider}_source",
+                              side_effect=lambda *a, **kw: states.append(progress.snapshot())):
+                dashboard_api.import_registered_source(self.db, {
+                    "kind": "live", "provider": provider, "root_path": "private-root",
+                }, progress=progress)
+            self.assertEqual(states[0]["phase"], "reading_database")
+            self.assertEqual(states[0]["provider"], provider)
+            self.assertIsNone(states[0]["files_total"])
+            self.assertIsNone(states[0]["files_checked"])
+            self.assertNotIn("private-root", json.dumps(states))
+            self.assertEqual(progress.phase, "finalizing")
+
     def test_manual_refresh_conflicts_when_refresh_is_already_running(self):
         running = {"state": "running", "reason": "periodic", "error": None}
         with patch.object(dashboard_api, "schedule_enabled_sources_refresh", return_value=False), patch.object(
@@ -619,6 +678,7 @@ class SettingsApiTests(unittest.TestCase):
                 dashboard_api.schedule_enabled_sources_refresh(self.path, reason="manual incremental refresh")
 
         self.assertFalse(dashboard_api.source_refresh_running())
+        self.assertIsNone(dashboard_api.source_refresh_status()["progress"])
         self.assertIn("thread unavailable", dashboard_api.source_refresh_status()["error"])
 
     def test_status_freshness_respects_provider_scope(self):
